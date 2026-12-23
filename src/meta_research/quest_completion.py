@@ -292,7 +292,7 @@ class QuestCompletionService:
                     _sql_text(
                         "SELECT decided_at FROM rg_reasoning_outcome_decisions "
                         "WHERE outcome_ref = :outcome_ref AND transition_ref = :transition_ref "
-                        "AND decision = 'accepted' AND transition_kind = 'candidate_completion'"
+                        "AND decision = 'accepted' AND transition_kind = 'complete_quest'"
                     ),
                     {
                         "outcome_ref": facts.source.get("scientific_outcome_ref"),
@@ -387,6 +387,79 @@ class QuestCompletionService:
                 continue
             self._scheduler_cursor = context_ref
             return True
+        if self._auto_start_pending_completion(contexts):
+            return True
+        return False
+
+    def _auto_start_pending_completion(
+        self, contexts: tuple[dict[str, object], ...]
+    ) -> bool:
+        """Auto-discover active Reasoning foregrounds with accepted complete_quest decisions."""
+        query_foregrounds = getattr(
+            self._advancement_engine, "query_active_foregrounds", None
+        )
+        query_request = getattr(
+            self._advancement_engine, "query_reasoning_stage_request", None
+        )
+        rg_db = getattr(self._research_graph, "_database", None)
+        if not callable(query_foregrounds) or not callable(query_request) or rg_db is None:
+            return False
+        known_candidates = {
+            ctx.get("candidate_completion_ref")
+            for ctx in contexts
+            if isinstance(ctx, dict) and isinstance(ctx.get("candidate_completion_ref"), str)
+        }
+        from sqlalchemy import text as _sql_text
+
+        for foreground in query_foregrounds(stage="reasoning"):
+            if not isinstance(foreground, dict):
+                continue
+            cycle_ref = foreground.get("cycle_ref")
+            if not isinstance(cycle_ref, str) or not cycle_ref:
+                continue
+            try:
+                request = query_request(cycle_ref)
+                request_ref = _object_field(request, "request_ref")
+                if not isinstance(request_ref, str) or not request_ref:
+                    continue
+                with rg_db.read() as rg_conn:
+                    row = rg_conn.execute(
+                        _sql_text(
+                            "SELECT outcome_ref, transition_ref "
+                            "FROM rg_reasoning_outcome_decisions "
+                            "WHERE request_ref = :request_ref "
+                            "AND decision = 'accepted' "
+                            "AND transition_kind = 'complete_quest' "
+                            "ORDER BY decided_at DESC LIMIT 1"
+                        ),
+                        {"request_ref": request_ref},
+                    ).first()
+                if (
+                    row is None
+                    or not isinstance(row.outcome_ref, str)
+                    or not isinstance(row.transition_ref, str)
+                    or row.transition_ref in known_candidates
+                ):
+                    continue
+                self.start(
+                    source_outcome_ref=row.outcome_ref,
+                    candidate_completion_ref=row.transition_ref,
+                    idempotency_key=_operation_key(
+                        "quest-completion-auto-start",
+                        row.outcome_ref,
+                        row.transition_ref,
+                    ),
+                )
+                return True
+            except OwnerConflict as error:
+                LOGGER.warning(
+                    "quest_completion auto_start isolated quest_ref=%s cycle_ref=%s error_code=%s",
+                    foreground.get("quest_ref"),
+                    cycle_ref,
+                    error.code,
+                )
+                self._transient_error = self._transient_error or error.code
+                continue
         return False
 
     def _process_facts_once(self, facts: _CompletionFacts) -> bool:
@@ -684,7 +757,7 @@ def _validated_candidate_binding(
         or candidate_hash != canonical_hash(candidate)
         or not (CANDIDATE_COMPLETION_BASE_FIELDS <= set(candidate) <= CANDIDATE_COMPLETION_FIELDS)
         or candidate.get("schema_ref") != CANDIDATE_COMPLETION_SCHEMA_REF
-        or candidate.get("kind") != "CandidateCompletion"
+        or candidate.get("kind") != "complete_quest"
         or candidate.get("is_authoritative") is not False
         or set(source) not in (_SOURCE_FIELDS, _SOURCE_FIELDS | COMPLETION_CONDITION_SOURCE_FIELDS)
     ):
@@ -863,7 +936,7 @@ def _commit_closes_candidate(
     ]:
         return False
     return bool(
-        closure.get("transition_kind") == "candidate_completion"
+        closure.get("transition_kind") == "complete_quest"
         and closure.get("transition_ref") == facts.candidate_ref
         and closure.get("transition_hash") == facts.candidate_hash
         and closure.get("transition") == facts.candidate

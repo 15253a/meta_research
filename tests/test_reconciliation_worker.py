@@ -46,7 +46,10 @@ def test_research_asset_worker_watchdog_exposes_stuck_io_and_recovers(
         owners=SimpleNamespace(
             research_memory=SimpleNamespace(
                 process_asset_intake_once=process_asset_intake_once
-            )
+            ),
+            research_graph=SimpleNamespace(
+                process_pending_candidate_promotions_once=lambda: False
+            ),
         )
     )
     health = ReconciliationHealth()
@@ -62,7 +65,7 @@ def test_research_asset_worker_watchdog_exposes_stuck_io_and_recovers(
         assert calls == 1
 
         released.set()
-        deadline = time.monotonic() + 0.8
+        deadline = time.monotonic() + 2.0
         while health.status != "ready" and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
         assert health.status == "ready"

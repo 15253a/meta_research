@@ -90,7 +90,7 @@ class Fixture:
                 question="Estimate effect",
                 formal_plan_ref="plan",
                 obligations=[],
-                experiment_briefs=[{"objective": "Estimate effect"}],
+                work_briefs=[{"key": "b1", "goal": "Estimate effect"}],
                 plan_notes="",
                 stage_request_ref="request",
                 graph_ref="graph",

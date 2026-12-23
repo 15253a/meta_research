@@ -62,28 +62,29 @@ def _r8_five_run_scenario(tmp_path: Path):
             "All 5 fold-0 evaluations completed cleanly on fixed classifier_0_42 (seed=42); "
             "window-5 temporal smoothing consistently raises AUR (+0.1658 DeepLIFT, +0.1926 GradSHAP)."
         )
-        doc["summary"] = "Reproduced official baselines and verified local window-5 temporal aggregation gain."
-        doc["formal_runs"] = [
+        doc["runs"] = [
             {
                 "run_key": "fold0-official-baselines",
+                "status": "executed",
+                "summary": "Official baseline runs reproduced.",
                 "implementation_paths": ["implementation/v1"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run1.txt", "outputs/data/run2.txt"],
                 "evaluations": [
                     {
-                        "attempt_key": "deeplift-avg-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.3340},
                         "summary": "Official DeepLIFT (Average) matches reference baseline (CPD=0.1038, AUP=0.9355, AUR=0.3340).",
                         "verdict": "baseline_verified",
                     },
                     {
-                        "attempt_key": "ig-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.3294},
                         "summary": "Official Integrated Gradients baseline reproduced (CPD=0.1035, AUP=0.9347, AUR=0.3294).",
                         "verdict": "baseline_verified",
                     },
                     {
-                        "attempt_key": "gradshap-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.2902},
                         "summary": "Official GradSHAP baseline reproduced (CPD=0.1045, AUP=0.8925, AUR=0.2902).",
                         "verdict": "baseline_verified",
@@ -92,6 +93,8 @@ def _r8_five_run_scenario(tmp_path: Path):
             },
             {
                 "run_key": "fold0-local-temporal-ablation",
+                "status": "executed",
+                "summary": "Reproduced official baselines and verified local window-5 temporal aggregation gain.",
                 "implementation_paths": ["implementation/v2"],
                 "local_inputs": [
                     {"producer_run_key": "fold0-official-baselines", "artifact_path": "outputs/data/run1.txt"}
@@ -100,13 +103,13 @@ def _r8_five_run_scenario(tmp_path: Path):
                 "artifact_paths": ["outputs/data/run2.txt", "outputs/analysis/research-note.md"],
                 "evaluations": [
                     {
-                        "attempt_key": "deeplift-window5-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4998},
                         "summary": "DeepLIFT window-5 raises AUR +0.1658 (0.4998) and reduces CPD -0.0242.",
                         "verdict": "improved",
                     },
                     {
-                        "attempt_key": "gradshap-window5-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4819},
                         "summary": "GradSHAP window-5 reproduces temporal smoothing AUR gain (+0.1926 -> 0.4819).",
                         "verdict": "improved",
@@ -114,46 +117,49 @@ def _r8_five_run_scenario(tmp_path: Path):
                 ],
             },
         ]
-        doc["dataset_candidates"] = [
-            {
-                "artifact_path": "outputs/data/run1.txt",
-                "name": "HMM Fold0 Baseline Metrics Table",
-                "purpose": "Reusable fold-0 baseline metric table across DeepLIFT, IG, and GradSHAP.",
-            },
-            {
-                "artifact_path": "outputs/data/run2.txt",
-                "name": "HMM Fold0 Scratch Raw Dump",
-                "purpose": "Auxiliary unpromoted scratch dump kept in RM only.",
-            },
-        ]
-        doc["environment_candidates"] = [
-            {
-                "artifact_path": "implementation/v2",
-                "name": "HMM Temporal Attribution Runtime",
-                "purpose": "Pinned implementation snapshot for local temporal window attribution.",
-            },
-            {
-                "artifact_path": "implementation/v1",
-                "name": "Legacy Prototype Script",
-                "purpose": "Auxiliary baseline script kept in RM only.",
-            },
-        ]
-        doc["literature_candidates"] = [
-            {
-                "title": "Time-Series Saliency Evaluation Benchmark",
-                "source": "arXiv:2301.00001",
-                "fulltext_status": "obtained",
-                "artifact_path": "outputs/analysis/research-note.md",
-                "reading_summary": "Defines CPD/AUP/AUR evaluation protocol for temporal saliency.",
-                "record_ref": "arxiv:2301.00001",
-            },
-            {
-                "title": "Secondary Unpromoted Reference",
-                "source": "arXiv:2301.00002",
-                "fulltext_status": "missing",
-                "reading_summary": "Not selected for RG promotion.",
-            },
-        ]
+        doc["candidates"] = {
+            "datasets": [
+                {
+                    "path": "outputs/data/run1.txt",
+                    "semantic_key": "dataset:hmm-fold0-baseline-metrics-table",
+                    "summary": "Reusable fold-0 baseline metric table across DeepLIFT, IG, and GradSHAP.",
+                },
+                {
+                    "path": "outputs/data/run2.txt",
+                    "semantic_key": "dataset:hmm-fold0-scratch-raw-dump",
+                    "summary": "Auxiliary unpromoted scratch dump kept in RM only.",
+                },
+            ],
+            "environments": [
+                {
+                    "path": "implementation/v2",
+                    "semantic_key": "environment:hmm-temporal-attribution-runtime",
+                    "summary": "Pinned implementation snapshot for local temporal window attribution.",
+                },
+                {
+                    "path": "implementation/v1",
+                    "semantic_key": "environment:legacy-prototype-script",
+                    "summary": "Auxiliary baseline script kept in RM only.",
+                },
+            ],
+            "literature": [
+                {
+                    "path": "outputs/analysis/research-note.md",
+                    "paper_id": "arxiv:2301.00001",
+                    "title": "Time-Series Saliency Evaluation Benchmark",
+                    "source": "arXiv:2301.00001",
+                    "fulltext_status": "obtained",
+                    "summary": "Defines CPD/AUP/AUR evaluation protocol for temporal saliency.",
+                },
+                {
+                    "paper_id": "arxiv:2301.00002",
+                    "title": "Secondary Unpromoted Reference",
+                    "source": "arXiv:2301.00002",
+                    "fulltext_status": "missing",
+                    "summary": "Not selected for RG promotion.",
+                },
+            ],
+        }
 
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path, mutate)
     workspace_path = Path(evidence.workspace_path) if hasattr(evidence, "workspace_path") else None
@@ -225,13 +231,13 @@ def test_f4a_bundle_projection_and_retry_keep_all_5_metrics_note_and_short_candi
         assert isinstance(summary, dict), "target_commit_projection must attach shared result_summary"
         runs = summary["formal_runs"]
         assert len(runs) == 5
-        by_attempt = {item["attempt_key"]: item for item in runs}
-        assert by_attempt["deeplift-avg-fold0"]["metrics"]["metric:effect"] == pytest.approx(0.3340)
-        assert by_attempt["ig-fold0"]["metrics"]["metric:effect"] == pytest.approx(0.3294)
-        assert by_attempt["gradshap-fold0"]["metrics"]["metric:effect"] == pytest.approx(0.2902)
-        assert by_attempt["deeplift-window5-fold0"]["metrics"]["metric:effect"] == pytest.approx(0.4998)
-        assert by_attempt["gradshap-window5-fold0"]["metrics"]["metric:effect"] == pytest.approx(0.4819)
-        assert by_attempt["deeplift-window5-fold0"]["verdict"] == "improved"
+        by_key = {(item["run_key"], item["attempt_key"]): item for item in runs}
+        assert by_key[("fold0-official-baselines", "eval_0")]["metrics"]["metric:effect"] == pytest.approx(0.3340)
+        assert by_key[("fold0-official-baselines", "eval_1")]["metrics"]["metric:effect"] == pytest.approx(0.3294)
+        assert by_key[("fold0-official-baselines", "eval_2")]["metrics"]["metric:effect"] == pytest.approx(0.2902)
+        assert by_key[("fold0-local-temporal-ablation", "eval_0")]["metrics"]["metric:effect"] == pytest.approx(0.4998)
+        assert by_key[("fold0-local-temporal-ablation", "eval_1")]["metrics"]["metric:effect"] == pytest.approx(0.4819)
+        assert by_key[("fold0-local-temporal-ablation", "eval_0")]["verdict"] == "improved"
         assert "window-5 temporal smoothing" in (summary.get("notes") or "")
         assert summary["research_notes"]
         assert "0.4998" in summary["research_notes"][0]["excerpt"]
@@ -305,10 +311,17 @@ def test_f4b_complete_bundle_action_maps_deterministically_to_strategy_complete(
     adapter, runner = _bundle_adapter(
         f4b_dir,
         {
-            "action": "complete_bundle",
-            "strategy_update": None,
-            "replan_basis": None,
-            "rationale": "Target 1 reproduced all official baselines and verified local window-5 AUR gain (+0.1658).",
+            "action": "close_bundle",
+            "targets": None,
+            "brief_reports": [
+                {
+                    "brief_key": "experiment:structure",
+                    "execution": "full",
+                    "note": "Target 1 reproduced all official baselines and verified local window-5 AUR gain (+0.1658).",
+                }
+            ],
+            "notes": "Target 1 reproduced all official baselines and verified local window-5 AUR gain (+0.1658).",
+            "escalation": None,
         },
         durable=True,
     )
@@ -316,11 +329,10 @@ def test_f4b_complete_bundle_action_maps_deterministically_to_strategy_complete(
     schema = _target_batch_schema(req)
     assert schema["properties"]["action"]["enum"] == [
         "propose_targets",
-        "complete_bundle",
-        "replan_required",
+        "close_bundle",
     ]
     result = adapter.propose_target_batch(req)
-    assert result.action == "complete_bundle"
+    assert result.action == "close_bundle"
     assert result.replan_basis is None
     assert result.strategy_update["candidates"] == []
     assert result.strategy_update["strategy_complete"] is True
@@ -379,30 +391,23 @@ def test_f5a_rg_overview_and_literature_page_expose_snapshot_short_cards_without
         assert "literature_snapshot_summary" not in plan_view
         assert "target_result_summaries" not in plan_view
 
-        # rg_overview.literature carries bounded snapshot short pointer + exact reader.
+        # rg_overview.literature carries pure-SQL snapshot_count & paper_count (no embedded pointers).
         overview = build_rg_overview(
             rg, rm, quest_ref=quest["quest_ref"], current_question_ref=quest["question_ref"]
         )
         assert overview is not None
         assert len(canonical_json(overview).encode("utf-8")) <= RG_OVERVIEW_MAX_BYTES
         lit_overview = overview["literature"]
-        assert "snapshots" in lit_overview and len(lit_overview["snapshots"]) >= 1
-        snap_ptr = lit_overview["snapshots"][0]
-        snap_ref = snap_ptr["snapshot_ref"]
-        assert snap_ref.startswith("literature_snapshot_")
-        assert snap_ptr["paper_count"] >= 1
-        assert snap_ptr["reader"] == {
-            "operation_id": "research_memory.content.read",
-            "arguments": {"source_ref": snap_ref, "version_ref": snap_ref},
-        }
-        assert len(snap_ptr["one_line"]) <= 120
+        assert lit_overview["snapshot_count"] >= 1
+        assert lit_overview["paper_count"] >= 1
 
-        # research_graph.literature.page(query="") exposes BOTH paginated items AND bounded snapshot short cards.
-        page = discover_literature(rg, rm, quest_ref=quest["quest_ref"], query="", limit=2)
-        assert len(page["items"]) <= 2
-        assert "snapshots" in page and len(page["snapshots"]) >= 1
-        snap_card = page["snapshots"][0]
-        assert snap_card["snapshot_ref"] == snap_ref
+        # research_graph.literature.page(entry_kind="snapshots") exposes paginated LiteratureSnapshot cards.
+        snap_page = discover_literature(rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="", limit=2)
+        assert len(snap_page["items"]) >= 1
+        snap_card = snap_page["items"][0]
+        snap_ref = snap_card["snapshot_ref"]
+        assert snap_ref.startswith("literature_snapshot_")
+        assert snap_card["paper_count"] >= 1
         assert snap_card["kind"] == "LiteratureSnapshot"
         assert snap_card["reader"] == {
             "operation_id": "research_memory.content.read",
@@ -423,20 +428,19 @@ def test_f5a_rg_overview_and_literature_page_expose_snapshot_short_cards_without
         assert read_res["selected_evidence_binding"]["source_kind"] == "LiteratureSnapshot"
         assert read_res["selected_evidence_binding"]["evidence_ref"] == snap_ref
 
-        # Non-matching keyword query filters both items and snapshots cleanly.
+        # Non-matching keyword query filters cleanly.
         empty_page = discover_literature(
-            rg, rm, quest_ref=quest["quest_ref"], query="definitely_nonexistent_xyz_999"
+            rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="definitely_nonexistent_xyz_999"
         )
         assert empty_page["items"] == []
-        assert empty_page["snapshots"] == []
         assert empty_page["total"] == 0 and "result_state" not in empty_page
 
         # Foreign Quest cannot see this Quest's LiteratureSnapshot on either shelf.
         foreign_overview = build_rg_overview(rg, rm, quest_ref="quest_foreign_isolated")
         assert foreign_overview is not None
-        assert not foreign_overview["literature"].get("snapshots")
-        foreign_page = discover_literature(rg, rm, quest_ref="quest_foreign_isolated", query="")
-        assert foreign_page["snapshots"] == []
+        assert foreign_overview["literature"]["snapshot_count"] == 0
+        foreign_page = discover_literature(rg, rm, quest_ref="quest_foreign_isolated", entry_kind="snapshots", query="")
+        assert foreign_page["items"] == []
     finally:
         runtime.close()
 
@@ -463,14 +467,18 @@ def test_f5b_plan_discovers_and_binds_snapshot_from_literature_page_with_empty_c
             rg = self.runtime.owners.research_graph
             rm = self.runtime.owners.research_memory
             quest_ref = request.context_pack["accepted_question_binding"]["quest_ref"]
-            page = discover_literature(rg, rm, quest_ref=quest_ref, query="")
-            snap_card = page["snapshots"][0]
+            page = discover_literature(rg, rm, quest_ref=quest_ref, entry_kind="snapshots", query="")
+            snap_card = page["items"][0]
             read_res = read_content(rg, rm, quest_ref=quest_ref, **snap_card["reader"]["arguments"])
-            self.selected_evidence_bindings = [read_res["selected_evidence_binding"]]
+            assert read_res["text"]
             doc = super()._document(request)
-            doc["coverage"][0]["evidence_uses"][0]["supported_claim"] = "Literature snapshot covers prior work."
-            doc["coverage"][0]["evidence_uses"][0]["support_boundary"] = "Synthesis snapshot scope only."
-            return _with_derived_answer_contract_hash(doc, request)
+            doc["obligations"][0]["evidence_uses"] = [
+                {
+                    "evidence_ref": snap_card["snapshot_ref"],
+                    "claim": "Literature snapshot covers prior work within synthesis snapshot scope.",
+                }
+            ]
+            return doc
 
     plan_skill = _ShelfDiscoveryPlan()
     runtime = _reasoning_runtime(
@@ -485,10 +493,10 @@ def test_f5b_plan_discovers_and_binds_snapshot_from_literature_page_with_empty_c
         _finish_idea_stage(runtime)
         _finish_plan_and_skipped_bundle(runtime)
         bundle_req = runtime.owners.advancement_engine.query_bundle_stage_request(quest["cycle_ref"])
-        selected = bundle_req.accepted_formal_plan.plan_document["source_bindings"]["selected_evidence_bindings"]
+        selected = bundle_req.accepted_formal_plan.plan_document["selected_evidence_bindings"]
         assert len(selected) == 1
-        assert selected[0]["source_kind"] == "LiteratureSnapshot"
-        assert selected[0]["evidence_ref"].startswith("literature_snapshot_")
+        assert selected[0]["entity_kind"] == "literature_snapshot"
+        assert selected[0]["canonical_ref"].startswith("literature_snapshot_")
     finally:
         runtime.close()
 
@@ -528,8 +536,8 @@ def test_f6a_candidates_promote_zero_hash_idempotent_parent_reuse_and_reconcile(
             lit_rows = conn.execute(
                 text("SELECT ref, payload_json FROM rg_literature_facts WHERE kind = 'register'")
             ).all()
-        assert len(ds_rows) == 1 and json.loads(ds_rows[0].payload_json)["name"] == "HMM Fold0 Baseline Metrics Table"
-        assert len(env_rows) == 1 and json.loads(env_rows[0].payload_json)["name"] == "HMM Temporal Attribution Runtime"
+        assert len(ds_rows) == 1 and json.loads(ds_rows[0].payload_json)["name"] == "dataset:hmm-fold0-baseline-metrics-table"
+        assert len(env_rows) == 1 and json.loads(env_rows[0].payload_json)["name"] == "environment:hmm-temporal-attribution-runtime"
         assert len(lit_rows) == 1
 
         # Re-calling with same effect_id is 100% idempotent.
@@ -823,9 +831,9 @@ def test_presentation_denoising_strips_section_receipts_and_hashes_while_preserv
     # Underlying context_pack is untouched!
     assert pack == pack_before
     assert canonical_hash(pack) == pack_hash
-    # Top-level identity fields stay intact!
+    # Top-level identity fields stay intact while 64-hex context_pack_hash is omitted!
     assert view["source_context_pack_ref"] == "ctx_denoise_1"
-    assert view["source_context_pack_hash"] == pack_hash
+    assert "source_context_pack_hash" not in view
     # Zero internal receipt/hash noise anywhere in sections!
     assert _collect_forbidden_noise_keys(view["sections"]) == []
     # 64-hex evidence_basis_ref stripped from literature_binding.records_preview!
@@ -834,7 +842,7 @@ def test_presentation_denoising_strips_section_receipts_and_hashes_while_preserv
     # Reader arguments MUST stay intact (never stripped)!
     cb = view["sections"]["creation_basis"]
     assert "basis_hash" not in cb
-    assert cb["reader"]["arguments"]["expected_basis_hash"] == "e" * 64
+    assert "expected_basis_hash" not in cb["reader"]["arguments"]
     assert cb["reader"]["arguments"]["basis_ref"] == "creation_basis_1"
     leaf_reader = view["sections"]["plan_evidence_input"]["evidence_reuse_closure"][0]["reader"]
     assert leaf_reader["arguments"] == {
@@ -1046,7 +1054,7 @@ def test_p1_1_p1_3_p1_4_candidates_promote_preflight_unicode_keys_and_subpath_re
             effect_id="promote-preflight-subpath-lit",
         )
         assert err_b.get("isError") is True
-        assert "candidate_promote_literature_subpath_unsupported" in canonical_json(err_b)
+        assert "content_selection_not_found" in canonical_json(err_b)
         with runtime._database.read() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM rg_datasets")).scalar_one() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM rg_candidate_promote_commands")).scalar_one() == 0
@@ -1066,25 +1074,29 @@ def test_p0_2_p1_5_p1_8_target_summary_short_id_override_compact_budget_and_non_
     # P0-2: Forged declaration candidate_id MUST NOT override generated short ID.
     indexed = assign_candidate_short_ids(
         {
-            "dataset_candidates": [
-                {"name": "First", "artifact_path": "a.csv", "candidate_id": "D9"},
-                {"name": "Second", "artifact_path": "b.csv", "candidate_id": "D1"},
-            ]
+            "candidates": {
+                "datasets": [
+                    {"name": "First", "path": "a.csv", "candidate_id": "D9"},
+                    {"name": "Second", "path": "b.csv", "candidate_id": "D1"},
+                ]
+            }
         }
     )
     assert [item["candidate_id"] for item in indexed["datasets"]] == ["D1", "D2"]
 
     # P1-5 & P1-8: Oversized 25k-char metric stays <= 4096 B in compact mode, and blocked runs surface.
     def _mutate_with_blocked(doc: dict[str, object]) -> None:
-        doc["formal_runs"] = [
+        doc["runs"] = [
             {
                 "run_key": "executed-run-1",
+                "status": "executed",
+                "summary": "Primary executed run.",
                 "implementation_paths": ["implementation/v1"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run1.txt", "outputs/data/run2.txt"],
                 "evaluations": [
                     {
-                        "attempt_key": "eval-1",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.42},
                         "summary": "Primary executed evaluation.",
                         "verdict": "improved",
@@ -1093,8 +1105,8 @@ def test_p0_2_p1_5_p1_8_target_summary_short_id_override_compact_budget_and_non_
             },
             {
                 "run_key": "blocked-ablated-run",
-                "status": "blocked",
-                "reason": "Missing GPU memory for 64B probe",
+                "status": "not_executed",
+                "summary": "Missing GPU memory for 64B probe",
             },
         ]
 
@@ -1127,7 +1139,7 @@ def test_p0_2_p1_5_p1_8_target_summary_short_id_override_compact_budget_and_non_
             rg, target_ref=handle.target_ref, commit_ref=commit.commit_ref, commit=commit, compact=False
         )
         assert any(
-            item["run_key"] == "blocked-ablated-run" and item["status"] == "blocked"
+            item["run_key"] == "blocked-ablated-run" and item["status"] == "not_executed"
             for item in full["non_executed_runs"]
         )
     finally:
@@ -1149,28 +1161,26 @@ def test_p0_3_p1_11_literature_shelf_tampered_revision_blocked_and_snapshot_pagi
         rg = runtime.owners.research_graph
         rm = runtime.owners.research_memory
 
-        # P1-11: Snapshot-only match yields result_state='matches' even when items==[],
-        # and snapshot_offset paginates cleanly with query_revision.
-        page0 = discover_literature(rg, rm, quest_ref=quest["quest_ref"], query="", limit=5)
-        assert len(page0["snapshots"]) >= 1
-        snap_only = discover_literature(rg, rm, quest_ref=quest["quest_ref"], query="LiteratureSnapshot", limit=5)
-        assert snap_only["items"] == []
-        assert len(snap_only["snapshots"]) == 1
+        # P1-11: entry_kind="snapshots" paginates cleanly with offset + query_revision.
+        page0 = discover_literature(rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="", limit=5)
+        assert len(page0["items"]) >= 1
+        snap_only = discover_literature(rg, rm, quest_ref=quest["quest_ref"], entry_kind="snapshots", query="LiteratureSnapshot", limit=5)
+        assert len(snap_only["items"]) == 1
         assert "result_state" not in snap_only
         page_after = discover_literature(
             rg,
             rm,
             quest_ref=quest["quest_ref"],
+            entry_kind="snapshots",
             query="",
             limit=5,
-            snapshot_offset=len(page0["snapshots"]),
+            offset=len(page0["items"]),
             query_revision=page0["query_revision"],
         )
-        assert page_after["snapshots"] == []
-        assert page_after["snapshots_next_offset"] is None
+        assert page_after["items"] == []
+        assert page_after["next_offset"] is None
 
         # P0-3: Tampering rm_question_literature_revisions.receipt_hash MUST hide quest_ref IS NULL snapshot
-        # (overview hides it, query_quest_literature_snapshot_cards returns [], discover_literature rejects tamper).
         from meta_research.owners.common import OwnerConflict
         from meta_research.research_content import query_quest_literature_snapshot_cards
 
@@ -1180,11 +1190,6 @@ def test_p0_3_p1_11_literature_shelf_tampered_revision_blocked_and_snapshot_pagi
                 {"bad": "0" * 64},
             )
             conn.execute(text("UPDATE rm_literature_snapshots SET quest_ref = NULL"))
-        tampered_overview = build_rg_overview(
-            rg, rm, quest_ref=quest["quest_ref"], current_question_ref=quest["question_ref"]
-        )
-        assert tampered_overview is not None
-        assert not tampered_overview["literature"].get("snapshots")
         with runtime._database.read() as conn:
             cards, total, next_off, _revs = query_quest_literature_snapshot_cards(
                 conn, rm, quest_ref=quest["quest_ref"], limit=5

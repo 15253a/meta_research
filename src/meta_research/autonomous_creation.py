@@ -225,6 +225,8 @@ class AutonomousCreationService:
         draft = _mapping_field(checkpoint, "checkpoint")
         outcome = _mapping_field(draft, "scientific_outcome")
         scope = _mapping_field(draft, "autonomous_scope")
+        if scope.get("acquisition_mode") == "direct":
+            raise OwnerConflict("autonomous_creation_direct_question_forbidden")
         if outcome.get("outcome_ref") != source_scientific_outcome_ref:
             raise OwnerConflict("autonomous_creation_source_invalid")
         checkpoint_hash = _require_ref(_field(checkpoint, "checkpoint_hash"), "reasoning_checkpoint_hash_invalid")
@@ -606,7 +608,7 @@ class AutonomousCreationService:
             return True
         if facts.dispatch is None:
             self._advancement_engine.authorize_autonomous_question_dispatch(
-                context={**facts.context, "checkpoint": {"ref": facts.checkpoint_ref, "hash": _field(candidate, "checkpoint_hash")}, "scope_hash": _field(candidate, "autonomous_scope_hash")},
+                context=facts.context,
                 content=facts.content,
                 idempotency_key=_key(
                     "autonomous-dispatch",
@@ -743,7 +745,11 @@ class AutonomousCreationService:
         )
         if checkpoint is None:
             return None
-        outcome = _mapping_field(_mapping_field(checkpoint, "checkpoint"), "scientific_outcome")
+        checkpoint_draft = _mapping_field(checkpoint, "checkpoint")
+        scope = checkpoint_draft.get("autonomous_scope")
+        if isinstance(scope, dict) and scope.get("acquisition_mode") == "direct":
+            return None
+        outcome = _mapping_field(checkpoint_draft, "scientific_outcome")
         outcome_ref = _require_ref(outcome.get("outcome_ref"), "scientific_outcome_ref_invalid")
         return self.start(
             reasoning_checkpoint_ref=checkpoint_ref,

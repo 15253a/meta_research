@@ -19,19 +19,23 @@ def test_baseline_and_stage_history_return_directly_callable_cross_quest_readers
     runtime, graph, quest, baseline, variant = completed_work
     channel = _channel(runtime, _external_context(_scope(runtime, quest_ref="other-selected-quest")))
     page = _accepted(_call(runtime, channel, "research_graph.baselines.read", baseline_ref=baseline,
-        relation="variants", source_quest_ref=quest))
+        section="variants", source_quest_ref=quest))
     selected = follow(runtime, channel, page["result"]["reusable_entities"]["items"][0]["reader"])
-    run_reader = selected["result"]["reusable_entities"]["items"][0]["runs"][0]["reader"]
+    assert selected["status"] == "accepted"
+    runs_page = _accepted(_call(runtime, channel, "research_graph.baselines.read", baseline_ref=baseline,
+        section="runs", variant_ref=variant, source_quest_ref=quest))
+    run_reader = runs_page["result"]["reusable_entities"]["items"][0]["reader"]
     assert follow(runtime, channel, run_reader)["status"] == "accepted"
     artifacts = _accepted(_call(runtime, channel, "research_graph.baselines.read", baseline_ref=baseline,
-        relation="artifacts", source_quest_ref=quest))
+        section="artifacts", source_quest_ref=quest))
     follow(runtime, channel, artifacts["result"]["reusable_entities"]["items"][0]["reader"])
     question = runtime.owners.advancement_engine.query_foreground(quest)["question_ref"]
     history = _accepted(_call(runtime, channel, "research_graph.question_history.read",
         question_ref=question, source_quest_ref=quest))
     observed = 0
     for cycle in history["items"]:
-        for stage in cycle["stages"]:
+        detail = follow(runtime, channel, cycle["reader"])
+        for stage in detail["stages"]:
             for key in ("reader", "basis_reader"):
                 if key in stage:
                     follow(runtime, channel, stage[key])

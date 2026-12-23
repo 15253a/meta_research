@@ -15,11 +15,10 @@ from test_bundle_skill_adapter import (
 def _question(optional_empty=False):
     return {
         "title": "区分形态和器件漂移",
-        "unknown_statement": "器件变化如何影响形态判定？" * 260 + "问题末尾限定：只研究已选器件。",
-        "answer_shape": "说明可识别的差异、负结果与不确定性。",
-        "applicability_scope": "仅适用于已冻结的观察协议。",
-        "background_context": "" if optional_empty else "背景原文 " * 500 + "背景末尾事实。",
-        "requirements_constraints": "" if optional_empty else "约束原文 " * 500 + "约束末尾：不得删去负结果。",
+        "objective": "器件变化如何影响形态判定？" * 260 + "问题末尾限定：只研究已选器件。",
+        "completion_criteria": "说明可识别的差异、负结果与不确定性。",
+        "background": "" if optional_empty else "背景原文 " * 500 + "背景末尾事实。",
+        "scope_and_constraints": ("仅适用于已冻结的观察协议。" + " " + "" if optional_empty else "约束原文 " * 500 + "约束末尾：不得删去负结果。").strip(),
     }
 
 
@@ -70,7 +69,7 @@ def test_bundle_first_provider_request_delivers_all_six_frozen_question_fields(t
         k: v for k, v in request.context_pack["accepted_question_binding"].items()
         if k != "content_hash"
     }
-    assert view["reader"]["context_pack_ref"] == request.context_pack_ref
+    assert view["reader"]["arguments"]["context_pack_ref"] == request.context_pack_ref
 
 
 def test_bundle_rejection_resumes_original_root_without_repeating_question_or_plan(tmp_path):

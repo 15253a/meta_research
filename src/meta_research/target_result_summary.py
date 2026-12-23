@@ -22,9 +22,9 @@ from sqlalchemy import text
 
 
 CANDIDATE_ID_PREFIXES: tuple[tuple[str, str, str], ...] = (
-    ("dataset_candidates", "datasets", "D"),
-    ("environment_candidates", "environments", "E"),
-    ("literature_candidates", "literature", "L"),
+    ("datasets", "datasets", "D"),
+    ("environments", "environments", "E"),
+    ("literature", "literature", "L"),
 )
 DEFAULT_MAX_FORMAL_RUNS = 25
 DEFAULT_NOTE_MAX_CHARS = 2000
@@ -294,7 +294,7 @@ def _extract_raw_result_metric_tokens(
     except ValueError:
         return {}
     formal_runs_span = next(
-        ((vs, ve) for k, _vd, vs, ve in top_entries if k == "formal_runs"),
+        ((vs, ve) for k, _vd, vs, ve in top_entries if k == "runs"),
         None,
     )
     if formal_runs_span is None:
@@ -322,21 +322,19 @@ def _extract_raw_result_metric_tokens(
             eval_spans, _ = _extract_raw_json_array_spans(raw_result_document_json, evals_start)
         except ValueError:
             continue
-        for eval_start, _eval_end in eval_spans:
+        for eval_idx, (eval_start, _eval_end) in enumerate(eval_spans):
             try:
                 eval_entries, _ = _extract_raw_json_object_entries(
                     raw_result_document_json, eval_start
                 )
             except ValueError:
                 continue
-            attempt_key: str | None = None
+            attempt_key = f"eval_{eval_idx}"
             metrics_start: int | None = None
             for k, vd, vs, _ve in eval_entries:
-                if k == "attempt_key" and raw_result_document_json[vs : vs + 1] == '"' and vd.strip():
-                    attempt_key = vd.strip()
-                elif k == "metrics":
+                if k == "metrics":
                     metrics_start = vs
-            if not attempt_key or metrics_start is None:
+            if metrics_start is None:
                 continue
             try:
                 metric_entries, _ = _extract_raw_json_object_entries(
@@ -448,7 +446,7 @@ def _resolve_method_label(
             val = _trim_text(doc_run.get(field), 120)
             if val:
                 candidates.append(val)
-        vr = doc_run.get("variant_recipe")
+        vr = doc_run.get("variant") if isinstance(doc_run.get("variant"), dict) else doc_run.get("variant_recipe")
         if isinstance(vr, dict):
             for field in ("variant_key", "label", "name", "method_key"):
                 val = _trim_text(vr.get(field), 120)
@@ -505,7 +503,8 @@ def assign_candidate_short_ids(
     Both T2-D3 (display projection) and T2-D4 (research_graph.candidates.promote)
     MUST call this function so short IDs are 100% identical across display and write.
     """
-    payload = source if isinstance(source, dict) else {}
+    raw_cands = source.get("candidates") if isinstance(source, dict) else None
+    payload = raw_cands if isinstance(raw_cands, dict) else {}
     indexed: dict[str, list[dict[str, object]]] = {
         "datasets": [],
         "environments": [],
@@ -534,35 +533,49 @@ def summarize_candidates_for_model(
     counts = {key: len(items) for key, items in indexed.items()}
     truncated = any(count > max_per_kind for count in counts.values())
 
-    datasets = [
-        {
-            "candidate_id": item["candidate_id"],
-            "name": _trim_text(item.get("name"), 160) or "",
-            "artifact_path": str(item.get("artifact_path") or ""),
-            "purpose": _trim_text(item.get("purpose"), 240) or "",
-        }
-        for item in indexed["datasets"][:max_per_kind]
-    ]
-    environments = [
-        {
-            "candidate_id": item["candidate_id"],
-            "name": _trim_text(item.get("name"), 160) or "",
-            "artifact_path": str(item.get("artifact_path") or ""),
-            "purpose": _trim_text(item.get("purpose"), 240) or "",
-        }
-        for item in indexed["environments"][:max_per_kind]
-    ]
-    literature: list[dict[str, object]] = []
-    for item in indexed["literature"][:max_per_kind]:
+    datasets: list[dict[str, object]] = []
+    for item in indexed["datasets"][:max_per_kind]:
         card: dict[str, object] = {
             "candidate_id": item["candidate_id"],
-            "title": _trim_text(item.get("title"), 180) or "",
-            "source": _trim_text(item.get("source"), 160) or "",
-            "fulltext_status": str(item.get("fulltext_status") or ""),
-            "reading_summary": _trim_text(item.get("reading_summary"), 240) or "",
+            "path": str(item.get("path") or ""),
+            "summary": _trim_text(item.get("summary"), 240) or "",
         }
-        if isinstance(item.get("artifact_path"), str) and item["artifact_path"].strip():
-            card["artifact_path"] = item["artifact_path"]
+        if isinstance(item.get("source_dataset_refs"), list):
+            card["source_dataset_refs"] = list(item["source_dataset_refs"])
+        if isinstance(item.get("semantic_key"), str) and item["semantic_key"].strip():
+            card["semantic_key"] = item["semantic_key"].strip()
+        if isinstance(item.get("processing"), str) and item["processing"].strip():
+            card["processing"] = _trim_text(item["processing"], 400) or ""
+        datasets.append(card)
+    environments: list[dict[str, object]] = []
+    for item in indexed["environments"][:max_per_kind]:
+        card = {
+            "candidate_id": item["candidate_id"],
+            "path": str(item.get("path") or ""),
+            "summary": _trim_text(item.get("summary"), 240) or "",
+        }
+        if isinstance(item.get("source_environment_refs"), list):
+            card["source_environment_refs"] = list(item["source_environment_refs"])
+        if isinstance(item.get("semantic_key"), str) and item["semantic_key"].strip():
+            card["semantic_key"] = item["semantic_key"].strip()
+        if isinstance(item.get("processing"), str) and item["processing"].strip():
+            card["processing"] = _trim_text(item["processing"], 400) or ""
+        environments.append(card)
+    literature: list[dict[str, object]] = []
+    for item in indexed["literature"][:max_per_kind]:
+        card = {
+            "candidate_id": item["candidate_id"],
+            "summary": _trim_text(item.get("summary"), 240) or "",
+            "fulltext_status": str(item.get("fulltext_status") or ""),
+        }
+        if isinstance(item.get("path"), str) and item["path"].strip():
+            card["path"] = item["path"]
+        if isinstance(item.get("paper_id"), str) and item["paper_id"].strip():
+            card["paper_id"] = item["paper_id"].strip()
+        if isinstance(item.get("title"), str) and item["title"].strip():
+            card["title"] = _trim_text(item["title"], 180) or ""
+        if isinstance(item.get("source"), str) and item["source"].strip():
+            card["source"] = _trim_text(item["source"], 160) or ""
         if isinstance(item.get("record_ref"), str) and item["record_ref"].strip():
             card["record_ref"] = item["record_ref"]
         literature.append(card)
@@ -647,7 +660,7 @@ def _query_immutable_formal_runs(
     )
     doc_runs_by_key: dict[str, dict[str, object]] = {}
     if include_display_fields and isinstance(result_document, dict):
-        for raw_run in result_document.get("formal_runs") or ():
+        for raw_run in result_document.get("runs") or ():
             if isinstance(raw_run, dict) and isinstance(raw_run.get("run_key"), str):
                 doc_runs_by_key[raw_run["run_key"].strip()] = raw_run
     local_qual = (
@@ -858,7 +871,7 @@ def _extract_non_executed_runs(
 ) -> list[dict[str, object]]:
     if not isinstance(result_document, dict):
         return []
-    raw_runs = result_document.get("formal_runs")
+    raw_runs = result_document.get("runs")
     if not isinstance(raw_runs, list):
         return []
     non_executed: list[dict[str, object]] = []
@@ -882,7 +895,7 @@ def _extract_non_executed_runs(
             continue
         raw_evals = item.get("evaluations")
         if isinstance(raw_evals, list):
-            for ev in raw_evals:
+            for ev_idx, ev in enumerate(raw_evals):
                 if not isinstance(ev, dict):
                     continue
                 ev_status = ev.get("status")
@@ -893,6 +906,8 @@ def _extract_non_executed_runs(
                     ev_entry["run_key"] = item["run_key"].strip()
                 if isinstance(ev.get("attempt_key"), str) and ev["attempt_key"].strip():
                     ev_entry["attempt_key"] = ev["attempt_key"].strip()
+                else:
+                    ev_entry["attempt_key"] = f"eval_{ev_idx}"
                 ev_reason = _trim_text(
                     ev.get("reason") or ev.get("summary") or ev.get("notes"),
                     reason_cap,
@@ -990,7 +1005,6 @@ def project_target_result_summary(
     result_document: dict[str, object] | None = None
     raw_research_notes: list[dict[str, object]] = []
     resolved_commit_ref = commit_ref or (getattr(commit, "commit_ref", None) if commit is not None else None)
-    result_disposition = getattr(commit, "result_disposition", None) if commit is not None else None
     fallback_commit = commit
 
     if research_graph is not None and hasattr(research_graph, "_database"):
@@ -1005,10 +1019,10 @@ def project_target_result_summary(
                     ),
                     {"target_ref": target_ref},
                 ).first()
-                if resolved_commit_ref is None or result_disposition is None or (meas_row is None and fallback_commit is None):
+                if resolved_commit_ref is None or (meas_row is None and fallback_commit is None):
                     commit_row = connection.execute(
                         text(
-                            "SELECT commit_ref, evaluation_attempt_ref, result_disposition, closure_json "
+                            "SELECT commit_ref, evaluation_attempt_ref, closure_json "
                             "FROM rg_target_commits WHERE target_ref = :target_ref"
                         ),
                         {"target_ref": target_ref},
@@ -1016,8 +1030,6 @@ def project_target_result_summary(
                     if commit_row is not None:
                         if resolved_commit_ref is None:
                             resolved_commit_ref = str(commit_row.commit_ref)
-                        if result_disposition is None and commit_row.result_disposition is not None:
-                            result_disposition = str(commit_row.result_disposition)
                         if fallback_commit is None and commit_row.closure_json:
                             try:
                                 parsed_closure = json.loads(str(commit_row.closure_json))
@@ -1028,7 +1040,6 @@ def project_target_result_summary(
                                     commit_ref=str(commit_row.commit_ref),
                                     target_ref=target_ref,
                                     evaluation_attempt_ref=commit_row.evaluation_attempt_ref,
-                                    result_disposition=commit_row.result_disposition,
                                     closure=parsed_closure,
                                 )
                 if meas_row is not None:
@@ -1067,15 +1078,12 @@ def project_target_result_summary(
     notes_text = _trim_text(doc.get("notes"), notes_cap)
     summary_text = _trim_text(doc.get("summary"), summary_cap)
     non_executed_runs = _extract_non_executed_runs(doc, reason_cap=run_summary_cap)
-    if result_disposition is None and isinstance(doc.get("result_disposition"), str):
-        result_disposition = doc["result_disposition"]
 
     shown_runs = formal_runs[:max_runs]
     result: dict[str, object] = {
         "schema_ref": "meta-research/target-result-summary/v1",
         "target_ref": target_ref,
         **({"commit_ref": resolved_commit_ref} if resolved_commit_ref else {}),
-        **({"result_disposition": result_disposition} if result_disposition is not None else {}),
         "formal_runs": shown_runs,
         "formal_runs_total": len(formal_runs),
         "formal_runs_truncated": len(formal_runs) > len(shown_runs),
@@ -1140,14 +1148,13 @@ def project_target_display_summary(
     raw_research_notes: list[dict[str, object]] = []
     result_asset_version_ref: str | None = None
     resolved_commit_ref = commit_ref or (getattr(commit, "commit_ref", None) if commit is not None else None)
-    result_disposition = getattr(commit, "result_disposition", None) if commit is not None else None
     fallback_commit = commit
     raw_closure_json: str | None = None
     cache_key: tuple[object, ...] | None = None
 
     def _load_from_connection(conn: Any) -> dict[str, object] | None:
         nonlocal formal_runs, result_document, raw_result_document_json, raw_research_notes
-        nonlocal result_asset_version_ref, resolved_commit_ref, result_disposition
+        nonlocal result_asset_version_ref, resolved_commit_ref
         nonlocal fallback_commit, raw_closure_json, cache_key
         from meta_research.research_notes import manifest_research_notes
 
@@ -1160,7 +1167,7 @@ def project_target_display_summary(
         ).first()
         commit_row = conn.execute(
             text(
-                "SELECT commit_ref, evaluation_attempt_ref, result_disposition, closure_json "
+                "SELECT commit_ref, evaluation_attempt_ref, closure_json "
                 "FROM rg_target_commits WHERE target_ref = :target_ref"
             ),
             {"target_ref": target_ref},
@@ -1191,8 +1198,6 @@ def project_target_display_summary(
         if commit_row is not None:
             if resolved_commit_ref is None:
                 resolved_commit_ref = str(commit_row.commit_ref)
-            if result_disposition is None and commit_row.result_disposition is not None:
-                result_disposition = str(commit_row.result_disposition)
             if isinstance(commit_row.closure_json, str):
                 raw_closure_json = commit_row.closure_json
             if fallback_commit is None and commit_row.closure_json:
@@ -1205,7 +1210,6 @@ def project_target_display_summary(
                         commit_ref=str(commit_row.commit_ref),
                         target_ref=target_ref,
                         evaluation_attempt_ref=commit_row.evaluation_attempt_ref,
-                        result_disposition=commit_row.result_disposition,
                         closure=parsed_closure,
                     )
         if meas_row is not None:
@@ -1297,8 +1301,6 @@ def project_target_display_summary(
     notes_text = _trim_text(doc.get("notes"), 480)
     summary_text = _trim_text(doc.get("summary"), 360)
     non_executed_runs = _extract_non_executed_runs(doc, reason_cap=240)
-    if result_disposition is None and isinstance(doc.get("result_disposition"), str):
-        result_disposition = doc["result_disposition"]
 
     projected_notes = _project_research_notes(raw_research_notes, note_max_chars=note_max_chars, max_notes=2)
     primary_note = projected_notes[0] if projected_notes else None
@@ -1336,7 +1338,6 @@ def project_target_display_summary(
     summary_payload: dict[str, object] = {
         "target_ref": target_ref,
         "commit_ref": resolved_commit_ref,
-        "result_disposition": result_disposition,
         "metrics_rows": metrics_rows,
         "metrics_rows_total": len(formal_runs),
         "metrics_rows_truncated": len(formal_runs) > len(metrics_rows),
@@ -1360,7 +1361,7 @@ def compact_target_commit_card(record: dict[str, object]) -> dict[str, object]:
     full structured `result_summary` (metrics, notes, research_notes, candidate short IDs).
     """
     card: dict[str, object] = {}
-    for key in ("commit_ref", "target_ref", "result_disposition"):
+    for key in ("commit_ref", "target_ref"):
         if key in record and record[key] is not None:
             card[key] = deepcopy(record[key])
     if isinstance(record.get("result_summary"), dict):

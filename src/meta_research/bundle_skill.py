@@ -408,6 +408,7 @@ class BundleDispatchRequest:
     quest_goal_revision: dict[str, object] | None = None
     replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_inbox_checkpoints: tuple[dict[str, object], ...] = ()
+    rg_overview: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -448,6 +449,8 @@ class BundleTargetBatchRequest:
     quest_goal_revision: dict[str, object] | None = None
     replayable_continuation_attempts: tuple[tuple[str, str, int], ...] = ()
     replayable_inbox_checkpoints: tuple[dict[str, object], ...] = ()
+    rg_overview: dict[str, object] | None = None
+    executed_brief_keys: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -600,10 +603,10 @@ def validate_bundle_target_batch_result(
         or request.base_generation < 0
         or not _rolling_native_result_matches(request, result.native_session_ref)
         or not result.adapter_kind
-        or result.action not in {"propose_targets", "complete_bundle", "replan_required"}
+        or result.action not in {"propose_targets", "close_bundle", "complete_bundle", "replan_required"}
         or not isinstance(result.rationale, str)
         or not result.rationale.strip()
-        or len(result.rationale) > 1000
+        or len(result.rationale) > (4000 if result.action == "close_bundle" else 1000)
     ):
         raise BundleSkillContractError("bundle_target_batch_invalid")
     validate_target_plan(
@@ -787,6 +790,8 @@ def validate_bundle_skill_draft(
             )
         if result.output_kind == "replan_required":
             return _validate_primary_replan_required(result.draft)
+        if result.output_kind == "close_bundle":
+            return canonical_hash(result.draft)
         raise BundleSkillContractError("bundle_skill_output_kind_invalid")
     except OwnerConflict as error:
         raise _bundle_contract_error_from(error, recoverable=True) from error
@@ -815,6 +820,9 @@ def validate_bundle_skill_result(
             raise BundleSkillContractError("bundle_advisory_review_invalid")
         if result.output_kind == "replan_required":
             draft_hash = _validate_primary_replan_required(result.reviewed_draft)
+            final_hash = draft_hash
+        elif result.output_kind == "close_bundle":
+            draft_hash = canonical_hash(result.reviewed_draft)
             final_hash = draft_hash
         elif result.output_kind == "target_plan":
             draft_hash = validate_target_plan(
@@ -941,7 +949,7 @@ def _validate_request(request: BundleSkillRequest) -> None:
         question.get("question_ref") != request.question_ref
         or formal_plan.get("formal_plan_ref") != request.formal_plan_ref
         or plan != request.plan_document
-        or plan.get("bundle_disposition") != "experiments_required"
+        or plan.get("bundle_disposition") != "work_required"
     ):
         raise BundleSkillContractError("bundle_skill_request_binding_mismatch")
 
@@ -1523,9 +1531,8 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             f"question_ref={request.question_ref}\n"
             f"formal_plan_ref={request.formal_plan_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"context_pack_hash={request.context_pack_hash}\n"
             + goal_guidance + "\n"
-            f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
+            f"inbox_checkpoint={canonical_json(_prompt_inbox_checkpoint(request.inbox_checkpoint))}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             + STAGE_CONTEXT_DELIVERY_GUIDANCE
             + f"provider_context_view={stage_context_json('bundle', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
@@ -1535,7 +1542,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             "仅在确实缺少材料时用 research_memory.stage_context.read 定向读取原冻结正文。\n"
             f"{lineage}\n{_provider_correction_prompt(request.provider_feedback)}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
+            f"inbox_checkpoint={canonical_json(_prompt_inbox_checkpoint(request.inbox_checkpoint))}\n"
         )
         schema = _target_plan_envelope_schema(request)
         recovered = self._recover_replaced_stage_operation(
@@ -1583,8 +1590,15 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 diagnostic=error.diagnostic,
                 rejected_candidate=output,
             ) from error
-        # Collaboration trace is advisory provenance. TargetPlan / replan_required
-        # acceptance stays with the Skill-defined structural/domain validators.
+        # Collaboration trace is advisory provenance. TargetPlan / close_bundle /
+        # replan_required acceptance stays with the Skill-defined validators.
+        if output.get("action") == "close_bundle":
+            return BundleSkillDraft(
+                draft=output,
+                primary_session_ref=session_ref,
+                adapter_kind="codex_cli",
+                output_kind="close_bundle",
+            )
         if set(output) == {"target_plan"} and isinstance(
             output.get("target_plan"), dict
         ):
@@ -1625,7 +1639,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             or request.native_session_ref != draft.primary_session_ref
         ):
             raise BundleSkillUnavailable("bundle_runtime_binding_drift")
-        if draft.output_kind not in {"target_plan", "replan_required"}:
+        if draft.output_kind not in {"target_plan", "replan_required", "close_bundle"}:
             raise BundleSkillUnavailable("bundle_skill_output_kind_invalid")
         # The primary output has already passed the exact Skill-defined
         # structural/domain validator.  Do not require another provider turn,
@@ -1697,6 +1711,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             position +
             stage_replacement_prompt(request) +
             (f"{_bundle_skill_instructions()}\n\n" if request.native_session_ref is None else "") +
+            (f"rg_overview={canonical_json(request.rg_overview)}\n" if request.native_session_ref is None and request.rg_overview is not None else "") +
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
             "根据本次 durable frontier 与 state 作完整调度决定。已交付的候选正文沿用原会话。"
             "selected_target_refs 可选择多个当前有权限且无 launch_input_errors 的 Target。"
@@ -1707,7 +1722,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             + f"stage_request_ref={request.stage_request_ref}\n"
             f"graph_ref={request.graph_ref}\n"
             f"generation={request.generation}\n"
-            f"inbox_checkpoint={canonical_json(request.inbox_checkpoint)}\n"
+            f"inbox_checkpoint={canonical_json(_prompt_inbox_checkpoint(request.inbox_checkpoint))}\n"
             f"frontier={canonical_json(frontier)}\n"
             f"state={canonical_json(request.state)}"
         )
@@ -1759,6 +1774,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 detail_code=detail_code,
                 detail_path=detail_path,
                 diagnostic=diagnostic,
+                rejected_candidate=output,
             ) from error
         return result
 
@@ -1842,6 +1858,10 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             verified_delivery_baseline=baseline)
         reading_context = continue_batch_reading_context(
             reading_context, self._delivered_bundle_records(request, operation_name))
+        if isinstance(reading_context.get("inbox_checkpoint"), dict):
+            reading_context["inbox_checkpoint"] = _prompt_inbox_checkpoint(
+                reading_context["inbox_checkpoint"]
+            )
         reading_context.pop("goal_revision_ref", None)
         reading_context.pop("quest_goal_revision", None)
         position = _rolling_position_prompt(request)
@@ -1854,6 +1874,7 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
             position +
             stage_replacement_prompt(request) +
             (f"{_bundle_skill_instructions()}\n\n" if request.native_session_ref is None else "") +
+            (f"rg_overview={canonical_json(request.rg_overview)}\n" if request.native_session_ref is None and request.rg_overview is not None else "") +
             f"{_provider_correction_prompt(request.provider_feedback)}\n"
             "继续当前 Bundle 根，根据本次新结果与反馈三选一：继续派单（action='propose_targets'）、"
             "已收齐结果准备封口（action='complete_bundle'，可令 strategy_update=null 并在 rationale 写清总结与后续线索，门后自动收口）、"
@@ -1899,12 +1920,67 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
         strategy_update = output.get("strategy_update")
         action = output.get("action", "propose_targets")
         replan_basis = output.get("replan_basis")
-        rationale = output.get("rationale")
+        rationale = output.get("rationale") or output.get("notes")
+        if action == "propose_targets" and strategy_update is None and isinstance(output.get("targets"), list):
+            from meta_research.bundle_output_assembly import assemble_bundle_target_spec_8_to_candidate
+            from meta_research.bundle_target_contract import BundleTargetContractError
+
+            try:
+                mapped_candidates = [
+                    assemble_bundle_target_spec_8_to_candidate(item, request.plan_document)
+                    for item in output["targets"]
+                ]
+            except BundleTargetContractError as error:
+                raise self._sealed_result_failure(
+                    job_ref=request.job_ref,
+                    operation_name=operation_name,
+                    native_session_ref=session_ref,
+                    failure_code="bundle_review_result_contract_invalid",
+                    detail_code=error.code,
+                    detail_path=error.detail_path,
+                    diagnostic=error.diagnostic,
+                    rejected_candidate=output,
+                ) from error
+            strategy_update = {
+                "notes": str(output.get("notes") or rationale or ""),
+                "candidates": mapped_candidates,
+                "requires_accepted_labels": [],
+                "strategy_complete": False,
+            }
+        validated_briefs: list[dict[str, str]] | None = None
+        raw_escalation = output.get("escalation") if action == "close_bundle" else None
+        if action == "close_bundle" and strategy_update is None:
+            raw_briefs = output.get("brief_reports") or []
+            from meta_research.bundle_protocol import BundleProtocolError, validate_brief_reports
+
+            plan_brief_keys = [
+                str(b["key"])
+                for b in (request.plan_document.get("work_briefs") or ())
+                if isinstance(b, dict) and isinstance(b.get("key"), str)
+            ]
+            executed_keys = _effective_executed_brief_keys(request)
+            try:
+                validated_briefs = validate_brief_reports(
+                    plan_brief_keys=plan_brief_keys,
+                    brief_reports=raw_briefs,
+                    executed_brief_keys=executed_keys,
+                )
+            except BundleProtocolError as error:
+                raise self._sealed_result_failure(
+                    job_ref=request.job_ref,
+                    operation_name=operation_name,
+                    native_session_ref=session_ref,
+                    failure_code="bundle_review_result_contract_invalid",
+                    detail_code="bundle_close_brief_reports_invalid",
+                    detail_path="brief_reports",
+                    diagnostic=str(error),
+                    rejected_candidate=output,
+                ) from error
         if (
             session_ref is None
-            or action not in {"propose_targets", "complete_bundle", "replan_required"}
+            or action not in {"propose_targets", "close_bundle", "complete_bundle", "replan_required"}
             or (action == "propose_targets" and not isinstance(strategy_update, dict))
-            or (action == "complete_bundle" and strategy_update is not None and not isinstance(strategy_update, dict))
+            or (action in {"close_bundle", "complete_bundle"} and strategy_update is not None and not isinstance(strategy_update, dict))
             or not isinstance(rationale, str)
         ):
             checkpoint_session = session_ref or request.native_session_ref
@@ -1919,11 +1995,12 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 detail_code="codex_bundle_target_batch_invalid",
                 detail_path=None if decode_failure is None else decode_failure[1],
                 diagnostic=None if decode_failure is None else decode_failure[2],
+                rejected_candidate=output,
             )
         from meta_research.bundle_output_assembly import assemble_target_batch_strategy_update
         from meta_research.bundle_target_contract import BundleTargetContractError
         try:
-            if action in {"propose_targets", "complete_bundle"}:
+            if action in {"propose_targets", "close_bundle", "complete_bundle"}:
                 strategy_update = assemble_target_batch_strategy_update(
                     action,
                     strategy_update,
@@ -1931,6 +2008,8 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                     request.plan_document,
                     revision=request.base_generation + 2,
                     replan_basis=replan_basis,
+                    brief_reports=validated_briefs,
+                    escalation=raw_escalation,
                 )
         except BundleTargetContractError as error:
             raise self._sealed_result_failure(
@@ -1963,8 +2042,35 @@ class CodexBundleSkillAdapter(CodexPlanSkillAdapter):
                 detail_code=detail_code,
                 detail_path=detail_path,
                 diagnostic=diagnostic,
+                rejected_candidate=output,
             ) from error
         return result
+
+
+def _prompt_inbox_checkpoint(checkpoint: dict[str, object]) -> dict[str, object]:
+    """Project only human/agent-readable cursor fields into prompts (no 64-hex digests)."""
+    return {
+        key: checkpoint[key]
+        for key in ("checkpoint_ref", "checkpoint_revision", "cursor", "generation", "closed")
+        if key in checkpoint
+    }
+
+
+def _effective_executed_brief_keys(request: BundleTargetBatchRequest) -> set[str]:
+    """Return brief keys with at least one actually launched Target (excluding unlaunched cancellations)."""
+    if request.executed_brief_keys is not None:
+        return set(request.executed_brief_keys)
+    return {
+        str(k)
+        for t in request.current_targets
+        if isinstance(t, dict)
+        and t.get("status") not in {"cancelled_unlaunched", "unlaunched_cancelled", "not_started"}
+        for k in (
+            (t.get("spec") or {}).get("brief_keys")
+            or ((t.get("spec") or {}).get("candidate") or {}).get("experiment_keys")
+            or ()
+        )
+    }
 
 
 def _bundle_output_assembly_prompt() -> str:
@@ -2046,13 +2152,11 @@ def _bundle_skill_instructions(
 
 
 def _rolling_operation_identity(request: BundleDispatchRequest | BundleTargetBatchRequest) -> dict[str, object]:
-    """Business identity recorded beside, independently of, the reading layout."""
-    return {**{name: getattr(request, name) for name in (
-        "stage_request_ref", "cycle_ref", "run_ref", "attempt_ref", "fence_ref",
-        "root_session_ref", "graph_ref")},
-        "runtime_binding_hash": canonical_hash(request.runtime_binding.as_dict()),
-        "cycle_position": request.cycle_position,
-        "native_replacement_context_hash": canonical_hash(request.native_replacement_context)}
+    """Stable 4-key business identity surviving attempt, fence, and context rotation (P0-A1)."""
+    return {
+        name: getattr(request, name)
+        for name in ("stage_request_ref", "run_ref", "root_session_ref", "graph_ref")
+    }
 
 
 def _validate_rolling_native_request(request) -> None:
@@ -2113,18 +2217,26 @@ def _rolling_position_prompt(request: BundleDispatchRequest | BundleTargetBatchR
 def _schema_template_request() -> BundleSkillRequest:
     plan = {
         "gap_set": ["__gap__"],
-        "experiment_briefs": [
+        "obligations": [
             {
-                "experiment_key": "__experiment__",
-                "gap_obligation_keys": ["__gap__"],
-                "goal": "__goal__",
-                "characteristics": "__characteristics__",
-                "boundary_constraints": "__boundary__",
-                "semantic_delta": "__delta__",
-                "contributing_idea_refs": ["__idea__"],
+                "key": "__gap__",
+                "statement": "__statement__",
+                "minimum_support": "__support__",
+                "status": "gap",
+                "evidence_uses": [],
+                "gap_reason": "__reason__",
             }
         ],
-        "bundle_disposition": "experiments_required",
+        "work_briefs": [
+            {
+                "key": "__experiment__",
+                "obligation_keys": ["__gap__"],
+                "goal": "__goal__",
+                "design_and_constraints": "__characteristics__",
+                "idea_refs": ["__idea__"],
+            }
+        ],
+        "bundle_disposition": "work_required",
     }
     context = {
         "cycle_position": {"cycle_ref": "__cycle__", "round": 1,
@@ -2186,43 +2298,97 @@ def _schema_template_request() -> BundleSkillRequest:
     )
 
 
+def _target_spec_8_schema() -> dict[str, object]:
+    """r9 Ticket #09 canonical 8-key Bundle TargetSpec schema (no routes[], no JSON strings)."""
+    text = {"type": "string", "minLength": 1}
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "label": text,
+            "brief_keys": {"type": "array", "minItems": 1, "uniqueItems": True, "items": text},
+            "depends_on": {"type": "array", "uniqueItems": True, "items": text},
+            "input_refs": {"type": "array", "uniqueItems": True, "items": text},
+            "reference_baseline_refs": {
+                "type": "array",
+                "uniqueItems": True,
+                "maxItems": 32,
+                "items": {"type": "string", "minLength": 1, "maxLength": 96},
+            },
+            "risk_class": {"type": "string", "enum": ["normal", "high"]},
+            "evaluation_protocol": text,
+            "guidance": text,
+        },
+        "required": [
+            "label",
+            "brief_keys",
+            "depends_on",
+            "input_refs",
+            "reference_baseline_refs",
+            "risk_class",
+            "evaluation_protocol",
+            "guidance",
+        ],
+    }
+
+
+def _brief_report_schema() -> dict[str, object]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "brief_key": {"type": "string", "minLength": 1},
+            "execution": {"type": "string", "enum": ["full", "partial", "none"]},
+            "note": {"type": "string"},
+        },
+        "required": ["brief_key", "execution", "note"],
+    }
+
+
+def _escalation_schema() -> dict[str, object]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"type": "string", "minLength": 1},
+            "reason": {"type": "string", "minLength": 1},
+            "details": {"type": "string"},
+        },
+        "required": ["kind", "reason", "details"],
+    }
+
+
+def _bundle_action_schema() -> dict[str, object]:
+    """Unified 2-action Bundle output schema: propose_targets | close_bundle."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": ["propose_targets", "close_bundle"]},
+            "targets": {
+                "anyOf": [
+                    {"type": "array", "minItems": 1, "maxItems": MAX_BUNDLE_TARGETS, "items": _target_spec_8_schema()},
+                    {"type": "null"},
+                ]
+            },
+            "brief_reports": {
+                "anyOf": [
+                    {"type": "array", "items": _brief_report_schema()},
+                    {"type": "null"},
+                ]
+            },
+            "notes": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "escalation": {"anyOf": [_escalation_schema(), {"type": "null"}]},
+        },
+        "required": ["action", "targets", "brief_reports", "notes", "escalation"],
+    }
+
+
 def _target_plan_envelope_schema(
     request: BundleSkillRequest,
 ) -> dict[str, object]:
-    from meta_research.bundle_batch_replan import replan_basis_schema
-
-    return {
-        "oneOf": [
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "target_plan": _target_plan_schema(request)
-                },
-                "required": ["target_plan"],
-            },
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "replan_required": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {
-                            "rationale": {
-                                "type": "string",
-                                "minLength": 1,
-                                "maxLength": 1000,
-                            },
-                            "replan_basis": replan_basis_schema(),
-                        },
-                        "required": ["rationale", "replan_basis"],
-                    }
-                },
-                "required": ["replan_required"],
-            },
-        ]
-    }
+    del request
+    return _bundle_action_schema()
 
 
 def _dispatch_schema() -> dict[str, object]:
@@ -2253,26 +2419,8 @@ def _dispatch_schema() -> dict[str, object]:
 def _target_batch_schema(
     request: BundleSkillRequest | BundleTargetBatchRequest,
 ) -> dict[str, object]:
-    from meta_research.bundle_batch_replan import replan_basis_schema
-
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "action": {"type": "string", "enum": ["propose_targets", "complete_bundle", "replan_required"]},
-            "replan_basis": {"anyOf": [replan_basis_schema(), {"type": "null"}]},
-            "strategy_update": {"anyOf": [_formal_strategy_update_schema(
-                request,
-                initial=False,
-            ), {"type": "null"}]},
-            "rationale": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 1000,
-            },
-        },
-        "required": ["action", "strategy_update", "replan_basis", "rationale"],
-    }
+    del request
+    return _bundle_action_schema()
 
 
 def _target_plan_schema(
@@ -2549,7 +2697,7 @@ def _receipt_schema() -> dict[str, object]:
 def _plan_briefs(
     request: BundleSkillRequest | BundleTargetBatchRequest,
 ) -> list[dict[str, object]]:
-    value = request.plan_document.get("experiment_briefs")
+    value = request.plan_document.get("work_briefs")
     if not isinstance(value, list):
         return []
     return [cast(dict[str, object], item) for item in value if isinstance(item, dict)]

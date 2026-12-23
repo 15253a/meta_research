@@ -80,7 +80,7 @@ class _TwoTargetCurrentBundleSkill(_CurrentBindingBundleSkill):
 
 
 class _Cycle2AccountingPlanSkill(_MultiRunPlanSkill):
-    """Cycle 1 plans a gap; Cycle 2 discovers 2 TargetCommits from RG and sets accounting."""
+    """Cycle 1 plans a gap; Cycle 2 discovers 2 TargetCommits from RG and cites selected refs."""
 
     def __init__(self, *, mode: str = "adopt_one_decline_one") -> None:
         super().__init__(no_gap=False)
@@ -102,69 +102,38 @@ class _Cycle2AccountingPlanSkill(_MultiRunPlanSkill):
             self.no_gap = False
             self.selected_evidence_bindings = []
             document = super()._document(request)
-            document["evidence_accounting"] = []
             return _with_derived_answer_contract_hash(document, request)
 
         self.cycle2_requests.append(request)
         self.discovered_entries = [dict(item) for item in entries]
         assert len(self.discovered_entries) == 2
-        first, second = self.discovered_entries[0], self.discovered_entries[1]
+        first = self.discovered_entries[0]
+        first_commit_ref = str(first["target_commit_root_ref"])
         self.no_gap = True
-        self.selected_evidence_bindings = [target_adoption_binding(first)]
+        self.selected_evidence_bindings = []
         document = super()._document(request)
-        document["coverage"][0]["evidence_uses"][0]["supported_claim"] = (
-            "Adopted first TargetCommit as bounded evidence for this obligation."
-        )
-        document["coverage"][0]["evidence_uses"][0]["support_boundary"] = (
-            "Replication TargetCommit was intentionally not adopted for this cycle."
-        )
-        if self.mode == "adopt_one_decline_one":
-            document["evidence_accounting"] = [
+        evidence_uses = [
+            {
+                "evidence_ref": first_commit_ref,
+                "claim": "Adopted first TargetCommit as bounded evidence for this obligation; replication TargetCommit intentionally omitted.",
+            }
+        ]
+        if self.mode == "unknown_not_used":
+            evidence_uses.append(
                 {
-                    "evidence_ref": first["evidence_ref"],
-                    "target_commit_ref": first["target_commit_root_ref"],
-                    "status": "adopted",
-                    "reason": "Primary TargetCommit satisfies the current obligation.",
-                },
-                {
-                    "evidence_ref": second["evidence_ref"],
-                    "target_commit_ref": second["target_commit_root_ref"],
-                    "status": "not_used",
-                    "reason": "Replication TargetCommit is outside this Cycle's obligation scope.",
-                },
-            ]
-        elif self.mode == "omit_second":
-            document["evidence_accounting"] = [
-                {
-                    "evidence_ref": first["evidence_ref"],
-                    "target_commit_ref": first["target_commit_root_ref"],
-                    "status": "adopted",
-                    "reason": "Primary TargetCommit satisfies the current obligation.",
-                },
-            ]
-        elif self.mode == "unknown_not_used":
-            document["evidence_accounting"] = [
-                {
-                    "evidence_ref": first["evidence_ref"],
-                    "target_commit_ref": first["target_commit_root_ref"],
-                    "status": "adopted",
-                    "reason": "Primary TargetCommit satisfies the current obligation.",
-                },
-                {
-                    "evidence_ref": second["evidence_ref"],
-                    "target_commit_ref": second["target_commit_root_ref"],
-                    "status": "not_used",
-                    "reason": "Replication TargetCommit is outside this Cycle's obligation scope.",
-                },
-                {
-                    "evidence_ref": "evidence_forged_unknown",
-                    "target_commit_ref": "target_commit_forged_unknown",
-                    "status": "not_used",
-                    "reason": "Non-existent commit included to verify RG rejection diagnostics.",
-                },
-            ]
-        else:
+                    "evidence_ref": "target_commit_forged_unknown",
+                    "claim": "Non-existent commit included to verify rejection diagnostics.",
+                }
+            )
+        elif self.mode not in {"adopt_one_decline_one", "omit_second"}:
             raise AssertionError(f"Unknown test mode: {self.mode}")
+        document["obligations"][0]["status"] = "covered"
+        document["obligations"][0]["evidence_uses"] = evidence_uses
+        document["obligations"][0]["gap_reason"] = None
+        document["work_briefs"] = []
+        document["gap_set"] = []
+        document["bundle_disposition"] = "no_new_work_required"
+        document["selected_evidence_bindings"] = []
         return _with_derived_answer_contract_hash(document, request)
 
 
@@ -180,7 +149,7 @@ class _Cycle1ReasoningSkill(_MultiRunReasoningSkill):
         metric = next(
             leaf
             for leaf in request.frozen_evidence_closure
-            if leaf["kind"] == "MetricResult"
+            if leaf["kind"] in {"MetricResult", "metric_result", "target_commit"}
         )
         closure = request.context_pack["upstream_stage_closure"]
         assert isinstance(closure, list)
@@ -189,12 +158,12 @@ class _Cycle1ReasoningSkill(_MultiRunReasoningSkill):
             for item in closure
             if isinstance(item, dict) and item.get("stage") == "idea"
         )
-        outcome_ref = "scientific-outcome:" + canonical_hash(
+        outcome_ref = "reasoning_outcome_" + canonical_hash(
             {
                 "stage_request_ref": request.stage_request_ref,
                 "attempt_ref": request.attempt_ref,
             }
-        )[:24]
+        )[:12]
         scientific_outcome = {
             "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
             "kind": "ScientificOutcomeCandidate",
@@ -205,31 +174,28 @@ class _Cycle1ReasoningSkill(_MultiRunReasoningSkill):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "affirmed",
-            "claim": "Both executed Target commits were recorded; continue to Cycle 2 Plan.",
-            "evidence": [
+            "essence": "Both executed Target commits were recorded; continue to Cycle 2 Plan.",
+            "key_findings": [
                 {
-                    "kind": "MetricResult",
-                    "ref": metric["ref"],
-                    "finding": "supporting",
+                    "statement": "The executed Target metric supports bounded observation.",
+                    "evidence_refs": [str(metric["ref"])],
                 }
             ],
-            "missing_evidence": [],
-            "uncertainty_basis": [],
-            "support_scope": ["The exact MetricResult from Cycle 1 executed Targets."],
-            "limitations": ["No evidence outside the frozen Cycle 1 targets."],
-            "causal_interpretation": {
-                "attribution_basis_refs": [str(metric["ref"])],
-                "statement": "The executed Target metric supports bounded observation.",
-                "confounders": ["Limited to Cycle 1 test condition."],
-            },
-            "research_synthesis": _research_synthesis(request),
+            "cruxes": [
+                {
+                    "problem": "Cycle 2 Plan must decide which executed commits to adopt.",
+                    "why_critical": "Verifies empty frozen catalog discovery across cycles.",
+                }
+            ],
+            "big_picture": "Cycle 1 produced two TargetCommits for Cycle 2 Plan reassessment.",
+            "reframing": None,
+            "question_impacts": [],
             "is_authoritative": False,
         }
         next_cycle = {
             "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-            "kind": "NextCycleProposal",
-            "cycle_focus": "Reassess Plan evidence accounting in Cycle 2",
+            "kind": "next_cycle",
+            "cycle_focus": "Reassess Plan evidence selection in Cycle 2",
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
             "source_reasoning_stage_run_request_ref": request.stage_request_ref,
@@ -471,44 +437,35 @@ def _dispatch_and_finalize_next_target(
         f"target {ordinal} epoch 1 complete\n", encoding="utf-8"
     )
     result_document: dict[str, object] = {
-        "metrics": metrics,
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-        "baseline_forward_contract": {
-            "method_key": "test/accepted-baseline-prediction",
-            "method_version": "1",
-            "method_contract": {
-                "schema_ref": "test/baseline-forward/v1",
-                "input_role": "accepted baseline",
-                "output_role": "frozen prediction",
-            },
+        "baseline": {
+            "key": "test/accepted-baseline-prediction",
+            "version": "1",
+            "description": "accepted baseline -> frozen prediction",
         },
-        "variant_recipe": {
-            "schema_ref": "test/variant-recipe/v1",
-            "semantic_delta": "fixture-primary-run",
-        },
-        "formal_runs": [
+        "notes": f"Target {ordinal} completed training and evaluation.",
+        "runs": [
             {
                 "run_key": f"run_{ordinal}",
+                "status": "executed",
+                "summary": f"fixture-primary-run-{ordinal}",
                 "artifact_paths": [log_rel],
                 "checkpoint_paths": [],
                 "evaluations": [
                     {
-                        "attempt_key": f"eval_{ordinal}",
+                        "status": "executed",
                         "metrics": metrics,
-                        "artifact_paths": [],
                     }
                 ],
             }
         ],
-        "retained_artifacts": [{"role": "log", "relative_path": log_rel}],
+        "retained_artifacts": [{"role": "log", "path": log_rel}],
     }
     if authority.measurement_contract.checkpoint_policy == "required":
         ckpt_rel = f"outputs/final_{ordinal}.ckpt"
         (workspace / ckpt_rel).write_bytes(f"ckpt-{ordinal}".encode())
-        result_document["formal_runs"][0]["checkpoint_paths"] = [ckpt_rel]  # type: ignore[index]
+        result_document["runs"][0]["checkpoint_paths"] = [ckpt_rel]  # type: ignore[index]
         result_document["retained_artifacts"].append(  # type: ignore[union-attr]
-            {"role": "checkpoint", "relative_path": ckpt_rel}
+            {"role": "checkpoint", "path": ckpt_rel}
         )
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(result_document), encoding="utf-8"
@@ -596,7 +553,7 @@ def test_plan_cycle2_adopts_one_and_declines_one_target_commit_with_empty_frozen
         _advance_to_cycle2_plan_request(data_root, mode="adopt_one_decline_one")
     )
     submission_ref = None
-    expected_accounting = None
+    expected_bindings = None
     try:
         for _step in range(20):
             current = runtime.plan_stage.query_current()
@@ -621,13 +578,15 @@ def test_plan_cycle2_adopts_one_and_declines_one_target_commit_with_empty_frozen
         rg_decision = runtime.owners.research_graph.query_formal_plan_decision(submission_ref)
         assert stored_doc is not None and rg_decision is not None
         assert rg_decision.decision == "accepted"
-        expected_accounting = stored_doc.plan_document["evidence_accounting"]
-        discovered_by_status = {
-            str(plan_skill.discovered_entries[0]["target_commit_root_ref"]): "adopted",
-            str(plan_skill.discovered_entries[1]["target_commit_root_ref"]): "not_used",
+        expected_bindings = stored_doc.plan_document["selected_evidence_bindings"]
+        discovered_commits = {
+            str(plan_skill.discovered_entries[0]["target_commit_root_ref"]),
+            str(plan_skill.discovered_entries[1]["target_commit_root_ref"]),
         }
-        assert set(discovered_by_status) == {commit1, commit2}
-        assert {entry["target_commit_ref"]: entry["status"] for entry in expected_accounting} == discovered_by_status
+        assert discovered_commits == {commit1, commit2}
+        assert [entry["canonical_ref"] for entry in expected_bindings] == [
+            str(plan_skill.discovered_entries[0]["target_commit_root_ref"])
+        ]
         assert len(plan_skill.cycle2_requests) == 1
     finally:
         runtime.close()
@@ -640,16 +599,16 @@ def test_plan_cycle2_adopts_one_and_declines_one_target_commit_with_empty_frozen
         reasoning_skill=_Cycle1ReasoningSkill(entry_stage="plan"),
     )
     try:
-        assert submission_ref is not None and expected_accounting is not None
+        assert submission_ref is not None and expected_bindings is not None
         reloaded = reopened.owners.research_memory.query_plan_document(submission_ref)
         assert reloaded is not None
-        assert reloaded.plan_document["evidence_accounting"] == expected_accounting
+        assert reloaded.plan_document["selected_evidence_bindings"] == expected_bindings
     finally:
         reopened.close()
 
 
 def test_plan_evidence_accounting_boundary_diagnostics(tmp_path: Path) -> None:
-    # Case A: omitted TargetCommit 2 -> RG accepts partial evidence_accounting (optional).
+    # Case A: citing only 1 of 2 TargetCommits with empty frozen catalog succeeds cleanly.
     runtime_omit, plan_omit, _q1, fg1, (c1, c2) = _advance_to_cycle2_plan_request(
         tmp_path / "case-omit", mode="omit_second"
     )
@@ -669,48 +628,53 @@ def test_plan_evidence_accounting_boundary_diagnostics(tmp_path: Path) -> None:
     finally:
         runtime_omit.close()
 
-    # Case B: unknown not_used TargetCommit -> Skill/RM let non-adopted pass to RG,
-    # and RG rejects as plan_evidence_accounting_invalid naming the unknown entry.
+    # Case B: citing an unknown TargetCommit fails at Plan evidence assembly
+    # with structured reference.invalid diagnostics naming the exact path.
     runtime_bad, plan_bad, _q2, fg2, _commits2 = _advance_to_cycle2_plan_request(
         tmp_path / "case-unknown", mode="unknown_not_used"
     )
     try:
-        decision = None
+        rejection = None
         for _step in range(16):
             runtime_bad.plan_stage.process_once()
             current = runtime_bad.plan_stage.query_current()
             run_info = current.get("run") or {}
-            assert not run_info.get("completion_rejection"), run_info.get("completion_rejection")
-            acceptance = current["plan_acceptance"]
-            if (acceptance.get("domain") or {}).get("status") == "rejected":
-                decision = acceptance
+            if run_info.get("completion_rejection"):
+                rejection = run_info["completion_rejection"]
                 break
-        assert decision is not None
-        assert decision["domain"]["reason"]["code"] == "plan_evidence_accounting_invalid"
-        feedback_text = " ".join(decision["rejection"]["feedback"])
-        assert "target_commit_forged_unknown" in feedback_text
-        assert "without a disposition" not in feedback_text
+        assert rejection is not None
+        assert rejection["reason"] == {
+            "code": "plan_primary_result_contract_invalid",
+            "detail": "plan_selected_evidence_unknown",
+        }
+        feedback_text = " ".join(rejection["feedback"])
+        assert "obligations[0].evidence_uses[1].evidence_ref" in feedback_text
+        assert "reference.invalid" in feedback_text
 
-        # Case C: local adopted vs selected mismatch MUST still fail at validate_plan_document.
+        # Case C: local cited evidence_ref missing from selected_evidence_bindings MUST fail at validate_plan_document.
         req = plan_bad.cycle2_requests[0]
         base_doc = plan_bad.documents[-1]
         forged_doc = deepcopy(base_doc)
-        second_entry = plan_bad.discovered_entries[1]
-        forged_doc["evidence_accounting"] = [
-            {
-                "evidence_ref": plan_bad.discovered_entries[0]["evidence_ref"],
-                "target_commit_ref": plan_bad.discovered_entries[0]["target_commit_root_ref"],
-                "status": "adopted",
-                "reason": "Adopted.",
-            },
-            {
-                "evidence_ref": second_entry["evidence_ref"],
-                "target_commit_ref": second_entry["target_commit_root_ref"],
-                "status": "adopted",
-                "reason": "Wrongly marked adopted without selected_evidence_bindings.",
-            },
+        first_commit = str(plan_bad.discovered_entries[0]["target_commit_root_ref"])
+        second_commit = str(plan_bad.discovered_entries[1]["target_commit_root_ref"])
+        forged_doc["obligations"][0]["evidence_uses"] = [
+            {"evidence_ref": first_commit, "claim": "Adopted first."},
+            {"evidence_ref": second_commit, "claim": "Cited without binding."},
         ]
-        with pytest.raises(PlanContractError, match="plan_evidence_accounting_invalid") as exc_info:
+        forged_doc["selected_evidence_bindings"] = [
+            {
+                "entity_kind": "target_commit",
+                "category": "empirical",
+                "canonical_ref": first_commit,
+                "quest_ref": str(req.context_pack["accepted_question_binding"]["quest_ref"]),
+                "reader": {
+                    "operation_id": "research_graph.target_formal_results.read",
+                    "arguments": {"target_commit_ref": first_commit},
+                },
+                "metadata": {},
+            }
+        ]
+        with pytest.raises(PlanContractError, match="plan_evidence_ref_unbound") as exc_info:
             validate_plan_document(
                 forged_doc,
                 question_ref=req.question_ref,
@@ -721,32 +685,15 @@ def test_plan_evidence_accounting_boundary_diagnostics(tmp_path: Path) -> None:
                 evidence_by_ref={},
                 evidence_reference_revision=0,
             )
-        assert exc_info.value.diagnostic
-        assert str(second_entry["target_commit_root_ref"]) in exc_info.value.diagnostic
+        assert exc_info.value.detail_path == "$.obligations[0].evidence_uses[1].evidence_ref"
 
-        # Case D: duplicate evidence_accounting entry raises invalid with duplicate ref diagnostic.
-        dup_doc = deepcopy(base_doc)
-        dup_doc["evidence_accounting"] = [
-            {
-                "evidence_ref": plan_bad.discovered_entries[0]["evidence_ref"],
-                "target_commit_ref": plan_bad.discovered_entries[0]["target_commit_root_ref"],
-                "status": "adopted",
-                "reason": "Adopted.",
-            },
-            {
-                "evidence_ref": second_entry["evidence_ref"],
-                "target_commit_ref": second_entry["target_commit_root_ref"],
-                "status": "not_used",
-                "reason": "Declined once.",
-            },
-            {
-                "evidence_ref": second_entry["evidence_ref"],
-                "target_commit_ref": second_entry["target_commit_root_ref"],
-                "status": "not_used",
-                "reason": "Duplicate entry.",
-            },
+        # Case D: duplicate canonical_ref in selected_evidence_bindings raises invalid with duplicate ref diagnostic.
+        dup_doc = deepcopy(forged_doc)
+        dup_doc["obligations"][0]["evidence_uses"] = [
+            {"evidence_ref": first_commit, "claim": "Adopted first."},
         ]
-        with pytest.raises(PlanContractError, match="plan_evidence_accounting_invalid") as dup_exc:
+        dup_doc["selected_evidence_bindings"].append(deepcopy(dup_doc["selected_evidence_bindings"][0]))
+        with pytest.raises(PlanContractError, match="plan_selected_evidence_invalid") as dup_exc:
             validate_plan_document(
                 dup_doc,
                 question_ref=req.question_ref,
@@ -758,7 +705,7 @@ def test_plan_evidence_accounting_boundary_diagnostics(tmp_path: Path) -> None:
                 evidence_reference_revision=0,
             )
         assert dup_exc.value.diagnostic
-        assert str(second_entry["target_commit_root_ref"]) in dup_exc.value.diagnostic
+        assert first_commit in dup_exc.value.diagnostic
     finally:
         runtime_bad.close()
 
@@ -775,7 +722,7 @@ def test_non_owner_effect_and_reconcile_admission_returns_rejected_without_recon
     try:
         gateway = runtime.harnesses._gateway
         for root_kind, op_id in (
-            ("target", "research_graph.question_relations.record"),
+            ("target", "research_graph.datasets.register"),
             ("companion", "research_graph.literature.register"),
         ):
             default_conn, _ = gateway.issue_channel(
@@ -1082,14 +1029,13 @@ def test_schema_problem_enforces_oneof_anyof_pattern_const_minitems_with_field_d
             )
             return resp["result"]
 
-        # 1) pattern on research_graph.baselines.page
-        res_pattern = call_op(1, "research_graph.baselines.page", {"query_revision": "not-64-hex"})
+        # 1) pattern on research_graph.baselines.page (migrated to input.invalid + strict qrev_)
+        res_pattern = call_op(1, "research_graph.baselines.page", {"query_revision": "not-qrev"})
         assert res_pattern["isError"] is True
         p_payload = res_pattern["structuredContent"]
-        assert p_payload["code"] == "semantic_input_schema_mismatch"
-        assert p_payload["details"]["path"] == ["query_revision"]
-        assert p_payload["details"]["requirement"] == "pattern"
-        assert p_payload["details"]["expected"] == "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"
+        assert p_payload["code"] == "input.invalid"
+        assert p_payload["path"] == "query_revision"
+        assert p_payload["expected"] == "^qrev_[0-9a-z]{12}$"
 
         # 2) minItems on research_graph.quest_goal.evolve
         res_min = call_op(
@@ -1310,7 +1256,7 @@ def test_all_registered_production_mcp_schemas_pass_contract_validation(
     )
     try:
         operations = runtime.harnesses._gateway._operations
-        assert len(operations) >= 53
+        assert len(operations) >= 51
         for op_id, operation in operations.items():
             assert _valid_schema_contract(operation.input_schema), op_id
             assert _valid_schema_contract(operation.output_schema), op_id

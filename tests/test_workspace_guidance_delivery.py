@@ -30,7 +30,8 @@ def test_plan_provider_reads_predecessor_using_paths_and_installed_custody_contr
         prior, = [entry for entry in entries if entry["root_kind"] == "idea"]
         assert own["root_kind"] == "plan" and prior["access"] == "read"
         assert own["cycle_ref"] == prior["cycle_ref"]
-        assert own["quest_ref"] == prior["quest_ref"]
+        assert "quest_ref" not in own and "quest_ref" not in prior
+        assert own["workspace_ref"] != prior["workspace_ref"]
         cwd = Path(argv[argv.index("--cd") + 1])
         assert str(cwd) == own["directory"]
         source = Path(prior["directory"]) / "settling.txt"

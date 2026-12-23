@@ -18,17 +18,17 @@ _SEMANTIC_FIELDS = ("experiment_key", "goal", "characteristics", "boundary_const
 
 
 def assemble_completion_contract(plan_document):
-    briefs = plan_document.get("experiment_briefs")
+    briefs = plan_document.get("work_briefs")
     if not isinstance(briefs, list):
         raise BundleTargetContractError("completion_contract_invalid")
     normalizations = tuple(
         {
-            "experiment_key": brief["experiment_key"],
+            "experiment_key": brief["key"],
             "held_fixed_slots": [],
             "required_measurement_unit_keys": [],
         }
         for brief in briefs
-        if isinstance(brief, dict) and isinstance(brief.get("experiment_key"), str)
+        if isinstance(brief, dict) and isinstance(brief.get("key"), str)
     )
     return normalized_completion_contract_to_dict(
         build_normalized_completion_contract(plan_document, normalizations)
@@ -42,8 +42,16 @@ def assemble_strategy_update(value, plan_document, *, revision=None):
     result.setdefault("schema_ref", FORMAL_STRATEGY_UPDATE_SCHEMA_REF)
     if "revision" not in result and revision is not None:
         result["revision"] = revision
-    semantics = {brief["experiment_key"]: {key: deepcopy(brief[key]) for key in _SEMANTIC_FIELDS}
-                 for brief in plan_document["experiment_briefs"]}
+    semantics = {
+        brief["key"]: {
+            "experiment_key": brief["key"],
+            "goal": brief["goal"],
+            "characteristics": brief["design_and_constraints"],
+            "boundary_constraints": brief["design_and_constraints"],
+            "semantic_delta": brief["design_and_constraints"],
+        }
+        for brief in plan_document["work_briefs"]
+    }
     for index, candidate_wrapper in enumerate(result["candidates"]):
         if not isinstance(candidate_wrapper, dict) or not isinstance(candidate_wrapper.get("candidate"), dict):
             raise BundleTargetContractError(
@@ -121,6 +129,85 @@ def assemble_strategy_update(value, plan_document, *, revision=None):
     return result
 
 
+def assemble_bundle_target_spec_8_to_candidate(spec_8, plan_document):
+    """Validate one r9 #09 8-key TargetSpec and map it to internal RG candidate shape."""
+    from meta_research.bundle_target_contract import validate_bundle_target_spec_8
+
+    normalized = validate_bundle_target_spec_8(spec_8)
+    label = normalized["label"]
+    brief_keys = list(normalized["brief_keys"])
+    protocol_text = normalized["evaluation_protocol"]
+    guidance_text = normalized["guidance"]
+    return {
+        "schema_ref": FORMAL_TARGET_CANDIDATE_SCHEMA_REF,
+        "candidate": {
+            "local_label": label,
+            "experiment_keys": brief_keys,
+            "implementation_revision_ref": None,
+            "code_changed": False,
+            "routes": [{"route_ref": f"route-{label}", "known_external_operation_refs": []}],
+            "depends_on_labels": list(normalized["depends_on"]),
+            "direct_accepted_input_asset_refs": list(normalized["input_refs"]),
+        },
+        "measurement_contract": {
+            "schema_ref": MEASUREMENT_CONTRACT_CANDIDATE_SCHEMA_REF,
+            "evaluation_protocol_lineage": {"protocol": protocol_text},
+            "protocol_version": {
+                "schema_ref": PROTOCOL_VERSION_CANDIDATE_SCHEMA_REF,
+                "evaluation_data": {"protocol": protocol_text},
+                "split": {"protocol": protocol_text},
+                "preprocessing": {"protocol": protocol_text},
+                "required_metrics": [],
+                "optional_metrics": [],
+                "internal_part_keys": [],
+                "aggregation": None,
+                "preregistered_stop_rules": [],
+            },
+            "result_schema": {"type": "object", "description": protocol_text},
+        },
+        "risk_class": normalized["risk_class"],
+        "reference_baseline_refs": list(normalized["reference_baseline_refs"]),
+        "organization_guidance": guidance_text,
+    }
+
+
+def validate_bundle_escalation(raw_escalation):
+    """Validate optional r9 #09 escalation object (`{kind, reason, details}`)."""
+    if raw_escalation is None:
+        return None
+    if (
+        not isinstance(raw_escalation, dict)
+        or not set(raw_escalation).issubset({"kind", "reason", "details"})
+    ):
+        raise BundleTargetContractError(
+            "bundle_close_escalation_invalid",
+            code="bundle_close_escalation_invalid",
+            detail_path="escalation",
+            diagnostic="escalation must be null or an object with keys kind, reason, details.",
+        )
+    kind = raw_escalation.get("kind")
+    reason = raw_escalation.get("reason")
+    details = raw_escalation.get("details", "")
+    if (
+        not isinstance(kind, str)
+        or not kind.strip()
+        or not isinstance(reason, str)
+        or not reason.strip()
+        or not isinstance(details, str)
+    ):
+        raise BundleTargetContractError(
+            "bundle_close_escalation_invalid",
+            code="bundle_close_escalation_invalid",
+            detail_path="escalation",
+            diagnostic="escalation requires non-empty string kind and reason, and string details.",
+        )
+    return {
+        "kind": kind.strip(),
+        "reason": reason.strip(),
+        "details": details,
+    }
+
+
 def assemble_target_batch_strategy_update(
     action,
     strategy_update,
@@ -129,10 +216,21 @@ def assemble_target_batch_strategy_update(
     *,
     revision=None,
     replan_basis=None,
+    brief_reports=None,
+    escalation=None,
 ):
-    """Assemble wire `target-batch` strategy_update, deterministically mapping `complete_bundle`."""
-    if action == "complete_bundle":
-        if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > 1000:
+    """Assemble wire `target-batch` strategy_update, deterministically mapping `close_bundle` / `complete_bundle`."""
+    if action in {"complete_bundle", "close_bundle"}:
+        is_close_bundle = action == "close_bundle"
+        max_len = 4000 if is_close_bundle else 1000
+        if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > max_len:
+            if is_close_bundle:
+                raise BundleTargetContractError(
+                    "bundle_close_bundle_notes_invalid",
+                    code="bundle_close_bundle_notes_invalid",
+                    detail_path="notes",
+                    diagnostic="action='close_bundle' requires non-empty notes (1..4000 chars).",
+                )
             raise BundleTargetContractError(
                 "bundle_complete_bundle_rationale_invalid",
                 code="bundle_complete_bundle_rationale_invalid",
@@ -144,14 +242,14 @@ def assemble_target_batch_strategy_update(
                 "bundle_complete_bundle_replan_basis_not_null",
                 code="bundle_complete_bundle_replan_basis_not_null",
                 detail_path="replan_basis",
-                diagnostic="action='complete_bundle' requires replan_basis to be null.",
+                diagnostic=f"action='{action}' requires replan_basis to be null.",
             )
         if strategy_update is not None and not isinstance(strategy_update, dict):
             raise BundleTargetContractError(
                 "formal_strategy_update_invalid",
                 code="formal_strategy_update_invalid",
                 detail_path="strategy_update",
-                diagnostic="strategy_update must be null or an object when action='complete_bundle'.",
+                diagnostic=f"strategy_update must be null or an object when action='{action}'.",
             )
         raw_candidates = [] if strategy_update is None else strategy_update.get("candidates", [])
         if raw_candidates:
@@ -160,7 +258,7 @@ def assemble_target_batch_strategy_update(
                 code="bundle_complete_bundle_candidates_not_empty",
                 detail_path="strategy_update.candidates",
                 diagnostic=(
-                    "action='complete_bundle' closes the bundle and cannot propose new targets; "
+                    f"action='{action}' closes the bundle and cannot propose new targets; "
                     "use action='propose_targets' to add targets or leave strategy_update null."
                 ),
             )
@@ -178,12 +276,27 @@ def assemble_target_batch_strategy_update(
                 detail_path="strategy_update.requires_accepted_labels",
                 diagnostic="requires_accepted_labels must be a list of strings.",
             )
+        effective_briefs = (
+            brief_reports
+            if brief_reports is not None
+            else (strategy_update.get("brief_reports") if isinstance(strategy_update, dict) else None)
+        )
+        raw_escalation = (
+            escalation
+            if escalation is not None
+            else (strategy_update.get("escalation") if isinstance(strategy_update, dict) else None)
+        )
+        validated_escalation = validate_bundle_escalation(raw_escalation)
         synthesized = {
             "candidates": [],
             "requires_accepted_labels": list(raw_labels),
             "strategy_complete": True,
             "notes": closing_notes,
         }
+        if effective_briefs is not None:
+            synthesized["brief_reports"] = [dict(item) for item in effective_briefs]
+        if validated_escalation is not None:
+            synthesized["escalation"] = validated_escalation
         return assemble_strategy_update(synthesized, plan_document, revision=revision)
     if action == "propose_targets":
         return assemble_strategy_update(strategy_update, plan_document, revision=revision)
@@ -203,6 +316,64 @@ def assemble_bundle_primary(
         return result
     if set(result) == {"replan_required"} and isinstance(result["replan_required"], dict):
         return result
+    if result.get("action") == "close_bundle":
+        from meta_research.bundle_protocol import BundleProtocolError, validate_brief_reports
+
+        plan_brief_keys = [
+            str(b["key"])
+            for b in (plan_document.get("work_briefs") or ())
+            if isinstance(b, dict) and isinstance(b.get("key"), str)
+        ]
+        raw_briefs = result.get("brief_reports") or []
+        try:
+            validated_briefs = validate_brief_reports(
+                plan_brief_keys=plan_brief_keys,
+                brief_reports=raw_briefs,
+                executed_brief_keys=set(),
+            )
+        except BundleProtocolError as error:
+            raise BundleTargetContractError(
+                str(error),
+                code="bundle_close_brief_reports_invalid",
+                detail_path="brief_reports",
+                diagnostic=str(error),
+            ) from error
+        result["brief_reports"] = validated_briefs
+        result["targets"] = []
+        result["notes"] = str(result.get("notes") or "")
+        result["escalation"] = validate_bundle_escalation(result.get("escalation"))
+        return result
+    if result.get("action") == "propose_targets" and isinstance(result.get("targets"), list):
+        raw_targets = result["targets"]
+        if not raw_targets:
+            raise BundleTargetContractError(
+                "target_plan_targets_empty",
+                code="target_plan_targets_empty",
+                detail_path="targets",
+                diagnostic="action='propose_targets' requires at least one 8-key target.",
+            )
+        candidates = [
+            assemble_bundle_target_spec_8_to_candidate(item, plan_document)
+            for item in raw_targets
+        ]
+        notes = str(result.get("notes") or "")
+        wrapped = {
+            "target_plan": {
+                "initial_strategy_update": {
+                    "notes": notes,
+                    "candidates": candidates,
+                    "requires_accepted_labels": [],
+                    "strategy_complete": False,
+                }
+            }
+        }
+        return assemble_bundle_primary(
+            wrapped,
+            plan_document,
+            formal_plan_ref=formal_plan_ref,
+            context_pack_ref=context_pack_ref,
+            context_pack_hash=context_pack_hash,
+        )
     if set(result) == {"target_plan"} and isinstance(result["target_plan"], dict):
         plan = result["target_plan"]
         plan.setdefault("schema_ref", TARGET_PLAN_SCHEMA_REF)

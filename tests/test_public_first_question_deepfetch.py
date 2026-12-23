@@ -47,11 +47,10 @@ from meta_research.web import create_app
 
 QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": "尚不明确哪种自监督去噪条件能保留稀有形态。",
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "DeepFetch 找到两篇可核查论文，其中一篇没有开放全文。",
-    "requirements_constraints": "两周内，使用获准 GPU；保留缺全文限制。",
+    "objective": "尚不明确哪种自监督去噪条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "DeepFetch 找到两篇可核查论文，其中一篇没有开放全文。",
+    "scope_and_constraints": "低照度荧光显微公开数据。 两周内，使用获准 GPU；保留缺全文限制。",
 }
 
 PROTOTYPE_COMMIT = "cb369c938da835bcd07202e03ccc770551984070"
@@ -83,12 +82,6 @@ PROTOTYPE_EMPTY_FINAL = {
     "action": "finalize",
     "completion": "honest_empty",
     "limitations": ["检索未形成可纳入的精确论文。"],
-    "workflow": {
-        "main_agent_status": "complete",
-        "reader_assignments": [],
-        "finalize_status": "passed",
-        "finalized_at": "2026-08-22T00:00:00Z",
-    },
 }
 DETERMINISTIC_LEDGER = {
     "schema_version": "deepfetch.papers.v4.1",
@@ -228,7 +221,7 @@ class DeterministicDeepFetchProvider:
                     "url": "https://example.org/papers/one",
                     "doi": "10.1000/example.one",
                     "source_kind": "publisher",
-                    "fulltext_status": "accepted",
+                    "fulltext_status": "obtained",
                     "retrieved_at": "2026-08-22T00:00:00Z",
                 },
                 {
@@ -237,7 +230,7 @@ class DeterministicDeepFetchProvider:
                     "url": "https://example.org/papers/two",
                     "doi": None,
                     "source_kind": "publisher",
-                    "fulltext_status": "unavailable",
+                    "fulltext_status": "missing",
                     "retrieved_at": "2026-08-22T00:00:01Z",
                 },
             ),
@@ -311,8 +304,8 @@ class LocalPathEvidenceProvider(DeterministicDeepFetchProvider):
                     "prototype_commit": PROTOTYPE_COMMIT,
                     "acquisition_request_ids": [],
                     "main_agent_status": "complete",
-                    "reader_assignments": [],
                     "finalize_status": "passed",
+                    "finalized_at": "2026-08-22T00:00:00Z",
                     "papers_json_hash": "a" * 64,
                     "summary_md_hash": "b" * 64,
                     "fulltext_files": [
@@ -854,7 +847,7 @@ class SnapshotAwareProposalDrafter:
             )
         content = dict(QUESTION)
         if len(self.requests) > 1:
-            content["background_context"] += f"（第 {len(self.requests)} 次生成）"
+            content["background"] += f"（第 {len(self.requests)} 次生成）"
         return synthesis_result(request, content=content, adapter_kind="test_drafter")
 
 

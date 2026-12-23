@@ -23,15 +23,18 @@ def _next_target(runtime, authority, handle, tmp_path, monkeypatch):
     second = next(target for target in graph.targets if target.target_ref != handle.target_ref)
     run = runtime.owners.agent_runtime.query_bundle_stage_run(request_ref)
     previous = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)[-1]
-    checkpoint = runtime.bundle_stage._drain_bundle_inbox(run)
-    decision = runtime.owners.agent_runtime.record_bundle_dispatch_decision(
-        run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref,
-        native_session_ref=run.native_session_ref, graph_ref=graph.graph_ref,
-        generation=previous.generation+1,
-        frontier=tuple(item for item in previous.frontier if item['target_ref'] == second.target_ref),
-        state=runtime.bundle_stage._dispatch_state(graph, (), run=run), action='dispatch',
-        selected_target_refs=(second.target_ref,), rationale='Assess a corrected state attribution.',
-        inbox_checkpoint=checkpoint, idempotency_key='moved-state-dispatch')
+    if second.target_ref in previous.selected_target_refs:
+        decision = previous
+    else:
+        checkpoint = runtime.bundle_stage._drain_bundle_inbox(run)
+        decision = runtime.owners.agent_runtime.record_bundle_dispatch_decision(
+            run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref,
+            native_session_ref=run.native_session_ref, graph_ref=graph.graph_ref,
+            generation=previous.generation+1,
+            frontier=tuple(item for item in previous.frontier if item['target_ref'] == second.target_ref),
+            state=runtime.bundle_stage._dispatch_state(graph, (), run=run), action='dispatch',
+            selected_target_refs=(second.target_ref,), rationale='Assess a corrected state attribution.',
+            inbox_checkpoint=checkpoint, idempotency_key='moved-state-dispatch')
     graph_owner.accept_target_candidate_projection(target_ref=second.target_ref, idempotency_key='second-projection')
     request = graph_owner.query_target_launch_request(second.target_ref)
     with monkeypatch.context() as patch:
@@ -61,11 +64,12 @@ def test_moved_state_old_evaluation_replays_but_new_evaluation_uses_current_owne
         evidence = _replace_completion_evidence(workspace, evidence,handoff=replace(_completion_handoff(workspace, evidence),artifacts=(*_completion_handoff(workspace, evidence).artifacts,
             TargetCompletionArtifact(role='checkpoint',relative_path='outputs/b.ckpt'))))
         path=workspace/'outputs/result.json'; doc=json.loads(path.read_text())
-        doc['formal_runs']=[
-            {'run_key':'A','checkpoint_paths':['outputs/final.ckpt'],
-             'evaluations':[{'attempt_key':'original','metrics':doc['metrics']}]},
-            {'run_key':'B','checkpoint_paths':['outputs/b.ckpt'],'evaluations':[]},
-            {'run_key':'C','checkpoint_paths':[],'evaluations':[]}]
+        metrics=doc['runs'][0]['evaluations'][0]['metrics']
+        doc['runs']=[
+            {'run_key':'A','status':'executed','summary':'Run A','checkpoint_paths':['outputs/final.ckpt'],
+             'evaluations':[{'status':'executed','metrics':metrics}]},
+            {'run_key':'B','status':'executed','summary':'Run B','checkpoint_paths':['outputs/b.ckpt'],'evaluations':[]},
+            {'run_key':'C','status':'executed','summary':'Run C','checkpoint_paths':[],'evaluations':[]}]
         path.write_text(canonical_json(doc))
         accepted=_finalizer(runtime,lifecycle,memory,evidence).finalize(handle=handle,evidence=evidence)
         assert accepted.status=='completed'
@@ -92,23 +96,26 @@ def test_moved_state_old_evaluation_replays_but_new_evaluation_uses_current_owne
             assert connection.exec_driver_sql('PRAGMA integrity_check').scalar_one()=='ok'
             assert connection.exec_driver_sql('PRAGMA foreign_key_check').all()==[]
         _,life2,mem2,_,handle2,space2,evidence2=_next_target(runtime,authority,handle,tmp_path,monkeypatch)
-        evidence2=_replace_completion_evidence(workspace, evidence2,operation_ref='second-terminal',evidence_ref='second-evidence',
-            handoff=replace(_completion_handoff(workspace, evidence2),artifacts=tuple(a for a in _completion_handoff(workspace, evidence2).artifacts if a.role!='checkpoint')))
+        evidence2=_replace_completion_evidence(space2, evidence2,operation_ref='second-terminal',evidence_ref='second-evidence',
+            handoff=replace(_completion_handoff(space2, evidence2),artifacts=tuple(a for a in _completion_handoff(space2, evidence2).artifacts if a.role!='checkpoint')))
         path2=space2/'outputs/result.json'; doc2=json.loads(path2.read_text()); old=original['A']; selected=original[new_owner]
-        doc2['formal_runs']=[
-            {'run_key':'old-A-assessment','variant_ref':old['variant_run']['variant_ref'],'variant_run_ref':a,
-             'checkpoint_paths':['outputs/final.ckpt'], 'evaluations':[{'attempt_key':'old',
-                'evaluation_ref':old['evaluation_attempt']['evaluation_ref'],
-                'evaluation_attempt_ref':old['evaluation_attempt_ref'],'metric_result_ref':old['metric_result_ref'],
+        metrics2=doc2['runs'][0]['evaluations'][0]['metrics']
+        doc2['runs']=[
+            {'run_key':'old-A-assessment','status':'executed','summary':'Replay old A assessment',
+             'variant_ref':old['variant_run']['variant_ref'],'variant_run_ref':a,
+             'checkpoint_paths':['outputs/final.ckpt'], 'evaluations':[{'status':'executed',
+                'evaluation_attempt_ref':old['evaluation_attempt_ref'],
                 'metrics':old['metric_result']['metrics']}]},
-            {'run_key':'new-assessment','variant_ref':selected['variant_run']['variant_ref'],
-             'variant_run_ref':selected['variant_run_ref'],'checkpoint_role_refs':([role['role_ref'],roles[b]['role_ref']] if new_owner=='B' else [role['role_ref']]),
-             'evaluations':[{'attempt_key':'new','metrics':doc2['metrics'],'checkpoint_role_refs':[role['role_ref']]}]}]
+            {'run_key':'new-assessment','status':'executed','summary':'Assess moved checkpoint',
+             'variant_ref':selected['variant_run']['variant_ref'],
+             'variant_run_ref':selected['variant_run_ref'],
+             'checkpoint_paths':(['outputs/final.ckpt', 'outputs/b.ckpt'] if new_owner=='B' else ['outputs/final.ckpt']),
+             'evaluations':[{'status':'executed','metrics':metrics2,'checkpoint_paths':['outputs/final.ckpt']}]}]
         path2.write_text(canonical_json(doc2))
         if new_owner=='A':
             rejected=_finalizer(runtime,life2,mem2,evidence2).finalize(handle=handle2,evidence=evidence2)
             assert rejected.status=='revision_required'
-            assert rejected.pending_code=='target_formal_checkpoint_reference_not_bound'
+            assert rejected.pending_code=='target_formal_checkpoint_path_not_bound'
         else:
             finalizer=_finalizer(runtime,life2,mem2,evidence2)
             result=finalizer.finalize(handle=handle2,evidence=evidence2)

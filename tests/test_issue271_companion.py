@@ -225,7 +225,6 @@ def test_all_asset_entry_readers_share_authorized_quest_selection(tmp_path):
             ("research_graph.baselines.read", {"baseline_ref": "baseline-not-created"}),
             ("research_graph.formal_results.read", {"ref": "variant_run_not_created"}),
             ("research_graph.question_history.read", {"question_ref": other_question}),
-            ("research_graph.question_relations.read", {"question_ref": other_question}),
             ("human_interaction.read", {}),
         )
         for operation, arguments in cases:
@@ -265,8 +264,10 @@ def test_companion_reads_another_authorized_quests_accepted_formal_lineage(tmp_p
         reader = implementation["reader"]
         assert reader["arguments"]["source_quest_ref"] == source_quest
         code = _accepted(_call(runtime, channel, reader["operation_id"], **reader["arguments"]))
-        assert code["content_hash"] == implementation["content_hash"]
-        assert _call(runtime, channel, "research_graph.target_formal_results.read",
-            target_ref=handle.target_ref).get("isError")
+        assert "content_hash" not in implementation
+        assert code["kind"] == "directory" and any(e["kind"] == "file" and e["path"] == "calculate.py" for e in code["items"])
+        missing = _accepted(_call(runtime, channel, "research_graph.target_formal_results.read",
+            target_ref=handle.target_ref))
+        assert missing == {"status": "not_found", "result": None}
     finally:
         runtime.close()

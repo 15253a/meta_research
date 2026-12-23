@@ -469,7 +469,6 @@ def test_same_key_different_payload_conflicts_route_to_agent_idempotency_conflic
         "environment_idempotency_conflict",
         "literature_idempotency_conflict",
         "candidate_promote_idempotency_conflict",
-        "question_relation_identity_conflict",
         "asset_intake_idempotency_conflict",
         "guidance_effect_conflict",
         "goal_evolution_effect_conflict",

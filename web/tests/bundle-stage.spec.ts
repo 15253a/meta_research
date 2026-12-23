@@ -12,9 +12,9 @@ const QUESTION = {
   question_ref: "question-bundle-038",
   graph_revision: 311,
   title: "必要结构信息",
-  unknown_statement: "哪些冻结的结构信息足以复现长链推理结果？",
-  answer_shape: "形成带负面结果与证据边界的比较结论。",
-  applicability_scope: "覆盖本地可执行微实验。",
+  objective: "哪些冻结的结构信息足以复现长链推理结果？",
+  completion_criteria: "形成带负面结果与证据边界的比较结论。",
+  scope_and_constraints: "覆盖本地可执行微实验。",
 };
 
 function receipt(

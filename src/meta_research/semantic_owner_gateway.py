@@ -18,9 +18,12 @@ from meta_research.candidate_promote_operations import (
 )
 
 from collections.abc import Callable
+import json
 import math
 from dataclasses import dataclass, replace
 from typing import cast
+
+from sqlalchemy import text
 
 from meta_research.acquisition import (
     ACQUISITION_ROUTE_POLICY,
@@ -33,7 +36,11 @@ from meta_research.acquisition import (
     aggregate_batch_status,
     freeze_acquisition_item_artifacts,
 )
-from meta_research.bundle_contract import target_execution_authorization_requirement
+from meta_research.bundle_contract import (
+    target_execution_assertion,
+    target_execution_authorization_requirement,
+    target_execution_help_context,
+)
 from meta_research.bundle_protocol import (
     BundleProtocolError,
     TargetFrontierEntry,
@@ -45,6 +52,8 @@ from meta_research.bundle_protocol import (
 )
 from meta_research.owners.advancement_engine import AdvancementEngineInterface
 from meta_research.owners.agent_runtime import (
+    _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
+    _TARGET_AUTHORIZATION_OBLIGATION,
     _TARGET_AUTHORIZATION_PURPOSE,
     AgentRuntimeInterface,
     BundleStageRun,
@@ -323,12 +332,13 @@ def create_semantic_owner_gateway(
         ),
         *_dataset_operations(research_graph, agent_runtime, human_collaboration),
         *environment_operations(research_graph, agent_runtime, human_collaboration),
-        *literature_operations(research_graph, agent_runtime, human_collaboration),
+        *literature_operations(research_graph, agent_runtime, human_collaboration, research_memory=research_memory),
         *candidate_promote_operations(research_graph, agent_runtime),
         *_baseline_operations(research_graph, agent_runtime, human_collaboration),
         *_root_agent_human_request_operations(
             agent_runtime=agent_runtime,
             research_memory=research_memory,
+            research_graph=research_graph,
         ),
         *_root_agent_acquisition_operations(
             agent_runtime=agent_runtime,
@@ -346,12 +356,7 @@ def create_semantic_owner_gateway(
         ))
         operations.extend(human_interaction_operations(
             agent_runtime=agent_runtime, human_collaboration=human_collaboration))
-    from meta_research.question_relations import (
-        question_history_operations,
-        question_relation_operations,
-    )
-    operations.extend(question_relation_operations(
-        research_graph=research_graph, agent_runtime=agent_runtime, human_collaboration=human_collaboration))
+    from meta_research.historical_research import question_history_operations
     operations.append(question_history_operations(
         research_graph=research_graph, agent_runtime=agent_runtime,
         human_collaboration=human_collaboration, research_memory=research_memory))
@@ -416,10 +421,10 @@ def _research_time_operation(advancement_engine, agent_runtime):
             "agents and cumulative across Cycles. Human pause and service downtime are excluded; HumanRequest "
             "waiting counts. Returns the planning budget, used, remaining/overrun, accuracy, observation time and budget "
             "revision. Unlimited or unknown amounts are null, never a false zero. An observation is not a new "
-            "scientific input or permission to replay effects. Budgets and Agent-planned stage times are advisory: "
-            "reaching, exceeding or being unable to measure them does not block scheduling, acceptance, handoff or "
-            "successor work and does not require an extension first. Record deviations and adjust work by research value "
-            "within actual resource and permission boundaries. research_time_extension is optional planning collaboration."
+            "Budgets and Agent-planned stage times are advisory: reaching, exceeding or being unable to measure them "
+            "never blocks handoff, scheduling, acceptance or successor work and does not require an extension first. "
+            "Record deviations and adjust work by research value within actual resource and permission boundaries. "
+            "research_time_extension is optional planning collaboration."
         ),
         input_schema={"type": "object", "properties": {}, "additionalProperties": False},
         output_schema=_research_time_schema(),
@@ -472,6 +477,8 @@ def _research_time_schema():
 
 
 def _baseline_operations(research_graph, agent_runtime, human_collaboration=None):
+    from meta_research.research_pagination import QUERY_REVISION_PATTERN, carry_source_quest_ref
+
     def read(context, arguments, *, page):
         arguments = dict(arguments)
         try:
@@ -480,39 +487,15 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 human_collaboration=human_collaboration)
             if page:
                 paged = research_graph.query_baselines(**arguments, quest_ref=quest_ref)
-                if selected_quest is not None:
-                    for item in paged["items"]:
-                        for record in (item, *item.get("matched_hits", [])):
-                            descriptor = record.get("reader")
-                            if isinstance(descriptor, dict):
-                                if isinstance(descriptor.get("arguments"), dict):
-                                    descriptor["arguments"] = {**descriptor["arguments"], "source_quest_ref": selected_quest}
-                                elif isinstance(descriptor.get("args"), dict):
-                                    descriptor["args"] = {**descriptor["args"], "source_quest_ref": selected_quest}
-                                else:
-                                    descriptor["source_quest_ref"] = selected_quest
-                return paged
-            if "relation" not in arguments and any(key in arguments for key in (
-                    "variant_run_ref", "evaluation_ref", "evaluation_attempt_ref")):
-                raise OwnerConflict("baseline_query_invalid", {"path": ["relation"],
-                    "message": "variant_run_ref/evaluation_ref/evaluation_attempt_ref filters require relation.",
-                    "correction": "Select the intended relation or remove its deeper filters."})
+                return carry_source_quest_ref(paged, selected_quest)
             result = research_graph.query_baseline(arguments["baseline_ref"], quest_ref=quest_ref)
             if result is not None:
-                reader = (research_graph.query_baseline_relations if "relation" in arguments
-                          else research_graph.query_baseline_variants)
-                result["reusable_entities"] = reader(**arguments, quest_ref=quest_ref)
-                if selected_quest is not None:
-                    for item in result["reusable_entities"]["items"]:
-                        for record in (item, *item.get("runs", [])):
-                            descriptor = record.get("reader")
-                            if descriptor is not None:
-                                if isinstance(descriptor.get("arguments"), dict):
-                                    descriptor["arguments"] = {**descriptor["arguments"], "source_quest_ref": selected_quest}
-                                elif isinstance(descriptor.get("args"), dict):
-                                    descriptor["args"] = {**descriptor["args"], "source_quest_ref": selected_quest}
-                                else:
-                                    descriptor["source_quest_ref"] = selected_quest
+                section_page = research_graph.query_baseline_relations(**arguments, quest_ref=quest_ref)
+                if section_page is None:
+                    result = None
+                else:
+                    result["reusable_entities"] = section_page
+                    result = carry_source_quest_ref(result, selected_quest)
             return {"status": "not_found" if result is None else "accepted", "result": result}
         except OwnerConflict as error:
             raise SemanticMcpError(error.code, error.details) from error
@@ -520,11 +503,17 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
     return (
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.page", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 在当前 Quest 发现可复用的 Baseline 方法版本（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。query 匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明及 Artifact 描述。返回的 reader 与 matched_hits[].reader 统一采用 {\"operation_id\", \"arguments\"} 结构。",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "在当前 Quest 发现可复用的 Baseline 方法版本（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision；可选 key 按精确 method_key 过滤）。"
+                "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语/标识符加 \"...\"，仅搜已接纳 accepted 记录，超 32 词取前 32 词），"
+                "跨 7 层匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明、源码 implementation_asset 及 Artifact/target_commit 描述。"
+                "返回 matched_hits（Top 3）、matched_hit_count 与 matched_sections[]；reader 统一采用 {\"operation_id\", \"arguments\"}。"
+            ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
-                "query": {"type": "string", "maxLength": 1024},
-                "method_contract_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"},
+                "key": _string(max_length=1024),
+                "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
                 "offset": {"type": "integer", "minimum": 0}}, "additionalProperties": False},
             output_schema={"type": "object", "properties": {
@@ -542,15 +531,21 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: read(context, arguments, page=True)),
         SemanticOperation(
             semantic_operation_id="research_graph.baselines.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Baseline 方法版本，并用 variant_ref、relation、query、offset 和 limit（默认 20、上限 25，next_offset == null 判到底）按需筛选展开关联实体。relation 可独立选择 variants/runs/evaluations/attempts/metrics/artifacts；更深 ref 过滤须提供 relation；返回 reader 统一采用 {\"operation_id\", \"arguments\"}，可直接 tools.call；可选 query_revision（qrev_）检测变更，变更后从 0 重开。",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "读取当前 Quest 内一个精确 Baseline 方法版本，并用单轴 section（默认 variants；可选 variants/runs/evaluations/attempts/metrics/artifacts）与可选子过滤展开已接纳实体（offset/limit 默认 20、上限 25，next_offset == null 判到底）。"
+                "section='artifacts' 时，不传子过滤含 target_commit 级综合分析，传 Run/Eval 子过滤仅返该粒度直接产物。"
+                "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，仅搜已接纳记录，超 32 词取前 32 词）。"
+                "不存在或跨 Quest 的 baseline_ref／子过滤返回 {status:'not_found', result:null}；遇到 version_stale 请省略 query_revision 从 offset=0 重查。"
+            ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "baseline_ref": _string(max_length=1024),
+                "section": {"type": "string", "enum": ["variants", "runs", "evaluations", "attempts", "metrics", "artifacts"], "default": "variants"},
                 "variant_ref": _string(max_length=1024),
                 "variant_run_ref": _string(max_length=1024),
                 "evaluation_ref": _string(max_length=1024),
                 "evaluation_attempt_ref": _string(max_length=1024),
-                "relation": {"type":"string","enum":["variants","runs","evaluations","attempts","metrics","artifacts"]},
-                "query": {"type": "string", "maxLength": 1024},
-                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"},
+                "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25},
                 "offset": {"type": "integer", "minimum": 0}},
                 "required": ["baseline_ref"], "additionalProperties": False},
@@ -561,7 +556,11 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             handler=lambda context, arguments: read(context, arguments, page=False)),
         SemanticOperation(
             semantic_operation_id="research_graph.target_formal_results.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. 读取当前 Quest 内一个精确 Target 的完整正式结果卡（items）与分页产物列表（artifacts，artifacts_offset/artifacts_limit 默认 20/上限 25）。每个 reader 采用 {\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}。",
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "读取当前 Quest 内一个精确 Target 的完整正式结果卡（items）与分页产物列表（artifacts，artifacts_offset/artifacts_limit 默认 20/上限 25）。"
+                "不存在或跨 Quest 的 target_ref 返回 {status:'not_found', result:null}。每个 reader 采用 {\"operation_id\": \"research_memory.content.read\", \"arguments\": {...}}。"
+            ),
             input_schema={"type": "object", "properties": {
                 "source_quest_ref": _string(max_length=256),
                 "target_ref": _string(max_length=1024),
@@ -569,24 +568,43 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 "artifacts_limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
             },
                 "required": ["target_ref"], "additionalProperties": False},
-            output_schema={"type": "object", "properties": {
-                "items": {"type": "array", "items": {"type": "object"}},
-                "artifacts": {"type": "array", "items": {"type": "object"}},
-                "artifacts_total": {"type": "integer", "minimum": 0},
-                "artifacts_offset": {"type": "integer", "minimum": 0},
-                "artifacts_limit": {"type": "integer", "minimum": 1, "maximum": 25},
-                "next_artifacts_offset": {"type": ["integer", "null"], "minimum": 0},
-                "execution_registration": {"type": ["object", "null"]},
-                "resource_candidates": {"type": "object"},
-                "target_commit_ref": {"type": ["string", "null"]},
-                "research_notes_summary": {"type": ["object", "null"]},
-            }, "required": ["items", "execution_registration", "resource_candidates"],
-               "additionalProperties": False},
+            output_schema={
+                "type": "object",
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "status": {"type": "string", "const": "not_found"},
+                            "result": {"type": "null"},
+                        },
+                        "required": ["status", "result"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "items": {"type": "array", "items": {"type": "object"}},
+                        },
+                        "required": ["items"],
+                        "additionalProperties": True,
+                    },
+                ],
+            },
             handler=lambda context, arguments: _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration)),
         SemanticOperation(
             semantic_operation_id="research_graph.formal_results.read", owning_module="research_graph",
-            description="Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix) with verified lineage under items[] (no duplicate top-level primary copy) and canonical {\"operation_id\", \"arguments\"} artifact readers.",
-            input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256), "ref": _string(max_length=1024)},
+            description=(
+                "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
+                "Read one exact formal result by its bare ref (variant_run_, evaluation_attempt_ or metric_result_ prefix), including Run-only executions and full untruncated metric_result dictionaries, "
+                "with paginated items[] and canonical {\"operation_id\", \"arguments\"} artifact readers carrying selection_path. "
+                "Missing or cross-Quest ref returns {status:'not_found', result:null}."
+            ),
+            input_schema={"type": "object", "properties": {
+                "source_quest_ref": _string(max_length=256),
+                "ref": _string(max_length=1024),
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
+            },
                 "required": ["ref"], "additionalProperties": False},
             output_schema={"type": "object", "properties": {
                 "status": {"type": "string", "enum": ["accepted", "not_found"]},
@@ -632,20 +650,151 @@ def _artifact_role_adjust_reconcile(research_graph, agent_runtime, context, argu
     return {"status": "not_found" if result is None else "accepted", "result": result}
 
 
+_SHORT_ARTIFACT_ROLES = {
+    "implementation_asset": "implementation",
+    "checkpoint_artifact": "checkpoint",
+    "log_asset": "log",
+    "analysis_asset": "analysis",
+    "data_asset": "data",
+    "environment_asset": "environment",
+    "literature_asset": "literature",
+    "result_content": "result",
+    "implementation": "implementation",
+    "checkpoint": "checkpoint",
+    "log": "log",
+    "analysis": "analysis",
+    "data": "data",
+    "environment": "environment",
+    "literature": "literature",
+    "result": "result",
+}
+
+
+def _short_role(raw_role: object) -> str:
+    return _SHORT_ARTIFACT_ROLES.get(str(raw_role), str(raw_role))
+
+
+_FORMAL_PRIVATE_KEYS = frozenset({
+    "asset_binding",
+    "content_hash",
+    "manifest_hash",
+    "receipt",
+    "receipt_hash",
+    "payload_hash",
+    "inputs_hash",
+    "metrics_hash",
+    "required_metrics_hash",
+    "tree_hash",
+    "implementation_tree_hash",
+    "target_spec_hash",
+    "completion_payload_hash",
+    "manifest_payload_hash",
+    "authority_hash",
+    "completion_receipt",
+    "manifest_receipt",
+    "accepted_input_asset_proofs",
+    "produced_selections",
+    "checkpoint_role_refs_hash",
+    "forward_contract_hash",
+    "method_contract_hash",
+    "recipe_hash",
+    "protocol_hash",
+    "execution_result_hash",
+    "execution_receipt_hash",
+})
+
+
+def _strip_formal_hex_noise(value: object, *, _in_metrics: bool = False) -> object:
+    """Recursively strip internal hashes/receipts from formal result MCP views without truncating metric_result.metrics."""
+    if _in_metrics:
+        return value
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for k, v in value.items():
+            if k in _FORMAL_PRIVATE_KEYS or (
+                isinstance(k, str)
+                and (
+                    k.endswith("_hash")
+                    or k.endswith("_receipt")
+                    or k.endswith("_sha256")
+                    or k == "sha256"
+                    or k.endswith("_digest")
+                )
+            ):
+                continue
+            cleaned[k] = _strip_formal_hex_noise(v, _in_metrics=(k == "metrics"))
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_formal_hex_noise(item, _in_metrics=False) for item in value]
+    return value
+
+
 def _formal_results_read(research_graph, agent_runtime, context, arguments, human_collaboration=None):
+    from meta_research.research_pagination import carry_source_quest_ref
+
     try:
         quest_ref = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
             human_collaboration=human_collaboration)
-        result = research_graph.query_target_result_handoff(arguments["target_ref"], quest_ref=quest_ref)
-        projected = _target_content_readers(result, arguments.get("source_quest_ref"))
+        try:
+            result = research_graph.query_target_result_handoff(arguments["target_ref"], quest_ref=quest_ref)
+        except OwnerConflict as error:
+            if error.code == "formal_result_quest_scope_invalid":
+                return {"status": "not_found", "result": None}
+            raise
+        source_quest_ref = arguments.get("source_quest_ref")
+        projected = _target_content_readers(result, source_quest_ref)
         artifacts_offset = int(arguments.get("artifacts_offset", 0))
         artifacts_limit = int(arguments.get("artifacts_limit", 20))
-        all_artifacts = []
+        all_artifacts: list[dict[str, object]] = []
+        seen_artifacts: set[tuple[str, str | None, str | None]] = set()
+
+        _INTERNAL_NOISE_KEYS = frozenset({"asset_binding", "content_hash", "manifest_hash", "receipt"})
+
+        def _strip_binding_noise(item: dict[str, object]) -> dict[str, object]:
+            cleaned = {k: v for k, v in item.items() if k not in _INTERNAL_NOISE_KEYS}
+            if isinstance(cleaned.get("selection"), dict):
+                sel = {k: v for k, v in cleaned["selection"].items() if k not in _INTERNAL_NOISE_KEYS}
+                if "path" in sel and cleaned.get("selection_path") is None:
+                    cleaned["selection_path"] = sel["path"]
+                cleaned["selection"] = sel
+            return cleaned
+
+        def _append_artifact(entry: dict[str, object], *, group: str, variant_run_ref: str | None = None) -> None:
+            role_short = _short_role(entry.get("role"))
+            vref = entry.get("version_ref")
+            sel_path = entry.get("selection_path")
+            if sel_path is None and isinstance(entry.get("selection"), dict):
+                sel_path = entry["selection"].get("path")
+            dedup_key = (role_short, vref if isinstance(vref, str) else None, sel_path if isinstance(sel_path, str) else None)
+            if dedup_key in seen_artifacts:
+                return
+            seen_artifacts.add(dedup_key)
+            projected_entry = {
+                **_strip_binding_noise(entry),
+                "role": role_short,
+                "selection_path": sel_path,
+                "artifact_group": group,
+                **({"variant_run_ref": variant_run_ref} if variant_run_ref else {}),
+            }
+            all_artifacts.append(projected_entry)
+
+        clean_items: list[dict[str, object]] = []
         for card in projected.get("items", []):
             run_ref = card.get("variant_run_ref")
+            clean_card = dict(card)
             for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts"):
-                for entry in card.get(key, []):
-                    all_artifacts.append({**entry, "artifact_group": key, **({"variant_run_ref": run_ref} if run_ref else {})})
+                entries_list = card.get(key, [])
+                for entry in entries_list:
+                    _append_artifact(entry, group=key, variant_run_ref=run_ref)
+                if key in clean_card:
+                    clean_card[key] = [_strip_binding_noise(e) for e in entries_list]
+            clean_items.append(clean_card)
+        projected["items"] = clean_items
+        for entry in projected.pop("target_commit_artifacts", ()) or ():
+            _append_artifact(
+                {**entry, "reader": _asset_reader(entry, source_quest_ref=source_quest_ref)},
+                group="target_commit_artifacts",
+            )
         artifacts_total = len(all_artifacts)
         paged_artifacts = all_artifacts[artifacts_offset : artifacts_offset + artifacts_limit]
         next_artifacts_offset = (
@@ -653,24 +802,45 @@ def _formal_results_read(research_graph, agent_runtime, context, arguments, huma
             if paged_artifacts and artifacts_offset + len(paged_artifacts) < artifacts_total
             else None
         )
-        return {
+        raw_rc = projected.get("resource_candidates")
+        if isinstance(raw_rc, dict):
+            clean_rc = {
+                k: v for k, v in raw_rc.items()
+                if k != "manifest_receipt"
+            }
+            for ckey in ("dataset_candidates", "environment_candidates", "literature_candidates"):
+                if isinstance(clean_rc.get(ckey), list):
+                    clean_rc[ckey] = [
+                        _strip_binding_noise(item)
+                        for item in clean_rc[ckey]
+                        if isinstance(item, dict)
+                    ]
+            projected["resource_candidates"] = clean_rc
+        response_payload = _strip_formal_hex_noise({
             **projected,
             "artifacts": paged_artifacts,
             "artifacts_total": artifacts_total,
             "artifacts_offset": artifacts_offset,
             "artifacts_limit": artifacts_limit,
             "next_artifacts_offset": next_artifacts_offset,
-        }
+        })
+        return carry_source_quest_ref(response_payload, source_quest_ref)
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
 
 
 def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments, human_collaboration=None):
+    from meta_research.research_pagination import carry_source_quest_ref
+
     try:
         quest_ref = _reading_quest(agent_runtime, context, source_quest_ref=arguments.get("source_quest_ref"),
             human_collaboration=human_collaboration)
         result = research_graph.query_formal_result_by_ref(
-            arguments["ref"], quest_ref=quest_ref)
+            arguments["ref"],
+            quest_ref=quest_ref,
+            offset=int(arguments.get("offset", 0)),
+            limit=int(arguments.get("limit", 20)),
+        )
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
     if result is None:
@@ -683,6 +853,7 @@ def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments
                 _target_fact_readers(item, source_quest_ref)
                 for item in projected["items"]
             ]
+        projected = carry_source_quest_ref(_strip_formal_hex_noise(projected), source_quest_ref)
     return {"status": "not_found" if projected is None else "accepted",
             "result": projected}
 
@@ -690,16 +861,24 @@ def _formal_result_by_ref_read(research_graph, agent_runtime, context, arguments
 def _asset_reader(binding, *, source_ref=None, source_quest_ref=None):
     from meta_research.research_pagination import canonical_reader
     args = {"source_ref": source_ref or binding["version_ref"], "version_ref": binding["version_ref"]}
-    if "selection" in binding:
-        args["selection_path"] = binding["selection"]["path"]
+    sel_path = binding.get("selection_path")
+    if sel_path is None and isinstance(binding.get("selection"), dict):
+        sel_path = binding["selection"].get("path")
+    if isinstance(sel_path, str) and sel_path:
+        args["selection_path"] = sel_path
     return canonical_reader("research_memory.content.read", args, source_quest_ref=source_quest_ref)
 
 
 def _target_fact_readers(fact, source_quest_ref):
-    return {**fact, **{key: [{**entry, "reader": _asset_reader(entry,
-                source_quest_ref=source_quest_ref)}
-            for entry in fact[key]]
-        for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts") if key in fact}}
+    _strip = frozenset({"asset_binding", "content_hash", "manifest_hash", "receipt"})
+    def _clean(entry):
+        out = {k: v for k, v in entry.items() if k not in _strip}
+        if isinstance(out.get("selection"), dict):
+            out["selection"] = {k: v for k, v in out["selection"].items() if k not in _strip}
+        out["reader"] = _asset_reader(entry, source_quest_ref=source_quest_ref)
+        return out
+    return {**fact, **{key: [_clean(entry) for entry in fact[key]]
+        for key in ("implementation_artifacts", "run_artifacts", "evaluation_artifacts", "target_commit_artifacts") if key in fact}}
 
 
 def _target_content_readers(result, source_quest_ref):
@@ -805,14 +984,14 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
                 "分页发现当前 Quest 登记或使用的单层 Dataset 快照（被作用物；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。"
-                "支持 query 语义搜索（可与 question_ref 组合筛选）、semantic_key、dataset_ref（查看用途引用）或 question_ref（互斥）。"
-                "卡片主 reader 始终指向 research_graph.datasets.read；读取具体文件请沿详情中的 selection_readers 调用 content.read。"
+                "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词；可与 question_ref 组合筛选）。"
+                "卡片仅含拓扑 3 计数 {source_count, derived_count, reference_count}，主 reader 始终指向 research_graph.datasets.read(section='selections')。"
             ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
-                "query": {"type": "string", "maxLength": 1024}, "semantic_key": _string(max_length=1024),
+                "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"}, "semantic_key": _string(max_length=1024),
                 "dataset_ref": _string(max_length=1024),
                 "question_ref": _string(max_length=1024),
-                "query_revision": {"type": "string", "pattern": "^(?:qrev_[0-9a-z]{12}|[0-9a-f]{64})$"},
+                "query_revision": {"type": "string", "pattern": "^qrev_[0-9a-z]{12}$"},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20}},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
@@ -831,13 +1010,18 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             semantic_operation_id="research_graph.datasets.read", owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "Read one exact single-layer Dataset snapshot or usage reference, including selections, meaning, notes, processing provenance, "
-                "source_count, Quest-visible sources[], 1-hop derived[], derived_count, and reference_count. "
-                "Supply exactly one of dataset_ref and dataset_reference_ref."
+                "Read one exact single-layer Dataset snapshot with 3 symmetric paginated drawers: "
+                "section='selections' (default) | 'references' | 'derived'. "
+                "Header carries source_count, Quest-authorized sources[], and counts={selections, references, derived}. "
+                "Missing or cross-Quest ref returns {status:'not_found', result:null}. On version_stale, omit query_revision and restart at offset=0."
             ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
                 "dataset_ref": _string(max_length=1024),
-                "dataset_reference_ref": _string(max_length=1024)},
+                "dataset_reference_ref": _string(max_length=1024),
+                "section": {"type": "string", "enum": ["selections", "references", "derived"], "default": "selections"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20},
+                "query_revision": {"type": "string", "pattern": "^qrev_[0-9a-z]{12}$"}},
                 "additionalProperties": False}, output_schema={"type": "object", "properties": {
                     "status": {"type": "string", "enum": ["accepted", "not_found"]},
                     "result": {"type": ["object", "null"]},
@@ -898,7 +1082,34 @@ def _dataset_effect(research_graph, agent_runtime, context, arguments, action, *
     return {"status": "accepted", "result": _dataset_content_readers(result, None)}
 
 
+def _slim_snapshot_page_card(item: dict[str, object], *, kind: str, source_quest_ref: str | None) -> dict[str, object]:
+    from meta_research.research_pagination import canonical_reader
+
+    ref_key = "dataset_ref" if kind == "dataset" else "environment_ref"
+    ref_op = "research_graph.datasets.read" if kind == "dataset" else "research_graph.environments.read"
+    ref_id = str(item.get("ref") or item.get(ref_key) or "")
+    card: dict[str, object] = {
+        "ref": ref_id,
+        "label": str(item.get("label") or item.get("name") or ref_id),
+        "kind": str(item.get("kind") or ("Dataset" if kind == "dataset" else "Environment")),
+        "summary": str(item.get("summary") or item.get("one_line") or item.get("meaning") or ""),
+        "semantic_key": str(item.get("semantic_key") or ""),
+        "name": str(item.get("name") or item.get("label") or ref_id),
+        "reader": canonical_reader(ref_op, {ref_key: ref_id}, source_quest_ref=source_quest_ref),
+        "source_count": int(item.get("source_count") or 0),
+        "derived_count": int(item.get("derived_count") or 0),
+        "reference_count": int(item.get("reference_count") or 0),
+    }
+    if ref_key in item:
+        card[ref_key] = item[ref_key]
+    if kind == "environment" and "source" in item:
+        card["source"] = item["source"]
+    return card
+
+
 def _dataset_read(research_graph, agent_runtime, context, arguments, *, page, human_collaboration=None):
+    from meta_research.owners.resource_snapshots import read_snapshot_drawer_view
+
     arguments = dict(arguments)
     source_quest_ref = arguments.pop("source_quest_ref", None)
     try:
@@ -906,15 +1117,34 @@ def _dataset_read(research_graph, agent_runtime, context, arguments, *, page, hu
             human_collaboration=human_collaboration)
         if page:
             result = research_graph.query_datasets(**arguments, quest_ref=quest_ref)
-            return {**result, "items": [_dataset_content_readers(item, source_quest_ref) for item in result["items"]]}
+            if result.get("kind") == "register":
+                items = [_slim_snapshot_page_card(item, kind="dataset", source_quest_ref=source_quest_ref) for item in result["items"]]
+            else:
+                items = [_dataset_content_readers(item, source_quest_ref) for item in result["items"]]
+            return {**result, "items": items}
+        section = arguments.pop("section", "selections")
+        offset = arguments.pop("offset", 0)
+        limit = arguments.pop("limit", 20)
+        query_revision = arguments.pop("query_revision", None)
         if len(arguments) != 1:
             raise SemanticMcpError("dataset_read_ref_invalid", {
                 "message": "Provide exactly one of dataset_ref or dataset_reference_ref.",
                 "correction": "Use the single reference returned by the dataset directory."})
-        readers = {"dataset_ref": research_graph.query_dataset,
-                   "dataset_reference_ref": research_graph.query_dataset_reference}
         field, ref = next(iter(arguments.items()))
-        result = readers[field](ref, quest_ref=quest_ref)
+        if field == "dataset_ref":
+            result = read_snapshot_drawer_view(
+                research_graph,
+                kind="dataset",
+                ref=ref,
+                quest_ref=quest_ref,
+                section=section,
+                offset=offset,
+                limit=limit,
+                query_revision=query_revision,
+                source_quest_ref=source_quest_ref,
+            )
+            return {"status": "not_found" if result is None else "accepted", "result": result}
+        result = research_graph.query_dataset_reference(ref, quest_ref=quest_ref)
     except OwnerConflict as error:
         raise SemanticMcpError(error.code, error.details) from error
     return {"status": "not_found" if result is None else "accepted",
@@ -1152,6 +1382,7 @@ def _root_agent_human_request_operations(
     *,
     agent_runtime: AgentRuntimeInterface,
     research_memory: ResearchMemoryInterface | None,
+    research_graph: ResearchGraphInterface | None = None,
 ) -> tuple[SemanticOperation, ...]:
     (open_id,) = ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS
     return (
@@ -1161,6 +1392,9 @@ def _root_agent_human_request_operations(
             description=(
                 "自主完成 Agent 或系统可完成的工作；为确需人类判断、资源或行动的条件打开当前已认证根操作的 HumanRequest，"
                 "由 Agent 明确选择 request_kind，服务确定归属和 local waiter；持有该 operation bearer 的参与 Session 可调用。"
+                "严禁使用 human_request.open 请求结题确认（Quest 完成审批必须由 Reasoning 直接提交 transition.kind='complete_quest'，自动呈现首页交付确认卡）。"
+                "【高风险单工位授权（Q3-slim）】Bundle 根请求高风险 Target 授权时，仅需传 {request_kind: 'capability_authorization', target_ref, reason?, effect_id?}："
+                "系统自动从活跃 Bundle frontier 定位目标、冻结 target_spec_hash、缺省派生 effect_id='cap-auth:{target_ref}'，并按逻辑键 (quest_ref, target_ref, target_spec_hash) 跨换代承接已有授权。"
                 "通用请求中，capability_authorization 必须提供 required_authorization（capability/destination/duration/exclusions），"
                 "其他分类省略该字段；condition.guidance_asset_ref 仅用于 external_material_api_access 或 offline_action，引用已接纳资产版本。"
                 "condition.background 记录背景，attempted_work 逐项记录真实 action/result（未尝试用 []），"
@@ -1169,7 +1403,7 @@ def _root_agent_human_request_operations(
                 "acceptance_conditions 提供 1–32 条非空、去除首尾空格后互不重复的条件。"
                 "research_time_extension 为正式阻塞式人类审批（用于向人类正式申请调整规划时间预算）："
                 "在 condition.time_extension 提供正数 requested_additional_seconds（系统自动冻结当前预算版本）；"
-                "说明已做工作、缺口、后续价值与估计不确定性，等待人类确认批复或拒绝。确认前若发生超时或丢包，沿 effects.reconcile(operation_id='human_request.open', effect_id=...) 对账。"
+                "说明已做工作、缺口、后续价值与估计不确定性，等待人类确认批复或拒绝。确认前若发生超时或丢包，沿 effects.reconcile(operation_id='human_request.open', effect_id=... 或 target_ref=...) 对账。"
             ),
             input_schema=_root_human_request_open_input_schema(),
             output_schema=_root_human_request_output_schema(),
@@ -1180,11 +1414,14 @@ def _root_agent_human_request_operations(
                 research_memory,
                 context,
                 arguments,
+                research_graph=research_graph,
             ),
             error_descriptions={
                 "research_time_extension_invalid": "Supply condition.time_extension with a positive finite requested_additional_seconds. The system freezes the current budget revision behind the gate.",
                 "research_time_budget_stale": "The approved budget revision changed. Reconcile via effects.reconcile(operation_id='human_request.open', effect_id=...) first before submitting a new request.",
                 "quest_research_time_root_unauthorized": "Only an authenticated Idea, Plan, Bundle, Target or Reasoning root can request time. Supporting roles return the need to their research root.",
+                "target_authorization_target_not_found": "Pass a valid high-risk target_ref belonging to the active Bundle frontier.",
+                "target_authorization_risk_class_invalid": "Only risk_class='high' Targets require capability_authorization.",
             },
         ),
     )
@@ -1469,12 +1706,187 @@ def _root_agent_acquisition_item_result(
     return result
 
 
+def _open_q3_slim_capability_authorization(
+    owner: AgentRuntimeInterface,
+    research_graph: ResearchGraphInterface | None,
+    context: SemanticCallContext,
+    arguments: dict[str, object],
+) -> dict[str, object]:
+    """Q3-slim single-target high-risk authorization: {request_kind, target_ref, reason?, effect_id?}."""
+    if context.root_kind != "bundle":
+        raise SemanticMcpError("root_agent_human_request_effect_unauthorized")
+    raw_target_ref = arguments.get("target_ref")
+    if not isinstance(raw_target_ref, str) or not raw_target_ref.strip():
+        raise SemanticMcpError("root_agent_human_request_condition_invalid")
+    target_ref = raw_target_ref.strip()
+    reason = arguments.get("reason")
+    reason_text = reason.strip() if isinstance(reason, str) and reason.strip() else ""
+    raw_effect_id = arguments.get("effect_id")
+    effect_id = (
+        raw_effect_id.strip()
+        if isinstance(raw_effect_id, str) and raw_effect_id.strip()
+        else f"cap-auth:{target_ref}"
+    )
+    resolved_args = {**arguments, "effect_id": effect_id}
+    effect_id, effect_key = _semantic_effect_key(context, resolved_args)
+    scope = _root_agent_human_request_scope(owner, context)
+    if research_graph is None:
+        raise SemanticMcpError("capability_unavailable", {"reason": "research_graph_unavailable"})
+    with research_graph._database.read_snapshot() as connection:
+        row = connection.execute(
+            text(
+                "SELECT t.target_ref, t.graph_ref, t.spec_json, t.spec_hash, "
+                "g.quest_ref, g.request_ref AS stage_request_ref, g.run_ref "
+                "FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                "WHERE t.target_ref = :target_ref AND g.quest_ref = :quest_ref"
+            ),
+            {"target_ref": target_ref, "quest_ref": scope.get("quest_ref")},
+        ).first()
+    if row is None or str(row.run_ref) != context.run_ref:
+        raise SemanticMcpError("target_authorization_target_not_found")
+    try:
+        spec = json.loads(str(row.spec_json))
+    except (TypeError, ValueError) as error:
+        raise SemanticMcpError("target_authorization_target_not_found") from error
+    if not isinstance(spec, dict) or spec.get("risk_class") != "high":
+        raise SemanticMcpError("target_authorization_risk_class_invalid")
+
+    projection = research_graph.query_target_candidate_projection(target_ref=target_ref)
+    target_spec_hash = (
+        projection.projection_digest
+        if projection is not None
+        else str(row.spec_hash)
+    )
+    quest_ref = str(row.quest_ref)
+    stage_request_ref = str(row.stage_request_ref)
+    graph_ref = str(row.graph_ref)
+
+    # Deduplicate by logical business key (quest_ref, target_ref, target_spec_hash).
+    for existing in owner.query_human_requests(quest_ref=quest_ref, include_history=True):
+        if existing.get("kind") != "capability_authorization" or existing.get("current") is not True:
+            continue
+        req_auth = existing.get("required_authorization")
+        req_scope = req_auth.get("scope") if isinstance(req_auth, dict) else None
+        if (
+            isinstance(req_scope, dict)
+            and req_scope.get("quest_ref") == quest_ref
+            and req_scope.get("target_ref") == target_ref
+            and req_scope.get("target_spec_hash") == target_spec_hash
+        ):
+            waiters = existing.get("direct_waiters") or []
+            waiter_ref = (
+                waiters[0].get("waiter_ref")
+                if waiters and isinstance(waiters[0], dict)
+                else f"root_run:{context.run_ref}"
+            )
+            return {
+                "status": str(existing.get("status") or "open"),
+                "effect_id": effect_id,
+                "request_ref": existing.get("request_ref"),
+                "waiter_ref": waiter_ref,
+                "request_kind": "capability_authorization",
+            }
+
+    generation = _root_human_request_generation(
+        owner,
+        scope=scope,
+        context=context,
+        predecessor_request_ref=None,
+        request_kind="capability_authorization",
+        effect_id=effect_id,
+    )
+    operation_binding = _root_human_request_operation_binding(
+        scope, context, generation=generation
+    )
+    target_condition = target_execution_assertion(
+        quest_ref=quest_ref,
+        stage_request_ref=stage_request_ref,
+        graph_ref=graph_ref,
+        target_ref=target_ref,
+        target_spec_hash=target_spec_hash,
+        risk_class="high",
+    )
+    help_context = target_execution_help_context(spec)
+    if reason_text:
+        help_context = {
+            **help_context,
+            "problem": reason_text[:4000],
+            "impact": reason_text[:4000],
+        }
+    target_assertion: dict[str, object] = {
+        "schema_ref": "meta-research/root-agent-human-request-target/v1",
+        "root": {
+            "run_kind": scope["run_kind"],
+            "run_ref": context.run_ref,
+            "attempt_ref": context.attempt_ref,
+            "root_session_ref": context.root_session_ref,
+            "fence_ref": context.fence_ref,
+            "waiter_generation": generation,
+        },
+        "condition": target_condition,
+        "help_context": help_context,
+    }
+    required_authorization = target_execution_authorization_requirement(
+        quest_ref=quest_ref,
+        stage_request_ref=stage_request_ref,
+        graph_ref=graph_ref,
+        target_ref=target_ref,
+        target_spec_hash=target_spec_hash,
+    )
+    try:
+        request = owner.open_human_request_effect(
+            effect_key=effect_key,
+            effect_id=effect_id,
+            operation_binding=operation_binding,
+            predecessor_request_ref=None,
+            request_kind="capability_authorization",
+            obligation=_TARGET_AUTHORIZATION_OBLIGATION,
+            business_purpose=_TARGET_AUTHORIZATION_PURPOSE,
+            target_assertion=target_assertion,
+            acceptance_conditions=_TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
+            direct_waiter={
+                "waiter_ref": scope["waiter_ref"],
+                "generation": generation,
+                "target_assertion": target_assertion,
+                "wait_scope": "local",
+                "other_blockers": [],
+            },
+            quest_ref=quest_ref,
+            required_authorization=required_authorization,
+        )
+    except OwnerConflict as error:
+        raise SemanticMcpError(error.code, error.details) from error
+    waiters = request.get("direct_waiters") or []
+    waiter_ref = (
+        waiters[0].get("waiter_ref")
+        if waiters and isinstance(waiters[0], dict)
+        else scope["waiter_ref"]
+    )
+    return {
+        "status": str(request.get("status") or "open"),
+        "effect_id": effect_id,
+        "request_ref": request.get("request_ref"),
+        "waiter_ref": waiter_ref,
+        "request_kind": "capability_authorization",
+    }
+
+
 def _open_root_agent_human_request(
     owner: AgentRuntimeInterface,
     research_memory: ResearchMemoryInterface | None,
     context: SemanticCallContext,
     arguments: dict[str, object],
+    *,
+    research_graph: ResearchGraphInterface | None = None,
 ) -> dict[str, object]:
+    if (
+        arguments.get("request_kind") == "capability_authorization"
+        and "target_ref" in arguments
+        and "obligation" not in arguments
+    ):
+        return _open_q3_slim_capability_authorization(
+            owner, research_graph, context, arguments
+        )
     effect_id, effect_key = _semantic_effect_key(context, arguments)
     scope = _root_agent_human_request_scope(owner, context)
     command = _root_human_request_command(arguments)
@@ -2165,6 +2577,7 @@ def _root_human_request_result(
         or binding.get("operation_id")
         != ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0]
         or not reconcile
+        and request.get("kind") != "capability_authorization"
         and (
             binding.get("attempt_ref") != context.attempt_ref
             or binding.get("fence_ref") != context.fence_ref
@@ -2237,7 +2650,7 @@ def _root_human_request_resolution(
     disposition = request.get("disposition")
     responses = request.get("responses")
     if (
-        request.get("status") not in {"satisfied", "unsatisfied"}
+        request.get("status") not in {"satisfied", "unsatisfied", "declined"}
         or not isinstance(evaluation, dict)
         or not isinstance(disposition, dict)
         or not isinstance(responses, list)
@@ -3311,11 +3724,6 @@ def _dispatch_effects_reconcile_raw(
         return reconcile_candidate_promote_operation(
             graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, effect_id=effect_id
         )
-    if target_op == "research_graph.question_relations.record":
-        from meta_research.question_relations import reconcile_question_relation
-        return reconcile_question_relation(
-            research_graph=research_graph, agent_runtime=agent_runtime, context=target_ctx, effect_id=effect_id
-        )
     if target_op == "research_memory.assets.intake":
         if research_memory is None:
             raise SemanticMcpError("capability_unavailable", {"reason": "research_memory_unavailable"})
@@ -3416,7 +3824,25 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
         },
         required=("schema_ref", "root", "condition"),
     )
-    return _closed_object(
+    q3_slim_capability_auth_schema = _closed_object(
+        {
+            "request_kind": _string(enum=("capability_authorization",)),
+            "target_ref": {
+                **_string(max_length=128),
+                "description": "High-risk Target identifier from the active Bundle frontier. System freezes target_spec_hash behind the gate.",
+            },
+            "reason": {
+                **_string(max_length=4000),
+                "description": "Optional human-readable explanation of why this high-risk Target needs approval.",
+            },
+            "effect_id": {
+                **_string(max_length=128),
+                "description": "Optional idempotency key; defaults deterministically to cap-auth:{target_ref}.",
+            },
+        },
+        required=("request_kind", "target_ref"),
+    )
+    general_schema = _closed_object(
         {
             "effect_id": _string(max_length=128),
             "request_kind": {
@@ -3491,6 +3917,7 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
             "acceptance_conditions",
         ),
     )
+    return {"type": "object", "oneOf": [q3_slim_capability_auth_schema, general_schema]}
 
 
 def _workspace_reply_schema() -> dict[str, object]:
@@ -3591,7 +4018,7 @@ def _root_human_request_output_schema() -> dict[str, object]:
             "waiter_ref",
         ),
     )
-    return _closed_object(
+    general_output = _closed_object(
         {
             "status": _string(enum=("condition_reported",)),
             "effect_id": _string(max_length=128),
@@ -3615,7 +4042,7 @@ def _root_human_request_output_schema() -> dict[str, object]:
                     ),
                     "facts": {"type": "object"},
                     "note": _string(max_length=4000, min_length=0),
-                    "disposition": _string(enum=("satisfied", "unsatisfied")),
+                    "disposition": _string(enum=("satisfied", "unsatisfied", "declined")),
                     "reason_code": _string(max_length=128),
                     "accepted_evidence_refs": {
                         "type": "array",
@@ -3694,6 +4121,17 @@ def _root_human_request_output_schema() -> dict[str, object]:
             "condition",
         ),
     )
+    q3_slim_output = _closed_object(
+        {
+            "status": _string(),
+            "effect_id": _string(max_length=128),
+            "request_ref": _string(max_length=96),
+            "waiter_ref": _string(max_length=128),
+            "request_kind": _string(enum=("capability_authorization",)),
+        },
+        required=("status", "effect_id", "request_ref", "waiter_ref", "request_kind"),
+    )
+    return {"type": "object", "oneOf": [q3_slim_output, general_output]}
 
 
 def _semantic_effect_key(

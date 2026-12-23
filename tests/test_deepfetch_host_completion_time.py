@@ -87,9 +87,9 @@ class DurableFulltextRunner:
         return result
 
 
-def _fixture(tmp_path: Path, *, durable: bool, model_timestamp: object, fulltext: bool = True):
+def _fixture(tmp_path: Path, *, durable: bool, model_timestamp: object = None, fulltext: bool = True):
+    del model_timestamp
     final = copy.deepcopy(PROTOTYPE_FINAL if fulltext else PROTOTYPE_EMPTY_FINAL)
-    final["workflow"]["finalized_at"] = model_timestamp
     workspace = tmp_path / "provider"
     runner = (
         DurableFulltextRunner(workspace, final, fulltext=fulltext)
@@ -114,11 +114,8 @@ def _fixture(tmp_path: Path, *, durable: bool, model_timestamp: object, fulltext
     return adapter, request, runner, authority, workspace
 
 
-def _finalized_at(workspace: Path) -> str:
-    checkpoint_path = next(workspace.glob("runs/*/private/protocol.json"))
-    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    assert checkpoint["phase"] == "finalized"
-    return checkpoint["final_envelope"]["workflow"]["finalized_at"]
+def _finalized_at(result) -> str:
+    return result.web_evidence["prototype"]["finalized_at"]
 
 
 @pytest.mark.parametrize("durable", [False, True], ids=["direct", "durable"])
@@ -140,8 +137,7 @@ def test_finalization_uses_host_completion_time_with_verified_fulltext_and_reade
     assert len(result.papers) == len(result.fulltexts) == 1
     assert len(authority.calls) == 1
     assert len(runner.calls) == 1
-    assert result.web_evidence["prototype"]["reader_assignments"][0]["status"] == "complete"
-    host_time = datetime.fromisoformat(_finalized_at(workspace)).timestamp()
+    host_time = datetime.fromisoformat(_finalized_at(result)).timestamp()
     assert datetime.fromisoformat(result.papers[0]["retrieved_at"]).timestamp() == host_time
     if durable:
         assert host_time == HOST_EXIT_TIMESTAMP
@@ -157,7 +153,7 @@ def test_durable_replay_preserves_host_time_without_dispatch_or_artifact_changes
         tmp_path, durable=True, model_timestamp=None, fulltext=fulltext
     )
     first = adapter.execute(request)
-    host_time = _finalized_at(workspace)
+    host_time = _finalized_at(first)
     receipts = {
         path: path.read_bytes()
         for path in workspace.glob("provider-operations/*/*/*")
@@ -170,26 +166,21 @@ def test_durable_replay_preserves_host_time_without_dispatch_or_artifact_changes
     )
 
     assert replayed == reconciled == first
-    assert _finalized_at(workspace) == host_time
+    assert _finalized_at(reconciled) == host_time
     assert len(runner.calls) == 1
     assert len(authority.calls) == int(fulltext)
     assert all(path.read_bytes() == content for path, content in receipts.items())
 
 
-@pytest.mark.parametrize("checkpoint_timestamp", [None, MODEL_TIMESTAMP], ids=["null", "model"])
 @pytest.mark.parametrize("fulltext", [False, True], ids=["empty", "fulltext-reader"])
-def test_frozen_binding_reconciliation_normalizes_only_model_completion_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_timestamp: object,
+def test_frozen_binding_reconciliation_preserves_host_completion_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     fulltext: bool,
 ) -> None:
     adapter, request, runner, authority, workspace = _fixture(
-        tmp_path, durable=True, model_timestamp=MODEL_TIMESTAMP, fulltext=fulltext
+        tmp_path, durable=True, fulltext=fulltext
     )
     first = adapter.execute(request)
-    checkpoint_path = next(workspace.glob("runs/*/private/protocol.json"))
-    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    checkpoint["final_envelope"]["workflow"]["finalized_at"] = checkpoint_timestamp
-    checkpoint_path.write_text(json.dumps(checkpoint), encoding="utf-8")
     # The request keeps its admitted binding while the running adapter changes.
     monkeypatch.setattr(
         adapter, "runtime_binding", lambda: replace(request.runtime_binding, model_ref="gpt-next")
@@ -200,7 +191,7 @@ def test_frozen_binding_reconciliation_normalizes_only_model_completion_time(
     )
 
     assert reconciled == first
-    assert datetime.fromisoformat(_finalized_at(workspace)).timestamp() == HOST_EXIT_TIMESTAMP
+    assert datetime.fromisoformat(_finalized_at(reconciled)).timestamp() == HOST_EXIT_TIMESTAMP
     if fulltext:
         assert datetime.fromisoformat(reconciled.papers[0]["retrieved_at"]).timestamp() == HOST_EXIT_TIMESTAMP
     assert len(runner.calls) == 1

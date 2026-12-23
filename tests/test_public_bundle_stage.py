@@ -22,8 +22,12 @@ from meta_research.bundle_skill import (
     bind_bundle_runtime_to_full_conformance,
 )
 from meta_research.bundle_stage import (
+    _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
+    _TARGET_AUTHORIZATION_OBLIGATION,
     _TARGET_AUTHORIZATION_PURPOSE,
     _public_target_graph_rejection,
+    _target_authorization_assertion,
+    _target_authorization_requirement,
 )
 from meta_research.bundle_target_contract import (
     FORMAL_STRATEGY_UPDATE_SCHEMA_REF,
@@ -50,6 +54,7 @@ from meta_research.runtime_protection import (
     InhibitorLease,
     RuntimeProtectionUnavailable,
 )
+from meta_research.semantic_mcp import ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS
 from meta_research.semantic_owner_gateway import (
     BUNDLE_ROOT_SEMANTIC_OPERATION_IDS,
 )
@@ -255,16 +260,19 @@ def _formal_target_plan(
     strategy_complete: bool = False,
 ) -> dict[str, object]:
     briefs = cast(
-        list[dict[str, object]], request.plan_document["experiment_briefs"]
+        list[dict[str, object]],
+        request.plan_document.get("work_briefs")
+        if "work_briefs" in request.plan_document
+        else request.plan_document["experiment_briefs"],
     )
     completion = build_normalized_completion_contract(
         request.plan_document,
         tuple(
             {
-                "experiment_key": cast(str, brief["experiment_key"]),
+                "experiment_key": cast(str, brief.get("key") or brief["experiment_key"]),
                 "held_fixed_slots": [],
                 "required_measurement_unit_keys": list(
-                    cells_by_experiment[cast(str, brief["experiment_key"])]
+                    cells_by_experiment[cast(str, brief.get("key") or brief["experiment_key"])]
                 ),
             }
             for brief in briefs
@@ -337,15 +345,20 @@ class _DeterministicBundleSkill:
 
     def _target_plan(self, request: BundleSkillRequest) -> dict[str, object]:
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
         )
+        def _brief_key(brief: dict[str, object]) -> str:
+            return cast(str, brief.get("key") or brief["experiment_key"])
         cells = {
-            cast(str, brief["experiment_key"]): (
-                f"measurement:{brief['experiment_key']}",
+            _brief_key(brief): (
+                f"measurement:{_brief_key(brief)}",
             )
             for brief in briefs
         }
-        first_key = cast(str, briefs[0]["experiment_key"])
+        first_key = _brief_key(briefs[0])
         return _formal_target_plan(
             request,
             cells_by_experiment=cells,
@@ -483,10 +496,13 @@ class _TwoTargetBundleSkill(_DeterministicBundleSkill):
 
     def _target_plan(self, request: BundleSkillRequest) -> dict[str, object]:
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
         )
         assert len(briefs) == 1
-        experiment_key = cast(str, briefs[0]["experiment_key"])
+        experiment_key = cast(str, briefs[0].get("key") or briefs[0]["experiment_key"])
         cells = ("measurement:primary", "measurement:replication")
         return _formal_target_plan(
             request,
@@ -521,52 +537,27 @@ class _TwoGapPlanSkill(_DeterministicPlanSkill):
 
     def _document(self, request):
         document = super()._document(request)
-        idea_ref = request.accepted_idea_set["candidates"][0]["candidate_key"]
+        idea_ref = request.accepted_idea_set["candidates"][0]["key"]
         second_key = "artifact-boundary-comparison"
-        second_obligation = {
-            **deepcopy(document["answer_contract"]["obligations"][0]),
-            "obligation_key": second_key,
-            "statement": "比较伪影边界在冻结协议下是否可复查。",
-        }
-        obligations = [
-            *document["answer_contract"]["obligations"],
-            second_obligation,
-        ]
-        contract_without_hash = {
-            "source_question_ref": document["answer_contract"][
-                "source_question_ref"
-            ],
-            "source_idea_set_ref": document["answer_contract"][
-                "source_idea_set_ref"
-            ],
-            "obligations": obligations,
-        }
-        document["answer_contract"] = {
-            **contract_without_hash,
-            "answer_contract_hash": canonical_hash(contract_without_hash),
-        }
-        document["coverage"].append(
+        document["obligations"].append(
             {
-                "obligation_key": second_key,
-                "disposition": "gap",
+                "key": second_key,
+                "statement": "比较伪影边界在冻结协议下是否可复查。",
+                "minimum_support": "至少一项可复查结果及适用范围。",
+                "status": "gap",
                 "evidence_uses": [],
-                "insufficiency": "当前证据没有伪影边界的条件级结果。",
+                "gap_reason": "当前证据没有伪影边界的条件级结果。",
             }
         )
         document["gap_set"].append(second_key)
-        document["experiment_briefs"].append(
+        document["work_briefs"].append(
             {
-                "experiment_key": "compare-artifact-boundary",
-                "gap_obligation_keys": [second_key],
+                "key": "compare-artifact-boundary",
+                "obligation_keys": [second_key],
                 "goal": "比较冻结条件下的伪影边界。",
-                "characteristics": "固定输入并报告伪影边界指标。",
-                "boundary_constraints": "固定预算、数据和评价协议。",
-                "semantic_delta": "只改变伪影处理策略。",
-                "contributing_idea_refs": [idea_ref],
+                "design_and_constraints": "固定输入并报告伪影边界指标。固定预算、数据和评价协议。只改变伪影处理策略。",
+                "idea_refs": [idea_ref],
             }
-        )
-        document["idea_trace"][0]["obligation_roles"].append(
-            {"obligation_key": second_key, "role": "experiment_lens"}
         )
         return document
 
@@ -584,14 +575,15 @@ class _RollingBundleSkill(_DeterministicBundleSkill):
             assert len(request.target_commits) == 1
             current_spec = request.current_targets[0]["spec"]
             assert isinstance(current_spec, dict)
-            second_brief = request.plan_document["experiment_briefs"][1]
+            briefs = request.plan_document.get("work_briefs") or request.plan_document["experiment_briefs"]
+            second_brief = briefs[1]
             assert isinstance(second_brief, dict)
             current_candidate = cast(dict[str, object], current_spec["candidate"])
             completion = cast(
                 dict[str, object],
                 request.initial_target_plan["completion_contract"],
             )
-            second_key = cast(str, second_brief["experiment_key"])
+            second_key = cast(str, second_brief.get("key") or second_brief["experiment_key"])
             second_spec = _formal_candidate(
                 completion_document=completion,
                 label="artifact-boundary-followup",
@@ -625,10 +617,13 @@ class _RemeasureBundleSkill(_DeterministicBundleSkill):
         if self.source_variant_run_ref is None:
             raise AssertionError("Remeasure source must be accepted before Bundle")
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
         )
         assert len(briefs) == 1
-        experiment_key = cast(str, briefs[0]["experiment_key"])
+        experiment_key = cast(str, briefs[0].get("key") or briefs[0]["experiment_key"])
         cell = f"measurement:{experiment_key}"
         return _formal_target_plan(
             request,
@@ -709,7 +704,7 @@ class _NonDispatchingBundleSkill(_DeterministicBundleSkill):
             action=self.action,
             selected_target_refs=(),
             rationale="Pause despite an executable Target.",
-            native_session_ref=request.native_session_ref,
+            native_session_ref=request.native_session_ref or "bundle-non-dispatching-replacement",
             adapter_kind="test_non_dispatching",
         )
 
@@ -746,9 +741,44 @@ class _ProtectedRollingBundleSkill(_RollingBundleSkill):
         super().__init__()
         self.schedule_requests: list[BundleDispatchRequest] = []
 
+    def _target_plan(self, request: BundleSkillRequest) -> dict[str, object]:
+        briefs = cast(
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
+        )
+        first_key = cast(str, briefs[0].get("key") or briefs[0]["experiment_key"])
+        cells = {
+            cast(str, brief.get("key") or brief["experiment_key"]): (
+                f"measurement-a:{brief.get('key') or brief['experiment_key']}",
+                f"measurement-b:{brief.get('key') or brief['experiment_key']}",
+            )
+            for brief in briefs
+        }
+        return _formal_target_plan(
+            request,
+            cells_by_experiment=cells,
+            candidates=(
+                ("protected-normal", first_key, cells[first_key][0], (), "normal"),
+                ("protected-high-risk-gate", first_key, cells[first_key][1], (), "high"),
+            ),
+        )
+
     def schedule_targets(self, request: BundleDispatchRequest) -> BundleDispatchResult:
         self.schedule_requests.append(request)
-        return super().schedule_targets(request)
+        dispatchable = [
+            str(item["target_ref"])
+            for item in request.frontier
+            if item.get("dispatch_allowed", True) is True
+        ]
+        return BundleDispatchResult(
+            action="dispatch",
+            selected_target_refs=(dispatchable[0],),
+            rationale="Dispatch the launchable normal Target under runtime protection.",
+            native_session_ref=request.native_session_ref,
+            adapter_kind="test_protected_rolling",
+        )
 
 
 class _UnknownDispatchBundleSkill(_ProtectedRollingBundleSkill):
@@ -944,43 +974,44 @@ def _finalize_target_root(runtime, launch, handle, attempt_generation):
             authority.measurement_contract.protocol_version.required_metric_keys
         )
     }
+    (workspace / "logs" / "train.log").write_text(
+        "epoch 1 complete\n", encoding="utf-8"
+    )
+    retained = [{"role": "log", "path": "logs/train.log"}]
+    checkpoint_paths: list[str] = []
+    if authority.measurement_contract.checkpoint_policy == "required":
+        (workspace / "outputs" / "final.ckpt").write_bytes(b"checkpoint-v1")
+        retained.append({"role": "checkpoint", "path": "outputs/final.ckpt"})
+        checkpoint_paths.append("outputs/final.ckpt")
     result_document = {
-        "metrics": metrics,
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-        "baseline_forward_contract": {
-            "method_key": "test/accepted-baseline-prediction",
-            "method_version": "1",
-            "method_contract": {
-                "schema_ref": "test/baseline-forward/v1",
-                "input_role": "accepted baseline",
-                "output_role": "frozen prediction",
-            },
+        "baseline": {
+            "key": "test/accepted-baseline-prediction",
+            "version": "1",
+            "description": "accepted baseline -> frozen prediction",
         },
-        "variant_recipe": {
-            "schema_ref": "test/variant-recipe/v1",
-            "semantic_delta": f"delta:{authority.target_ref}",
-        },
+        "notes": "Root finished implementation and training.",
+        "retained_artifacts": retained,
+        "runs": [
+            {
+                "run_key": "primary",
+                "status": "executed",
+                "summary": "fixture-primary-run",
+                "variant": {"semantic_delta": f"delta:{authority.target_ref}"},
+                "artifact_paths": ["logs/train.log"],
+                "checkpoint_paths": checkpoint_paths,
+                "evaluations": [
+                    {
+                        "status": "executed",
+                        "metrics": metrics,
+                        **({} if metrics else {"summary": "Fixture evaluation completed."}),
+                    }
+                ],
+            }
+        ],
     }
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(result_document), encoding="utf-8"
     )
-    (workspace / "logs" / "train.log").write_text(
-        "epoch 1 complete\n", encoding="utf-8"
-    )
-    artifacts: list[dict[str, str]] = [
-        {"role": "implementation", "relative_path": "implementation"},
-        {"role": "result", "relative_path": "outputs/result.json"},
-        {"role": "log", "relative_path": "logs/train.log"},
-    ]
-    if authority.measurement_contract.checkpoint_policy == "required":
-        (workspace / "outputs" / "final.ckpt").write_bytes(b"checkpoint-v1")
-        artifacts.insert(
-            1,
-            {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
-        )
-    result_document["retained_artifacts"] = [a for a in artifacts if a["role"] not in {"result", "implementation"}]
-    (workspace / "outputs/result.json").write_text(canonical_json(result_document), encoding="utf-8")
     final_text = "Root finished implementation and training."
     evidence = TargetRootCompletionEvidence(
         target_ref=handle.target_ref,
@@ -1079,10 +1110,9 @@ def _install_fixture_plan_evidence(
             "role_receipt": role.receipt.as_public_dict(),
         },
     )
-    # Adoption is an explicit provider decision after the accurate source
-    # reader, independently of the optional first discovery page.
+    # Adoption cites the real Quest-scoped AssetVersion stored in RM/RG.
     runtime.plan_stage._provider.selected_evidence_bindings = [
-        target_adoption_binding(authority.catalog[0])
+        {"canonical_ref": intake.asset.version_ref}
     ]
 
 
@@ -1376,10 +1406,11 @@ def _open_root_target_authorization_request(
     assert isinstance(command, dict)
     arguments = command["arguments"]
     assert isinstance(arguments, dict)
-    condition = arguments["condition"]
-    requirement = arguments["required_authorization"]
-    assert isinstance(condition, dict)
-    assert isinstance(requirement, dict)
+    target_ref = str(frontier_target["target_ref"])
+    assert arguments == {
+        "request_kind": "capability_authorization",
+        "target_ref": target_ref,
+    }
     run = runtime.owners.agent_runtime.query_bundle_stage_run(
         dispatch_request.stage_request_ref
     )
@@ -1419,8 +1450,8 @@ def _open_root_target_authorization_request(
         str(opened["request_ref"])
     )
     assert request is not None
-    assert request["target_assertion"] == condition
-    assert request["required_authorization"] == requirement
+    assert request["target_assertion"]["condition"]["target_ref"] == target_ref
+    assert request["required_authorization"]["scope"]["target_ref"] == target_ref
     return request
 
 
@@ -1429,28 +1460,28 @@ def _open_legacy_target_authorization_request(
     dispatch_request: BundleDispatchRequest,
 ) -> dict[str, object]:
     frontier_target = dispatch_request.frontier[0]
-    command = frontier_target["human_request_command"]
-    assert isinstance(command, dict)
-    arguments = command["arguments"]
-    assert isinstance(arguments, dict)
-    root_condition = arguments["condition"]
-    requirement = arguments["required_authorization"]
-    assert isinstance(root_condition, dict)
-    assert isinstance(requirement, dict)
-    condition = root_condition["condition"]
-    assert isinstance(condition, dict)
-    quest_ref = condition["quest_ref"]
-    target_ref = condition["target_ref"]
-    assert isinstance(quest_ref, str)
-    assert isinstance(target_ref, str)
+    target_ref = str(frontier_target["target_ref"])
+    graph = runtime.owners.research_graph.query_target_graph(
+        dispatch_request.stage_request_ref
+    )
+    assert graph is not None
+    target = next(t for t in graph.targets if t.target_ref == target_ref)
+    projection = runtime.owners.research_graph.query_target_candidate_projection(
+        target_ref=target_ref
+    )
+    assert projection is not None
+    condition = _target_authorization_assertion(
+        graph, target, target_spec_hash=projection.projection_digest
+    )
+    requirement = _target_authorization_requirement(
+        graph, target, target_spec_hash=projection.projection_digest
+    )
     return runtime.owners.agent_runtime.open_human_request(
-        request_kind=str(arguments["request_kind"]),
-        obligation=str(arguments["obligation"]),
-        business_purpose=str(
-            arguments.get("business_purpose") or _TARGET_AUTHORIZATION_PURPOSE
-        ),
+        request_kind="capability_authorization",
+        obligation=_TARGET_AUTHORIZATION_OBLIGATION,
+        business_purpose=_TARGET_AUTHORIZATION_PURPOSE,
         target_assertion=condition,
-        acceptance_conditions=tuple(arguments["acceptance_conditions"]),
+        acceptance_conditions=_TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS,
         direct_waiter={
             "waiter_ref": target_ref,
             "generation": 1,
@@ -1459,7 +1490,7 @@ def _open_legacy_target_authorization_request(
             "other_blockers": [],
         },
         idempotency_key="bundle-legacy-target-authorization-request",
-        quest_ref=quest_ref,
+        quest_ref=graph.quest_ref,
         required_authorization=requirement,
     )
 
@@ -1476,7 +1507,7 @@ def test_gap_plan_becomes_publicly_eligible_for_bundle_without_early_truth(
         _confirm_direct_quest(runtime)
         _finish_idea_stage(runtime)
         plan = _finish_plan_stage(runtime)
-        assert plan["plan_acceptance"]["bundle_disposition"] == ("experiments_required")
+        assert plan["plan_acceptance"]["bundle_disposition"] == ("work_required")
 
         eligible = runtime.bundle_stage.query_current()
         assert eligible == {
@@ -1789,9 +1820,10 @@ def test_rolling_target_heads_are_append_only_current_and_sealed_before_commit(
         accepted_plan = current["stage_run_request"]["accepted_formal_plan_binding"][
             "plan_document"
         ]
-        second_brief = accepted_plan["experiment_briefs"][1]
+        briefs = accepted_plan.get("work_briefs") or accepted_plan["experiment_briefs"]
+        second_brief = briefs[1]
         assert isinstance(second_brief, dict)
-        second_key = cast(str, second_brief["experiment_key"])
+        second_key = cast(str, second_brief.get("key") or second_brief["experiment_key"])
         invalid_dep_spec = _formal_candidate(
             completion_document=cast(
                 dict[str, object], graph.target_plan["completion_contract"]
@@ -2056,33 +2088,32 @@ def test_bundle_root_session_selects_from_the_durable_parallel_frontier(
 
         targets = current["target_graph"]["targets"]
         assert len(current["target_graph"]["frontier"]) == 2
-        assert decisions[-1].selected_target_refs == (targets[-1]["target_ref"],)
-        assert targets[0]["target_ref"] not in decisions[-1].selected_target_refs
+        expected_refs = tuple(t["target_ref"] for t in targets)
+        assert decisions[-1].selected_target_refs == expected_refs
         assert decisions[-1].native_session_ref == current["run"]["native_session_ref"]
 
-        for _step in range(4):
+        for _step in range(8):
             assert runtime.bundle_stage.process_once()
             after_dispatch = runtime.bundle_stage.query_current()
-            selected_ref = after_dispatch["target_graph"]["targets"][-1][
-                "target_ref"
-            ]
-            ack = runtime.owners.agent_runtime.query_target_launch_ack(selected_ref)
-            if ack is not None:
+            if all(
+                runtime.owners.agent_runtime.query_target_launch_ack(ref) is not None
+                for ref in expected_refs
+            ):
                 break
         else:
-            raise AssertionError("Selected frontier Target was not admitted")
-        first, selected = after_dispatch["target_graph"]["targets"]
-        assert first["target_run_ref"] is None
-        assert runtime.owners.agent_runtime.query_target_launch_ack(
-            first["target_ref"]
-        ) is None
-        admitted = runtime.owners.agent_runtime.query_admitted_target_launch(
-            selected["target_ref"]
-        )
-        assert admitted is not None
-        assert admitted.ack == ack
-        assert admitted.target_run_ref != selected["target_ref"]
-        assert not admitted.target_run_ref.startswith("experiment_run_")
+            raise AssertionError("Selected frontier Targets were not admitted")
+        for target_row in after_dispatch["target_graph"]["targets"]:
+            ack = runtime.owners.agent_runtime.query_target_launch_ack(
+                target_row["target_ref"]
+            )
+            assert ack is not None
+            admitted = runtime.owners.agent_runtime.query_admitted_target_launch(
+                target_row["target_ref"]
+            )
+            assert admitted is not None
+            assert admitted.ack == ack
+            assert admitted.target_run_ref != target_row["target_ref"]
+            assert not admitted.target_run_ref.startswith("experiment_run_")
     finally:
         runtime.close()
 
@@ -2114,7 +2145,46 @@ def test_bundle_persists_research_wait_without_dispatch_or_busy_loop(
         )
         assert run is not None
         assert current["target_graph"]["frontier"]
-        for _step in range(4):
+        # Trigger native-session replacement so dispatch enters provider.schedule_targets
+        # under #09 (instead of deterministic auto-dispatch) while keeping the frontier
+        # launchable (dispatch_allowed=True) and free of pending human requests.
+        ar = runtime.owners.agent_runtime
+        ar.begin_provider_unit(
+            unit_ref="wait-test-unavailable-unit",
+            operation_ref=run.primary_invocation.operation_ref,
+            run_ref=run.run_ref,
+            attempt_ref=run.attempt_ref,
+            fence_ref=run.fence_ref,
+            unit_kind="bundle_review",
+        )
+        ar.record_stage_provider_hard_ceiling(
+            unit_ref="wait-test-unavailable-unit",
+            run_ref=run.run_ref,
+            attempt_ref=run.attempt_ref,
+            fence_ref=run.fence_ref,
+            failure_code="codex_native_session_unavailable",
+            provider_exit={
+                "schema_ref": "meta-research/provider-native-session-unavailable/v1",
+                "termination_reason": "completed",
+                "result_file_hash": None,
+                **{
+                    name: canonical_hash({"verified": name})
+                    for name in (
+                        "invocation_hash",
+                        "prompt_hash",
+                        "output_schema_hash",
+                        "stdout_hash",
+                        "supervisor_receipt_hash",
+                    )
+                },
+                "native_session_ref": run.native_session_ref,
+                "error_code": -32600,
+                "error_response_hash": canonical_hash(
+                    {"code": -32600, "message": "wait test replacement"}
+                ),
+            },
+        )
+        for _step in range(8):
             changed = runtime.bundle_stage.process_once()
             if bundle_provider.schedule_calls:
                 assert changed
@@ -2182,7 +2252,7 @@ def test_bundle_dispatch_is_fail_closed_until_runtime_protection_is_confirmed(
         assert runtime.query_runtime_observability()["status"] == "ready"
 
         inhibitor.available = False
-        for _step in range(4):
+        for _step in range(12):
             changed = runtime.bundle_stage.process_once()
             if runtime.bundle_stage.observation.code == (
                 "power_inhibitor_acquisition_failed"
@@ -2258,7 +2328,7 @@ def test_bundle_dispatch_recovers_owner_commit_before_runtime_finish(
             "acknowledge_provider_safe_point",
             lose_finish_ack,
         )
-        for _step in range(4):
+        for _step in range(12):
             try:
                 changed = runtime.bundle_stage.process_once()
             except OwnerConflict as error:
@@ -2319,7 +2389,7 @@ def test_bundle_dispatch_restart_reuses_job_and_reconciles_committed_boundary(
             "acknowledge_provider_safe_point",
             lose_finish_ack,
         )
-        for _step in range(4):
+        for _step in range(12):
             try:
                 changed = runtime.bundle_stage.process_once()
             except OwnerConflict as error:
@@ -2392,7 +2462,7 @@ def test_bundle_dispatch_restart_does_not_ack_unknown_turn_as_completed_review(
         request_ref = current["stage_run_request"]["request_ref"]
         run = runtime.owners.agent_runtime.query_bundle_stage_run(request_ref)
         assert run is not None
-        for _step in range(4):
+        for _step in range(12):
             changed = runtime.bundle_stage.process_once()
             if runtime.bundle_stage.observation.code == (
                 "codex_operation_reconciliation_pending"
@@ -2828,32 +2898,12 @@ def test_high_risk_frontier_emits_root_scoped_human_request_command(
         assert target["dispatch_allowed"] is False
         command = target["human_request_command"]
         assert isinstance(command, dict)
-        arguments = command["arguments"]
-        assert isinstance(arguments, dict)
-        requirement = arguments["required_authorization"]
-        assert isinstance(requirement, dict)
-        requirement_scope = requirement["scope"]
-        assert isinstance(requirement_scope, dict)
-        condition = arguments["condition"]
-        assert {key: value for key, value in condition.items() if key != "help_context"} == {
-            "schema_ref": "meta-research/root-agent-human-request-target/v1",
-            "root": {
-                "run_kind": "bundle_stage",
-                "run_ref": request.run_ref,
-                "attempt_ref": request.attempt_ref,
-                "root_session_ref": request.root_session_ref,
-                "fence_ref": request.fence_ref,
-                "waiter_generation": 1,
-            },
-            "condition": {
-                "schema_ref": "meta-research/target-execution-assertion/v1",
-                "operation": "execute_target",
-                "quest_ref": requirement_scope["quest_ref"],
-                "stage_request_ref": request.stage_request_ref,
-                "graph_ref": request.graph_ref,
+        assert command == {
+            "semantic_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
+            "reconciliation_operation_id": "effects.reconcile",
+            "arguments": {
+                "request_kind": "capability_authorization",
                 "target_ref": target["target_ref"],
-                "target_spec_hash": requirement_scope["target_spec_hash"],
-                "risk_class": "high",
             },
         }
         decisions = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(
@@ -2939,9 +2989,9 @@ def test_legacy_target_commit_paths_cannot_write_to_an_accepted_graph(
 class _UnscheduledGapPlanSkill(_DeterministicPlanSkill):
     def _document(self, request):
         document = super()._document(request)
-        document["experiment_briefs"] = []
-        document["bundle_disposition"] = "no_new_experiment_required"
-        document["coverage"][0]["insufficiency"] = (
+        document["work_briefs"] = []
+        document["bundle_disposition"] = "no_new_work_required"
+        document["obligations"][0]["gap_reason"] = (
             "The evidence remains insufficient. Defer new execution until the required data is available."
         )
         return document
@@ -2962,8 +3012,8 @@ def test_unscheduled_gap_records_skipped_without_starting_bundle_or_target(tmp_p
             raise AssertionError("Unscheduled Plan did not skip Bundle")
         accepted_plan = current["stage_run_request"]["accepted_formal_plan_binding"]["plan_document"]
         assert accepted_plan["gap_set"] == ["rare-morphology-comparison"]
-        assert accepted_plan["experiment_briefs"] == []
-        assert accepted_plan["coverage"][0]["insufficiency"].startswith("The evidence remains insufficient.")
+        assert accepted_plan["work_briefs"] == []
+        assert accepted_plan["obligations"][0]["gap_reason"].startswith("The evidence remains insufficient.")
         assert current["stage_commit"]["status"] == "Skipped"
         assert current["run"] is None
         assert current["target_commits"] == []
@@ -3010,7 +3060,7 @@ def test_empty_gap_set_records_skipped_without_bundle_run_or_target(
             raise AssertionError("Empty Bundle did not record skipped")
 
         assert plan["plan_acceptance"]["bundle_disposition"] == (
-            "no_new_experiment_required"
+            "no_new_work_required"
         )
         assert current["stage_run_request"] is not None
         assert current["run"] is None

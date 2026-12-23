@@ -211,10 +211,14 @@ def test_rolling_append_binds_exact_cas_source_and_has_no_stale_side_effect(
         plan_document = current["stage_run_request"]["accepted_formal_plan_binding"][
             "plan_document"
         ]
-        second_brief = cast(list[dict[str, object]], plan_document["experiment_briefs"])[
-            1
-        ]
-        second_key = cast(str, second_brief["experiment_key"])
+        briefs = cast(
+            list[dict[str, object]],
+            plan_document.get("work_briefs")
+            if "work_briefs" in plan_document
+            else plan_document["experiment_briefs"],
+        )
+        second_brief = briefs[1]
+        second_key = cast(str, second_brief.get("key") or second_brief["experiment_key"])
         second = _formal_candidate(
             completion_document=cast(
                 dict[str, object], graph.target_plan["completion_contract"]
@@ -363,8 +367,13 @@ def test_rolling_append_binds_exact_cas_source_and_has_no_stale_side_effect(
 
 class _MultiExperimentTargetSkill(_DeterministicBundleSkill):
     def _target_plan(self, request: BundleSkillRequest) -> dict[str, object]:
-        briefs = cast(list[dict[str, object]], request.plan_document["experiment_briefs"])
-        keys = tuple(cast(str, brief["experiment_key"]) for brief in briefs)
+        briefs = cast(
+            list[dict[str, object]],
+            request.plan_document.get("work_briefs")
+            if "work_briefs" in request.plan_document
+            else request.plan_document["experiment_briefs"],
+        )
+        keys = tuple(cast(str, brief.get("key") or brief["experiment_key"]) for brief in briefs)
         cell = "measurement:shared-atomic-contract"
         document = _formal_target_plan(
             request,

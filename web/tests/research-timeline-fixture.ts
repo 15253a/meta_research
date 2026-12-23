@@ -57,9 +57,9 @@ function currentCycleSnapshot(base: JsonRecord): JsonRecord {
         question_ref: QUESTION_REF,
         graph_revision: 143,
         title: "非完整路径的可信研究问题",
-        unknown_statement: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
-        answer_shape: "按来源分离事实、活动和不可用边界。",
-        applicability_scope: "仅覆盖当前 foreground Cycle。",
+        objective: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
+        completion_criteria: "按来源分离事实、活动和不可用边界。",
+        scope_and_constraints: "仅覆盖当前 foreground Cycle。",
       },
     },
     research_control: {
@@ -138,7 +138,7 @@ function currentCycleSnapshot(base: JsonRecord): JsonRecord {
         quest_ref: QUEST_REF,
         parent_question_ref: null,
         title: "非完整路径的可信研究问题",
-        unknown_statement: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
+        objective: "非完整 Stage 路径下，哪些事实已经被正式接纳？",
         content_ref: "question-content-143-current",
         content_hash: "3".repeat(64),
         schema_ref: "meta-research/question/v1",
@@ -181,7 +181,7 @@ function currentCycleSnapshot(base: JsonRecord): JsonRecord {
         quest_ref: QUEST_REF,
         parent_question_ref: QUESTION_REF,
         title: "尚未绑定的旁支问题",
-        unknown_statement: "这个旁支不应被误标为当前攻克。",
+        objective: "这个旁支不应被误标为当前攻克。",
         content_ref: "question-content-143-sibling",
         content_hash: "4".repeat(64),
         schema_ref: "meta-research/question/v1",
@@ -350,7 +350,7 @@ async function openTimeline(page: Page, { runningBundle = false, secondTargetFir
   await page.setViewportSize({ width: 1440, height: 900 });
   const snapshot = currentCycleSnapshot(JSON.parse(await readFile(new URL("./snapshot-before.json", import.meta.url), "utf8")));
   const foreground = snapshot.research_control.foreground;
-  const currentQuestionCopy = { title: "异质基准下的一致性约束增益能否复现？", unknown_statement: "在五个异质基准上，跨模态一致性约束的迁移增益能否复现？" };
+  const currentQuestionCopy = { title: "异质基准下的一致性约束增益能否复现？", objective: "在五个异质基准上，跨模态一致性约束的迁移增益能否复现？" };
   Object.assign(snapshot.research_space.current_question, currentQuestionCopy);
   Object.assign(snapshot.question_tree.items[0], currentQuestionCopy);
   snapshot.bundle_stage.target_graph.targets[0].target_key = "五基准扩展评测";
@@ -375,32 +375,49 @@ async function openTimeline(page: Page, { runningBundle = false, secondTargetFir
     cycle_ref: CYCLE_REF, cycle_ordinal: 3, foreground, findings: { quest: [], question: [], cycle: [] }, reason: null,
     cycles: [
       { cycle_ref: "cycle-r1", question_ref: "question-r1", ordinal: 1, stages: {
-        idea: [timelineArtifact("idea", 1, { candidates: [
-          { candidate_key: "C1", direction: "以跨模态一致性损失对齐表征", rationale: "已有工作缺少跨模态一致性的可控检验，先在小规模基准上验证增益是否稳定。", assumptions: ["表征空间近似线性可控"], risks: ["一致性约束可能损害模态内判别"] },
-          { candidate_key: "C2", direction: "仅微调投影层", rationale: "改动最小，作为对照组保留。" }],
-          recommendation: { note: "优先验证候选一，保留候选二作为对照，两周内给出初步结论。" } })],
-        plan: [timelineArtifact("plan", 2, { answer_contract: { obligations: [
-          { obligation_key: "O1", statement: "对齐后的表征是否带来稳定的零样本迁移增益？", minimum_support: "两个基准同时为正" },
-          { obligation_key: "O2", statement: "增益是否主要来自一致性约束本身？" }] },
-          experiment_briefs: [
-            { experiment_key: "E1", goal: "在两个公开基准上评测对齐增益与方差", characteristics: "固定种子三组" },
-            { experiment_key: "E2", goal: "消融一致性损失项，定位增益来源" }] })],
+        idea: [timelineArtifact("idea", 1, { kind: "IdeaSet", candidates: [
+          { key: "C1", direction: "以跨模态一致性损失对齐表征", rationale: "已有工作缺少跨模态一致性的可控检验，先在小规模基准上验证增益是否稳定。", unknowns: "一致性约束可能损害模态内判别", evidence_refs: [] },
+          { key: "C2", direction: "仅微调投影层", rationale: "改动最小，作为对照组保留。", unknowns: "", evidence_refs: [] }],
+          recommendation: "优先验证候选一，保留候选二作为对照，两周内给出初步结论。", no_viable: null })],
+        plan: [timelineArtifact("plan", 2, {
+          rationale: "优先覆盖核心增益与消融归因。",
+          obligations: [
+            { key: "O1", statement: "对齐后的表征是否带来稳定的零样本迁移增益？", minimum_support: "两个基准同时为正", status: "gap", evidence_uses: [], gap_reason: "待评测" },
+            { key: "O2", statement: "增益是否主要来自一致性约束本身？", minimum_support: "消融对照", status: "gap", evidence_uses: [], gap_reason: "待消融" },
+          ],
+          work_briefs: [
+            { key: "E1", obligation_keys: ["O1"], goal: "在两个公开基准上评测对齐增益与方差", design_and_constraints: "固定种子三组", idea_refs: ["C1"] },
+            { key: "E2", obligation_keys: ["O2"], goal: "消融一致性损失项，定位增益来源", design_and_constraints: "单因素对照", idea_refs: ["C1", "C2"] },
+          ],
+          bundle_disposition: "work_required",
+        })],
         bundle: [timelineArtifact("bundle", 3, { disposition: "completed", realized_experiment_keys: ["E1", "E2"], remaining_experiment_keys: [] })],
-        reasoning: [timelineArtifact("reasoning", 4, { claim: "跨模态一致性约束带来稳定的零样本迁移增益，且增益主要来自该约束本身。", disposition: "affirmed", research_synthesis: { cycle: { impact: "为扩大验证范围提供直接依据。" } } })],
+        reasoning: [timelineArtifact("reasoning", 4, { essence: "跨模态一致性约束带来稳定的零样本迁移增益，且增益主要来自该约束本身。", big_picture: "为扩大验证范围提供直接依据。", key_findings: [{ statement: "跨模态一致性约束带来稳定增益。", evidence_refs: ["ev-1"] }], cruxes: [], reframing: null, question_impacts: [] })],
       } },
       { cycle_ref: "cycle-r2", question_ref: "question-r2", ordinal: 2, stages: {
         idea: [timelineArtifact("idea", 1, null, "skipped")],
-        plan: [timelineArtifact("plan", 2, { answer_contract: { obligations: [{ obligation_key: "O3", statement: "更大样本下增益是否保持？" }] },
-          experiment_briefs: [{ experiment_key: "E3", goal: "扩大到十个基准的一致性评测" }] })],
+        plan: [timelineArtifact("plan", 2, {
+          rationale: "扩大样本验证稳定性。",
+          obligations: [{ key: "O3", statement: "更大样本下增益是否保持？", minimum_support: "十个基准", status: "gap", evidence_uses: [], gap_reason: "待扩展" }],
+          work_briefs: [{ key: "E3", obligation_keys: ["O3"], goal: "扩大到十个基准的一致性评测", design_and_constraints: "固定协议", idea_refs: [] }],
+          bundle_disposition: "work_required",
+        })],
         bundle: [timelineArtifact("bundle", 3, { disposition: "partial", realized_experiment_keys: ["E3"], remaining_experiment_keys: ["E4"] })],
-        reasoning: [timelineArtifact("reasoning", 4, { claim: "多数基准增益为正，但小样本基准出现回落，证据尚不充分。", disposition: "insufficient_evidence" })],
+        reasoning: [timelineArtifact("reasoning", 4, { essence: "多数基准增益为正，但小样本基准出现回落，证据尚不充分。", big_picture: "需在异质基准上补足样本。", key_findings: [], cruxes: [{ problem: "小样本回落", why_critical: "影响泛化判断" }], reframing: null, question_impacts: [] })],
       } },
       { cycle_ref: CYCLE_REF, question_ref: QUESTION_REF, ordinal: 3, stages: {
-        idea: [timelineArtifact("idea", 1, { candidates: [
-          { candidate_key: "C3", direction: "延续第二轮方向，补足样本规模并控制基准异质性", rationale: "直接回应上一轮证据不足的问题。" }],
-          recommendation: { note: "本轮先完成扩展评测，再决定是否调整一致性约束形式。" } })],
-        plan: [timelineArtifact("plan", 2, { answer_contract: { obligations: [{ obligation_key: "O4", statement: "异质基准上的增益是否可复现？" }] },
-          experiment_briefs: [{ experiment_key: "E5", goal: "五个异质基准上的扩展评测" }, { experiment_key: "E6", goal: "约束形式的敏感性分析" }] })],
+        idea: [timelineArtifact("idea", 1, { kind: "IdeaSet", candidates: [
+          { key: "C3", direction: "延续第二轮方向，补足样本规模并控制基准异质性", rationale: "直接回应上一轮证据不足的问题。", unknowns: "", evidence_refs: [] }],
+          recommendation: "本轮先完成扩展评测，再决定是否调整一致性约束形式。", no_viable: null })],
+        plan: [timelineArtifact("plan", 2, {
+          rationale: "补足异质基准验证。",
+          obligations: [{ key: "O4", statement: "异质基准上的增益是否可复现？", minimum_support: "五个基准", status: "gap", evidence_uses: [], gap_reason: "待验证" }],
+          work_briefs: [
+            { key: "E5", obligation_keys: ["O4"], goal: "五个异质基准上的扩展评测", design_and_constraints: "控制异质性", idea_refs: ["C3"] },
+            { key: "E6", obligation_keys: ["O4"], goal: "约束形式的敏感性分析", design_and_constraints: "参数扫描", idea_refs: ["C3"] },
+          ],
+          bundle_disposition: "work_required",
+        })],
         bundle: [timelineArtifact("bundle", 3, { disposition: "partial", realized_experiment_keys: ["E5"], remaining_experiment_keys: ["E6", "E7"] })],
       } },
     ],

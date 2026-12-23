@@ -167,6 +167,12 @@ def guidance_prompt(cut: FrozenGuidanceCut, *, resident: bool = True,
             for line in prompt.splitlines()
             if line.startswith("current_goal_and_conditions=")
         ]
+        goal_payload = cut.direction_cut["goal"]
+        sanitized_goal = (
+            {k: v for k, v in goal_payload.items() if k != "draft_hash"}
+            if isinstance(goal_payload, dict)
+            else goal_payload
+        )
         goal_evolved = False
         if prior_directions:
             try:
@@ -175,13 +181,13 @@ def guidance_prompt(cut: FrozenGuidanceCut, *, resident: bool = True,
                 )
                 goal_evolved = (
                     isinstance(last_payload, dict)
-                    and last_payload.get("goal") != cut.direction_cut.get("goal")
+                    and last_payload.get("goal") != sanitized_goal
                 )
             except ValueError:
                 goal_evolved = False
         if include_direction or include_body or not resident or goal_evolved:
             direction = "current_goal_and_conditions=" + canonical_json({
-                "goal": cut.direction_cut["goal"], "conditions": cut.direction_cut["conditions"],
+                "goal": sanitized_goal, "conditions": cut.direction_cut["conditions"],
             })
             if not prior_directions or direction != prior_directions[-1]:
                 rendered += "\n" + direction

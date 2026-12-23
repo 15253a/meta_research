@@ -214,7 +214,7 @@ test("Chrome observes mandatory AutonomousCreation without a browser-authored ef
       next_cycle_proposal: null,
       successor_cycle: null,
     });
-    expect(autonomous?.deepfetch.request_receipt?.issuer).toBe(
+    expect(autonomous?.deepfetch?.request_receipt?.issuer).toBe(
       "advancement_engine",
     );
     expect(autonomous?.content_acceptance.receipt?.issuer).toBe(
@@ -291,7 +291,7 @@ test("Chrome requires the exact HC preview before RG acceptance and AE ending", 
     await expect.poll(async () => (
       await publicReasoning(page)
     ).stage_commit?.transition_kind, { timeout: 30_000 }).toBe(
-      "CandidateCompletion",
+      "complete_quest",
     );
 
     const card = page.getByTestId("quest-completion-card");

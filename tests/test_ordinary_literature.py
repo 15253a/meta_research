@@ -1,7 +1,7 @@
 """Ordinary literature uses accepted assets without inventing a DeepFetch run."""
 import pytest
 from meta_research.owners.common import OwnerConflict
-from meta_research.research_content import discover_literature, read_content
+from meta_research.research_content import discover_literature, read_content, read_literature_paper
 from test_research_datasets import _asset
 from test_root_workspace import _make
 from test_public_plan_stage import _confirm_direct_quest
@@ -25,11 +25,16 @@ def test_ordinary_paper_and_reading_are_discoverable_with_distinct_origins(tmp_p
             question_ref=q.question_ref, purpose="Check applicability", reading_summary="Inconclusive",
             reading_bindings=[note.as_dict()], idempotency_key="reference")
         page = discover_literature(graph, memory, quest_ref=q.quest_ref)
-        item = next(i for i in page["items"] if i.get("literature_ref") == registered["ref"])
+        item = next(i for i in page["items"] if i.get("paper_id") == "doi:10.1000/external")
         assert item["source"] == registered["source"]
-        assert item["judgments"][0]["reference_ref"] == usage["ref"]
-        assert read_content(graph, memory, quest_ref=q.quest_ref, **item["readers"][0]["arguments"])["text"] == "External authors: results and limits"
-        assert read_content(graph, memory, quest_ref=q.quest_ref, **item["judgments"][0]["readers"][0]["arguments"])["text"] == "Our analysis: evidence is inconclusive"
+        assert item["judgment_count"] == 1
+        assert item["reader"]["operation_id"] == "research_graph.literature.read"
+        judgments = read_literature_paper(graph, memory, quest_ref=q.quest_ref, paper_id="doi:10.1000/external", section="judgments")["result"]
+        assert judgments["items"][0]["reference_ref"] == usage["ref"]
+        selections = read_literature_paper(graph, memory, quest_ref=q.quest_ref, paper_id="doi:10.1000/external", section="selections")["result"]
+        notes = read_literature_paper(graph, memory, quest_ref=q.quest_ref, paper_id="doi:10.1000/external", section="notes")["result"]
+        assert read_content(graph, memory, quest_ref=q.quest_ref, **selections["items"][0]["reader"]["arguments"])["text"] == "External authors: results and limits"
+        assert read_content(graph, memory, quest_ref=q.quest_ref, **notes["items"][0]["reader"]["arguments"])["text"] == "Our analysis: evidence is inconclusive"
         assert graph.query_literature(registered["ref"], quest_ref=q.quest_ref) == registered
         assert graph.reconcile_literature_operation(operation="register", idempotency_key="register") == registered
         foreign = SimpleNamespace(quest_ref="foreign",question_ref="foreign-question")
@@ -78,7 +83,7 @@ def test_gateway_unknown_effect_recovery_and_unauthorized_write(tmp_path):
         q = SimpleNamespace(**_confirm_direct_quest(runtime))
         old_scope, call = _gateway(runtime,q)
         args = dict(effect_id="one-paper",record_ref="doi:10.1000/partial",title="Partial",
-            source="Authors; publisher",fulltext_status="waiting_user",metadata={"failure":"library access unavailable"})
+            source="Authors; publisher",fulltext_status="missing",metadata={"failure":"library access unavailable"})
         first = call("register",**args)
         assert not first["isError"],first
         expected = first["structuredContent"]["result"]
@@ -114,18 +119,19 @@ def test_gateway_real_linked_original_rejects_drift_and_unaccepted_source(tmp_pa
                 "workspace_ref":directory.workspace_ref,"path":"paper.txt"}})
         assert not accepted["isError"],accepted
         asset = accepted["structuredContent"]["asset"]
-        binding = {k:asset[k] for k in ("asset_ref","version_ref","content_hash","manifest_hash","receipt")}
+        assert "content_hash" not in asset
+        version_ref = asset["version_ref"]
         _, call = _gateway(runtime,q)
         args=dict(effect_id="linked",record_ref="url:https://example.test/paper",title="Linked paper",
-                  source="Original authors; publisher URL",fulltext_status="obtained",asset_bindings=[binding])
+                  source="Original authors; publisher URL",fulltext_status="obtained",selections=[{"version_ref": version_ref}])
         registered = call("register",**args)
         assert not registered["isError"],registered
-        assert intake("research_memory.content.read",source_ref=binding["version_ref"],version_ref=binding["version_ref"])["structuredContent"]["text"] == "Original paper"
+        assert intake("research_memory.content.read",source_ref=version_ref,version_ref=version_ref)["structuredContent"]["text"] == "Original paper"
         before=path.stat();path.write_bytes(b"Modified paper");os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
-        drift = intake("research_memory.content.read",source_ref=binding["version_ref"],version_ref=binding["version_ref"])
-        assert drift["isError"] and "drift" in str(drift)
-        bad = {**binding,"content_hash":"0"*64}
-        rejected = call("register",**{**args,"effect_id":"forged","asset_bindings":[bad]})
+        live = intake("research_memory.content.read",source_ref=version_ref,version_ref=version_ref)
+        assert not live["isError"] and live["structuredContent"]["text"] == "Modified paper"
+        assert live["structuredContent"]["custody"] == "linked_local"
+        rejected = call("register",**{**args,"effect_id":"forged","selections":[{"version_ref": "asset_version_nonexistent"}]})
         assert rejected["isError"],rejected
         assert call("register",effect_id="no-file",record_ref="doi:absent",title="Absent",source="Publisher",fulltext_status="obtained")["isError"]
     finally:
@@ -166,27 +172,30 @@ def test_accepted_target_reading_is_indexed_by_bundle_with_original_provenance(t
         channel=_bundle_channel(runtime)
         reg=_accepted(_call(runtime,channel,"research_graph.literature.register",effect_id="paper",
             record_ref="doi:10.1000/external",title="External paper",source="External author, publisher",
-            fulltext_status="obtained",asset_bindings=[paper.as_dict()]))["result"]
+            fulltext_status="obtained",selections=[{"version_ref": paper.version_ref}]))["result"]
         use=_accepted(_call(runtime,channel,"research_graph.literature.reference",effect_id="reading",
             literature_ref=reg["ref"],question_ref=q.question_ref,research_ref=handle.target_ref,
             purpose="Assess applicability",reading_summary="Missing independent evidence",
-            reading_bindings=[entry.binding.as_dict()]))["result"]
+            selections=[{"version_ref": entry.binding.version_ref}]))["result"]
         wrong=_call(runtime,channel,"research_graph.literature.reference",effect_id="wrong-reading",
             literature_ref=reg["ref"],question_ref=q.question_ref,research_ref=handle.target_ref,
-            purpose="Wrong producer",reading_bindings=[paper.as_dict()])
+            purpose="Wrong producer",selections=[{"version_ref": paper.version_ref}])
         assert wrong["isError"] and "literature_reading_source_invalid" in str(wrong)
-        page=_accepted(_call(runtime,channel,"research_graph.literature.page",record_ref="doi:10.1000/external"))
+        page=_accepted(_call(runtime,channel,"research_graph.literature.page",paper_id="doi:10.1000/external"))
         for query in (handle.target_ref, "Assess applicability", "Missing independent evidence"):
             found = _accepted(_call(runtime, channel, "research_graph.literature.page", query=query))
-            assert any(item.get("literature_ref") == reg["ref"] for item in found["items"])
-        item=next(i for i in page["items"] if i.get("literature_ref")==reg["ref"])
-        assert len(item["judgments"]) == 1
-        judgment=item["judgments"][0]
+            assert any(item.get("paper_id") == "doi:10.1000/external" for item in found["items"])
+        item=next(i for i in page["items"] if i.get("paper_id")=="doi:10.1000/external")
+        assert item["judgment_count"] == 1
+        judgments=_accepted(_call(runtime,channel,"research_graph.literature.read",paper_id="doi:10.1000/external",section="judgments"))["result"]
+        judgment=judgments["items"][0]
         assert judgment["reference_ref"]==use["ref"] and judgment["research_ref"]==handle.target_ref
-        content=_accepted(_call(runtime,channel,"research_memory.content.read",**judgment["readers"][0]["arguments"]))
+        notes=_accepted(_call(runtime,channel,"research_graph.literature.read",paper_id="doi:10.1000/external",section="notes"))["result"]
+        content=_accepted(_call(runtime,channel,"research_memory.content.read",**notes["items"][0]["reader"]["arguments"]))
         assert content["text"]==body
         assert content["selected_evidence_binding"]["source_kind"]=="AssetVersion"
-        original=_accepted(_call(runtime,channel,"research_memory.content.read",**item["readers"][0]["arguments"]))
+        selections=_accepted(_call(runtime,channel,"research_graph.literature.read",paper_id="doi:10.1000/external",section="selections"))["result"]
+        original=_accepted(_call(runtime,channel,"research_memory.content.read",**selections["items"][0]["reader"]["arguments"]))
         assert original["text"]=="External author original"
         assert reg["source"]=="External author, publisher"
     finally:
@@ -218,10 +227,12 @@ def test_reasoning_without_bundle_can_register_and_read_literature(tmp_path):
             fulltext_status="missing",metadata={"limitation":"abstract only; not read in full"}))["result"]
         usage=_accepted(_call(runtime,channel,"research_graph.literature.reference",effect_id="reasoning-use",
             literature_ref=reg["ref"],question_ref=quest["question_ref"],purpose="Follow up evidence gap"))["result"]
-        assert _accepted(_call(runtime,channel,"research_graph.literature.read",literature_ref=usage["ref"]))["result"]==usage
-        page=_accepted(_call(runtime,channel,"research_graph.literature.page",record_ref=reg["record_ref"]))
+        read_j = _accepted(_call(runtime,channel,"research_graph.literature.read",paper_id=reg["record_ref"],section="judgments"))["result"]
+        assert read_j["items"][0]["reference_ref"] == usage["ref"]
+        assert read_j["items"][0]["purpose"] == "Follow up evidence gap"
+        assert read_j["counts"] == {"judgments": 1, "selections": 0, "notes": 0}
+        page=_accepted(_call(runtime,channel,"research_graph.literature.page",paper_id=reg["record_ref"]))
         assert page["items"][0]["fulltext_status"]=="missing"
-        assert page["items"][0]["readers"]==[]
-        assert page["items"][0]["judgments"][0]["purpose"]=="Follow up evidence gap"
+        assert page["items"][0]["judgment_count"]==1
     finally:
         runtime.close()

@@ -113,6 +113,8 @@ class GoalWorkReconciler:
                         block = connection.execute(
                             text(
                                 "SELECT 1 FROM ar_target_goal_admission_blocks WHERE "
+                                "target_ref=:target_ref "
+                                "UNION SELECT 1 FROM ar_target_work_notices WHERE "
                                 "target_ref=:target_ref"
                             ),
                             {"target_ref": target_ref},
@@ -217,7 +219,7 @@ class GoalWorkReconciler:
                     or canonical_hash(context_pack) != row.context_pack_hash
                     or not isinstance(closure, dict)
                     or canonical_hash(closure) != row.closure_hash
-                    or closure.get("transition_kind") != "candidate_completion"
+                    or closure.get("transition_kind") != "complete_quest"
                 ):
                     raise OwnerConflict("goal_reasoning_reassessment_invalid")
                 research_context = context_pack.get("research_context")

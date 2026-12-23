@@ -103,7 +103,7 @@ class _TargetResearchReader:
         for operation_id in (
             "research_graph.questions.page",
             "research_memory.assets.page",
-            "research_graph.question_relations.read",
+            "research_graph.baselines.page",
             "research_graph.literature.page",
         ):
             contract = rpc(
@@ -179,7 +179,7 @@ def test_target_provider_can_read_rg_and_rm_through_its_resident_channel(tmp_pat
         assert reader.read_operations == [
             "research_graph.questions.page",
             "research_memory.assets.page",
-            "research_graph.question_relations.read",
+            "research_graph.baselines.page",
             "research_graph.literature.page",
             "research_graph.question_history.read",
         ]

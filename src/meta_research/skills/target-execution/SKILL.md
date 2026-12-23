@@ -1,42 +1,42 @@
 ---
 name: target-execution
-description: 实施或修订由 Bundle 启用的 Target，完成材料获取、数据整理、湿实验、文字研究或计算，并交接真实产物与评价。
+description: 实施或修订由 Bundle 启用的 Target，完成材料获取、数据整理、湿实验、文字研究、仿真器/基础架构或计算，并交接真实产物与评价。
 ---
 
 # 实施已接纳的 Target
 
-按通用科研骨架（`Implementation → Run → Evaluation`，`Target × Baseline` 正交）与 `execution_contract.measurement_contract` 执行已接纳 Target 的实验、数据/材料整理、计算、推导或写作并交接真实产物；负结果、无定论和如实失败尝试同样可能履责。
+按通用科研骨架（`Implementation → Run → Evaluation`，`Target × Baseline` 正交）与 `execution_contract.evaluation_protocol`（兼容 `measurement_contract`）执行已接纳 Target 的实验、数据/材料整理、环境搭建、文献调研、推导或写作并交接真实产物；负结果、无定论和如实失败尝试（含 `status="failed"` Run-only）同样可能履责。
 
-## 1. 角色、输入与输出 Union
+## 1. 角色、输入与 3 选 1 互斥交卷
 
-首轮收冻结 `research_context`（含可选 `reference_baselines` 与软引导 `organization_guidance`，仅供参考、可自由调整）、`execution_contract`（评价协议）、`inputs/manifest.json`（只读原件指针索引，可用 `read_frozen_manifest_argv` 校验读取）与 `rg_overview`；工作区 `inputs/` 只读、`implementation/` 存实现、`outputs/` 存产物与 `outputs/analysis/research-note.md`。
+首轮收冻结 `research_context`（含可选 `reference_baselines` 名片与软引导 `guidance`）、`execution_contract`（评测协议）、`inputs/manifest.json`（只读原件指针，可用 `read_frozen_manifest_argv` 校验读取；`M1`/`linked_local` 原地只读直透）与 `rg_overview`；工作区 `inputs/` 只读、`implementation/` 存干净实现、`outputs/` 存产物与 `outputs/analysis/research-note.md`。
 
-交接写入 **`outputs/result.json`**，呈互斥二选一 Union（省略系统自带的 `target_ref`、`graph_ref`、`protocol_version_ref`、`target_spec_hash`、`question_ref`、`schema_ref` 等标识字段，切勿抄错）：
-- **正常产出**：Target 归属真实 `Baseline / Variant`（顶层或逐 Run `baseline_forward_contract` + `variant_recipe`，或复用 `variant_ref`/`variant_run_ref`；复用已登记基线可省略 `method_contract`）+ 非空 `formal_runs`（`[]` 拒收；定量/定性 `evaluations`，单键复用 `evaluation_attempt_ref` 省略 `metrics`）+ 6 角色 `retained_artifacts`（`log | analysis | data | checkpoint | environment | literature`）+ 三类候选（`dataset_candidates`、`environment_candidates`、`literature_candidates`）+ `notes`。Run 产物归 `artifact_paths`/`checkpoint_paths`；Target 级笔记通过 `retained_artifacts` 声明 `role="analysis"` 留存。
-- **`semantic_barrier`**：仅当确认科学前提障碍致零 Run 可行时提交（与 `formal_runs`、`metrics` 及三类候选互斥）。
+交接写入 **`outputs/result.json`**，呈**顶层 3 选 1 互斥骨架**（严禁抄入系统字段如 `target_ref`、`schema_ref`、`result_disposition`、`origin` 等）：
+1. **正常产出（committed）**：`{baseline?, runs[], retained_artifacts?[{path, role}], candidates?{datasets?, environments?, literature?}, notes}`。
+   - `baseline` 通用化：`{key, version="v1", description}`、`baseline_ref` 或 `{key, version}`；逐 Run 省略继承顶层、给值整体替换、显式 `null` 建 Target 作用域轻量锚点。
+   - `runs[]`：1..100 项，无实体文件可写 `implementation_paths: []`；`evaluations[]` 定性核查可省 `metrics`（系统补 `{}`），定量保留原始精度与尾零；内部 `attempt_key` 由系统按序派生（勿手写）。
+   - `candidates`：`datasets[]`/`environments[]` 必填 `{path, summary}`，可选 `source_dataset_refs`/`source_environment_refs`（0..64 个同类型短号，严禁 `name` 与 `"$D1"` 互引）、`semantic_key`、`processing`；`literature[]` 必填 `{summary, fulltext_status: "obtained"|"abstract_only"|"missing"}`，仅 `obtained` 时填单个 `path`。
+2. **科学障碍（`semantic_barrier`）**：科学/数据/方法前提硬障碍致不可推进时提交。
+3. **Agent 技术障碍（`technical_blocker`）**：研究任务技术/环境障碍时提交。两者共用 5 键 `{reason, attempted_work, evidence_refs?, artifact_paths?, required_changes?}`，可附可选 `retained_artifacts` 与 `notes`；**严禁填写 `origin`**（系统固定标 `"agent"`）。
 
-## 2. 本阶段权限与负边界（31 项获授操作）
+## 2. 本阶段权限与负边界
 
-| 边界 | 精确范围（已收回全局 RG 资产写权、资产入库与阶段上下文读口） |
+| 边界 | 精确范围 |
 | :--- | :--- |
-| **可读（27 项）** | `tools.catalog.page`、`tools.contracts.read`、`effects.reconcile`、`advancement_engine.research_time.read`、`human_interaction.read`（`materials` 首页 8 条，按 `next_offset` 翻页）、`human_guidance.read`、`agent_runtime.target_run.progress`、外配模型时开放的 `assistant.content.generate`；RG 六入口 13 读口（`research_graph.*` 只读：`questions.page`/`question_history.read`/`question_relations.read`、`baselines.*`、`formal_results.read`/`target_formal_results.read`、`datasets.*`、`environments.*`、`literature.*`）及 `research_graph.quest_goal.read`；RM 与工作区（`research_memory.content.read`、`creation_basis.read`、`research_notes.read`、`assets.page`/`.lifecycle`、挂载目录与 3 轮工作区窗口，**不含同轮其他 Target 与当前 Bundle 暂存目录**）。 |
-| **可写（4 项）** | `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request`。 |
-| **严禁** | 严禁直接向研究图谱登记资产或问题关系、调用研究记忆入库、阶段上下文读取、工作区材料复制或立项复制接口；严禁改写冻结输入或编造未执行结果（留存产物走 `outputs/result.json`）。 |
+| **只读** | 目录/契约查询、`effects.reconcile`、科研时间、人类材料与指导、Target 进度与外配辅助生成；RG 六入口只读（`questions.*`、`baselines.*`、`formal_results.read`/`target_formal_results.read`、`datasets.*`、`environments.*`、`literature.*`、`quest_goal.read`）；RM 与工作区只读（`content.read`、`creation_basis.read`、`research_notes.read`、`assets.*`、挂载目录与 3 轮工作区窗口）。 |
+| **可写** | `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request`。 |
+| **严禁** | 严禁直接写 RG 资产或入库；严禁改写冻结输入；严禁在 `outputs/result.json` 写 `origin`、`name`（候选）、`formal_` 旧字段或命中忽略集的 `implementation/` 路径。 |
 
-除 MCP 正式业务工具外，可按需直接使用 Codex 原生 Shell、脚本/文件工具与联网（`web_search` / 网络访问），同时遵守只读原件不可原位修改与本角色写权边界。
+除 MCP 正式业务工具外，可按需使用原生 Shell、脚本/文件工具与联网，同时遵守只读原件不可原位修改。
 
-## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
+## 3. Agent 判断 vs 系统判断
 
-- **Agent 判断**：结合评价协议与可选软引导（`reference_baselines`、`organization_guidance`，可自由调整）按科学边界拆 `formal_runs` 并归属真实 `Baseline / Variant`（详规见 `references/formal-work.md`），在 `outputs/analysis/research-note.md` 开头写清摘要、认识、局限与新线索。长任务用 `agent_runtime.target_run.progress` 增量观察，可派原生子智能体并行。初始 `result_schema` 仅作引导；未测量指标留 `null`，无指标协议写非空 `summary` 或核查产物；按 6 角色列 `retained_artifacts` 并交三类候选。工程阻塞做完独立工作后调 `human_request.open` 交回等待；仅科学前提障碍交 `semantic_barrier`。交卷前可派原生子智能体只读核验 `outputs/result.json` 与原始输出；**原生子智能体无写隔离，严禁调任何 MCP 写口**（`human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request` 与 `assistant.content.generate`）。
-- **系统判断**：以冻结合同 `--check-result`（`0/1/2`）与 `Finalizer` + RG 校验键名、归属、100 条上限与互斥性并冻结入 RM/RG。
+- **Agent 判断**：结合 `evaluation_protocol` 自主拆分 `runs` 并归属 `baseline`/`variant`；仿真器/基础架构任务中，`implementation/` 只留干净源码与构建脚本（交卷前清理临时编译垃圾），可复用的运行环境或编译成品申报为 **`Environment` 候选 `E1`** 转正持久化，避免 3 轮 GC 后丢失；超大规模外部框架优先走 `M1`/`linked_local`。交卷前可用原生子智能体只读核验原始输出（**子智能体严禁调 MCP 写口**）。
+- **系统判断**：`--check-result` 做非短路全量自检（`0/1/2`，不计正式拒收，忽略集仅输出本地聚合计数且不落库）；Finalizer 自动忽略 `implementation/` 任意深度 8 项忽略集并放行非 `result` 的 `0o400` 只读硬链；RG 在线验真 `candidates` 的 `source_*_refs`（不存在与跨 Quest 同构 `reference.invalid`）；障碍+缺字段并存时单次正式拒收退修（上限 8），保留工位产物。
 
-## 4. 关键路由与输出合同直链
+## 4. 关键路由与共享参考
 
-Union 速查：`outputs/result.json` 填非空 `formal_runs` + 6 角色 `retained_artifacts` + 三类候选，或填互斥 `semantic_barrier`。
-详细契约与 `gate-c` 正例见[正式工作交接](references/formal-work.md)；保存规范见[数据保存](references/data-preservation.md)；外部 MCP 故障见[故障协作与恢复](../external-mcp-recovery.md)。
-
-## 5. 死锁红线与共享参考指针
+详细契约与 `gate-c` 正例见[正式工作交接](references/formal-work.md)；保存与仿真器分工规范见[数据保存](references/data-preservation.md)；外部 MCP 故障见[故障协作与恢复](../external-mcp-recovery.md)。
 
 - **求助红线**：调用 `human_request.open` 后**立即结束本回合交回等待**；恢复后沿原 `effect_id` 调 `effects.reconcile`。
-- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；Target 重点看 `Baseline`、`Dataset`、`Environment`（冻结输入仍以 `inputs/manifest.json` 指向的原件为准）。
 - **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

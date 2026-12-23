@@ -134,7 +134,7 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
             ref = version[ref_field]
             assert version["reader"] == {"operation_id": f"{prefix}.read", "arguments": {ref_field: ref}}
             exact = _read(call, prefix + ".read", **{ref_field: ref})["result"]
-            item, = exact["selection_readers"]
+            item, = exact["items"]
             args = item["reader"]["arguments"]
             assert {k: v for k, v in args.items() if k != "selection_path"} == {"source_ref": ref, "version_ref": expected[ref][0]}
             assert args.get("selection_path") is None
@@ -148,8 +148,8 @@ def test_index_keeps_two_directory_versions_readable_entry_by_entry(tmp_path, re
                     if current_dir is not None:
                         page_args["entry_path"] = current_dir
                     page = _read(call, "research_memory.content.read", **page_args)
-                    assert page["kind"] == "directory" and page["offset_unit"] == "entries"
-                    for item in page["entries"]:
+                    assert page["kind"] == "directory" and "offset_unit" not in page and "entries" not in page
+                    for item in page["items"]:
                         if item["kind"] == "directory":
                             pending_dirs.append(item["path"])
                         else:

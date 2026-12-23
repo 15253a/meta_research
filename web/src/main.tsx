@@ -715,7 +715,7 @@ function exactForegroundQuestion(snapshot: PublicSnapshot): IdeaQuestionSummary 
     question_ref: item.question_ref,
     graph_revision: snapshot.owners.research_graph?.revision,
     title: item.title ?? undefined,
-    unknown_statement: item.unknown_statement ?? undefined,
+    objective: item.objective ?? undefined,
   } : null;
 }
 
@@ -741,7 +741,7 @@ function stagePositionState(
     skippedByCurrentStage
     || projection.typed_skip?.status === "skipped"
     || projection.eligibility.status === "skipped"
-    || reason === "no_new_experiment_required"
+    || reason === "no_new_work_required"
     || bundleDisposition?.status === "skipped"
     || commitDisposition === "skipped"
   ) return "skipped";
@@ -854,7 +854,7 @@ function researchProductCopy(stage: CurrentStageSurface | null): {
     if (acceptance.formal_plan_ref || acceptance.plan_document_ref) {
       return {
         title: "验证方案已经形成",
-        detail: `${acceptance.gap_count ?? 0} 个待验证缺口 · ${acceptance.experiment_brief_count ?? 0} 个实验任务`,
+        detail: `${acceptance.gap_count ?? 0} 个待验证缺口 · ${acceptance.work_brief_count ?? 0} 个工作任务`,
       };
     }
     return { title: "等待验证方案", detail: "根 Agent 仍在把候选解释转成可执行研究路线。" };
@@ -1602,7 +1602,7 @@ function CurrentCycleOverview({ snapshot }: { snapshot: PublicSnapshot }) {
     >
       <p className="lumen-eyebrow">当前攻克 · 本轮研究</p>
       <h1 id="workspace-title">
-        {question?.title ?? question?.unknown_statement ?? "当前研究问题"}<br />
+        {question?.title ?? question?.objective ?? "当前研究问题"}<br />
         <em>{currentPurpose}</em>
       </h1>
       <p>一轮研究围绕一个问题确定重心，按需要开展工作，再根据所得决定下一轮做什么。每轮用时由实际工作决定。</p>
@@ -1803,12 +1803,12 @@ function CurrentQuestionCard({
         </small>
       </header>
       <div className="lumen-question-copy">
-        <small>未知点 · 回答形式 · 适用范围</small>
-        <h2>{question.unknown_statement ?? question.title ?? "当前已接纳 Question"}</h2>
+        <small>核心目标 · 完成标准 · 范围与约束</small>
+        <h2>{question.objective ?? question.title ?? "当前已接纳 Question"}</h2>
         <p>
-          {question.applicability_scope
-            ?? question.answer_shape
-            ?? "根 Agent 围绕这个问题读取已有材料、形成产物并接受核验。"}
+          {question.scope_and_constraints
+            || question.completion_criteria
+            || "根 Agent 围绕这个问题读取已有材料、形成产物并接受核验。"}
         </p>
       </div>
       <details className="lumen-cycle-identity">
@@ -2354,7 +2354,7 @@ function PlanStageCard({
   const run = planStage.run;
   const acceptance = planStage.plan_acceptance;
   const commit = planStage.stage_commit;
-  const noGap = acceptance.bundle_disposition === "no_new_experiment_required";
+  const noGap = acceptance.bundle_disposition === "no_new_work_required";
 
   return (
     <section
@@ -2383,10 +2383,14 @@ function PlanStageCard({
       ) : null}
       {noGap ? (
         <div className="lumen-plan-disposition" data-testid="plan-no-gap-disposition">
-          <span aria-hidden="true">✓</span>
+          <span aria-hidden="true">→</span>
           <p>
-            <b>现有证据已经覆盖问题</b>
-            <small>没有新的验证缺口，不会启动无意义的实验。</small>
+            <b>本轮暂不派发新工作任务</b>
+            <small>
+              {(acceptance.gap_count ?? 0) > 0
+                ? `仍有 ${acceptance.gap_count} 个待补缺口，交由后续推理阶段综合评估。`
+                : "当前无待安排的验证缺口，交由推理阶段继续综合。"}
+            </small>
           </p>
         </div>
       ) : null}
@@ -2483,9 +2487,8 @@ function PlanStageCard({
             acceptance.domain.receipt ?? acceptance.domain,
           )} />
           <IdeaDetail label="Acceptance rejection" value={reasonCode(acceptance.rejection)} />
-          <IdeaDetail label="AnswerContract hash" value={acceptance.answer_contract_hash} />
           <IdeaDetail label="Gap count" value={acceptance.gap_count} />
-          <IdeaDetail label="ExperimentBrief count" value={acceptance.experiment_brief_count} />
+          <IdeaDetail label="WorkBrief count" value={acceptance.work_brief_count} />
           <IdeaDetail label="Bundle disposition" value={acceptance.bundle_disposition} />
           <IdeaDetail label="StageCommit" value={commit?.commit_ref ?? commit?.stage_commit_ref} />
           <IdeaDetail label="StageCommit receipt" value={receiptRef(commit?.receipt)} />
@@ -2971,6 +2974,8 @@ function TargetTerminalDialog({
 
   const targetMayStillProduceOutput = ![
     "committed",
+    "semantic_barrier",
+    "technical_blocker",
     "failed",
     "blocked",
     "fenced",
@@ -3536,16 +3541,16 @@ function ReasoningStageCard({
           <code>{healthBlocker.code}</code>
         </div>
       ) : null}
-      {acceptance.disposition || transition.kind ? (
+      {acceptance.status === "accepted" || Boolean(acceptance.outcome_ref) || transition.kind ? (
         <div className="lumen-reasoning-summary">
           <span data-testid="reasoning-outcome">
             <small>当前研究判断</small>
-            <b>{acceptance.disposition ? "已经形成可审阅判断" : "等待研究判断"}</b>
+            <b>{acceptance.status === "accepted" || Boolean(acceptance.outcome_ref) ? "已经形成可审阅判断" : "等待研究判断"}</b>
           </span>
           <i aria-hidden="true">→</i>
           <span data-testid="reasoning-transition">
             <small>下一项研究动作</small>
-            <b>{transition.kind === "CandidateCompletion"
+            <b>{transition.kind === "complete_quest"
               ? "审阅是否结束当前研究"
               : transition.kind
                 ? "继续形成下一个研究问题"
@@ -3613,7 +3618,6 @@ function ReasoningStageCard({
           <IdeaDetail label="Attempt execution receipt" value={receiptRef(run?.attempt_execution_receipt)} />
           <IdeaDetail label="Run completion receipt" value={receiptRef(run?.completion_receipt)} />
           <IdeaDetail label="Child reviewer agent" value={run?.review?.reviewer_agent_ref} />
-          <IdeaDetail label="Scientific disposition" value={acceptance.disposition} />
           <IdeaDetail label="Reasoning content" value={recordText(acceptance.content, "content_ref")} />
           <IdeaDetail label="Content receipt" value={receiptRef(
             acceptance.content.receipt ?? acceptance.content,
@@ -3645,22 +3649,36 @@ function autonomousCheckpoint(
   return objectValue(reasoningStage?.autonomous_creation_checkpoint);
 }
 
-function autonomousStatusCopy(current: AutonomousCreationView | null): string {
-  if (!current) return "等待 preliminary science 与自动创建范围完成 Owner 接纳";
+function autonomousStatusCopy(
+  current: AutonomousCreationView | null,
+  createdQuestionRef: string | null = null,
+): string {
+  if (!current) {
+    if (createdQuestionRef) {
+      return `已按直达路线（direct）创建新 Question（${createdQuestionRef}），跳过文献深检索`;
+    }
+    return "等待 preliminary science 与自动创建范围完成 Owner 接纳";
+  }
   if (current.human_request) return "自动路径已停止；类型化 HumanRequest 保持可见";
   if (current.status === "ready_for_reasoning_resume") {
-    return "新 Question 与文献 revision 已接纳；同一 Reasoning Run 可以恢复";
+    return "新 Question 与研究上下文已接纳；同一 Reasoning Run 可以恢复";
   }
   if (current.content_acceptance.status === "accepted") {
-    return "Question 内容已接纳；等待 RG identity 与 RM literature revision";
+    return "Question 内容已接纳；等待 RG identity 与研究上下文绑定";
+  }
+  if (current.acquisition_mode === "direct" || (current.deepfetch && !current.deepfetch.required)) {
+    return "已按直达路线（direct）创建新 Question，跳过文献深检索";
+  }
+  if (!current.deepfetch) {
+    return "已固定自动创建范围；等待研究上下文准备完成";
   }
   if (current.deepfetch.status === "succeeded") {
     return "DeepFetch 已形成快照；正在接纳自动生成的正式 Question";
   }
   if (["queued", "running"].includes(current.deepfetch.status)) {
-    return "强制 DeepFetch 正在运行；这条路径没有人工确认或 waiver";
+    return "DeepFetch 正在运行；完成后将自动接纳新 Question";
   }
-  return "已固定自动创建范围；等待强制 DeepFetch";
+  return "已固定自动创建范围；等待启动 DeepFetch";
 }
 
 function completionStatusCopy(current: QuestCompletionView | null): string {
@@ -3690,10 +3708,13 @@ function ReasoningFollowupDock({
 }) {
   const checkpoint = autonomousCheckpoint(reasoningStage);
   const transition = reasoningStage?.transition;
-  const completionCandidate = transition?.kind === "CandidateCompletion"
+  const createdQuestionRef = typeof transition?.created_question_ref === "string"
+    ? transition.created_question_ref
+    : null;
+  const completionCandidate = transition?.kind === "complete_quest"
     && typeof transition.ref === "string"
     && typeof reasoningStage?.reasoning_acceptance.outcome_ref === "string";
-  const showAutonomous = autonomousCreation !== null || checkpoint !== null;
+  const showAutonomous = autonomousCreation !== null || checkpoint !== null || createdQuestionRef !== null;
   const showCompletion = questCompletion !== null || completionCandidate;
   const [busy, setBusy] = useState<"start" | "confirmed" | "rejected" | null>(null);
   const [commandError, setCommandError] = useState<string | null>(null);
@@ -3754,12 +3775,15 @@ function ReasoningFollowupDock({
   const checkpointStatus = recordText(checkpoint ?? {}, "status") ?? "checkpoint";
   const autonomousQuestion = objectValue(autonomousCreation?.proposal?.question);
   const anchor = objectValue(autonomousCreation?.question_anchor);
-  const autonomousRequested = Boolean(autonomousCreation?.deepfetch.request_ref);
+  const autonomousDirect = autonomousCreation?.acquisition_mode === "direct"
+    || (autonomousCreation === null && checkpoint === null && createdQuestionRef !== null);
+  const directPublished = autonomousDirect && createdQuestionRef !== null;
+  const autonomousRequested = Boolean(autonomousCreation?.deepfetch?.request_ref);
   const autonomousFetched = Boolean(
-    autonomousCreation?.deepfetch.literature_snapshot_ref,
+    autonomousCreation?.deepfetch?.literature_snapshot_ref,
   );
   const autonomousContentAccepted =
-    autonomousCreation?.content_acceptance.status === "accepted";
+    autonomousCreation?.content_acceptance.status === "accepted" || directPublished;
   const completionConfirmed = decision?.decision === "confirmed";
   const completionDomainAccepted =
     questCompletion?.domain_acceptance.status === "accepted";
@@ -3786,7 +3810,7 @@ function ReasoningFollowupDock({
           <article
             className="lumen-followup-card autonomous"
             data-testid="autonomous-creation-card"
-            data-autonomous-creation-state={autonomousCreation?.status ?? checkpointStatus}
+            data-autonomous-creation-state={autonomousCreation?.status ?? (directPublished ? "created" : checkpointStatus)}
           >
             <header>
               <div>
@@ -3794,33 +3818,42 @@ function ReasoningFollowupDock({
                 <h2>自动形成下一问题</h2>
               </div>
             </header>
-            <p>{autonomousStatusCopy(autonomousCreation)}</p>
+            <p>{autonomousStatusCopy(autonomousCreation, createdQuestionRef)}</p>
             <div className="lumen-followup-rule">
               <span aria-hidden="true">✓</span>
-              <p><b>会先检索新的研究材料</b><small>不需要额外人工确认</small></p>
+              {autonomousDirect ? (
+                <p><b>按直达路线创建新问题</b><small>无需额外文献深检索或人工确认</small></p>
+              ) : (
+                <p><b>会先检索新的研究材料</b><small>不需要额外人工确认</small></p>
+              )}
             </div>
             <details>
               <summary>查看技术阶段与核验记录</summary>
               <ol className="lumen-boundary-beam" aria-label="自动创建的技术阶段">
-                <li data-state={checkpoint ? "done" : "current"}><b>HC</b><small>scope</small></li>
-                <li data-state={autonomousRequested ? "done" : "current"}><b>AE</b><small>request</small></li>
-                <li data-state={autonomousFetched ? "done" : autonomousRequested ? "current" : "pending"}><b>AR</b><small>DeepFetch</small></li>
-                <li data-state={autonomousContentAccepted ? "done" : autonomousFetched ? "current" : "pending"}><b>RM</b><small>content</small></li>
-                <li data-state={anchor ? "done" : autonomousContentAccepted ? "current" : "pending"}><b>RG</b><small>identity</small></li>
+                <li data-state={(checkpoint || directPublished) ? "done" : "current"}><b>{directPublished ? "RG" : "HC"}</b><small>{directPublished ? "direct" : "scope"}</small></li>
+                {!autonomousDirect ? (
+                  <>
+                    <li data-state={autonomousRequested ? "done" : "current"}><b>AE</b><small>request</small></li>
+                    <li data-state={autonomousFetched ? "done" : autonomousRequested ? "current" : "pending"}><b>AR</b><small>DeepFetch</small></li>
+                  </>
+                ) : null}
+                <li data-state={autonomousContentAccepted ? "done" : (autonomousDirect || autonomousFetched) ? "current" : "pending"}><b>RM</b><small>content</small></li>
+                <li data-state={(anchor || createdQuestionRef) ? "done" : autonomousContentAccepted ? "current" : "pending"}><b>RG</b><small>identity</small></li>
               </ol>
               <dl>
-                <IdeaDetail label="Status" value={autonomousCreation?.status ?? checkpointStatus} />
+                <IdeaDetail label="Status" value={autonomousCreation?.status ?? (directPublished ? "created" : checkpointStatus)} />
                 <IdeaDetail label="Creation mode" value="AutonomousCreation" />
+                <IdeaDetail label="Acquisition mode" value={autonomousCreation?.acquisition_mode ?? (autonomousDirect ? "direct" : "deepfetch")} />
                 <IdeaDetail label="Checkpoint" value={autonomousCreation?.checkpoint.ref ?? recordText(checkpoint ?? {}, "checkpoint_ref")} />
                 <IdeaDetail label="Checkpoint hash" value={autonomousCreation?.checkpoint.hash ?? recordText(checkpoint ?? {}, "checkpoint_hash")} />
                 <IdeaDetail label="Source outcome" value={recordText(autonomousCreation?.source ?? {}, "scientific_outcome_ref")} />
                 <IdeaDetail label="Preliminary science receipt" value={recordText(autonomousCreation?.source ?? {}, "preliminary_scientific_acceptance_receipt_ref")} />
-                <IdeaDetail label="Question" value={recordText(autonomousQuestion ?? {}, "title", "unknown_statement")} />
-                <IdeaDetail label="DeepFetch request" value={autonomousCreation?.deepfetch.request_ref} />
-                <IdeaDetail label="DeepFetch run" value={autonomousCreation?.deepfetch.run_ref} />
-                <IdeaDetail label="Literature snapshot" value={autonomousCreation?.deepfetch.literature_snapshot_ref} />
+                <IdeaDetail label="Question" value={recordText(autonomousQuestion ?? {}, "title", "objective")} />
+                <IdeaDetail label="DeepFetch request" value={autonomousCreation?.deepfetch?.request_ref} />
+                <IdeaDetail label="DeepFetch run" value={autonomousCreation?.deepfetch?.run_ref} />
+                <IdeaDetail label="Literature snapshot" value={autonomousCreation?.deepfetch?.literature_snapshot_ref} />
                 <IdeaDetail label="Content receipt" value={receiptRef(autonomousCreation?.content_acceptance.receipt)} />
-                <IdeaDetail label="Question anchor" value={recordText(anchor ?? {}, "ref", "question_ref")} />
+                <IdeaDetail label="Question anchor" value={recordText(anchor ?? {}, "ref", "question_ref") ?? createdQuestionRef} />
                 <IdeaDetail label="Literature revision" value={recordText(autonomousCreation?.literature_revision ?? {}, "revision_ref")} />
               </dl>
             </details>
@@ -3914,8 +3947,8 @@ function ReasoningFollowupDock({
                 <IdeaDetail label="Candidate hash" value={questCompletion?.candidate_completion_hash ?? transition?.hash} />
                 <IdeaDetail label="Source outcome" value={recordText(questCompletion?.source ?? {}, "scientific_outcome_ref") ?? reasoningStage?.reasoning_acceptance.outcome_ref} />
                 <IdeaDetail label="Goal revision" value={recordText(questCompletion?.goal_revision ?? {}, "goal_revision_ref")} />
-                <IdeaDetail label="Goal" value={recordText(questCompletion?.goal_revision ?? {}, "goal")} />
-                <IdeaDetail label="Completion criteria" value={recordText(questCompletion?.goal_revision ?? {}, "completion_criteria")} />
+                <IdeaDetail label="Goal" value={typeof questCompletion?.goal_revision?.goal === "string" ? questCompletion.goal_revision.goal : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "goal")} />
+                <IdeaDetail label="Completion criteria" value={typeof questCompletion?.goal_revision?.completion_criteria === "string" ? questCompletion.goal_revision.completion_criteria : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "completion_criteria")} />
                 <IdeaDetail label="Milestone basis" value={milestoneBasis.length ? milestoneBasis.join(" · ") : null} />
                 <IdeaDetail label="Preview" value={preview?.ref} />
                 <IdeaDetail label="Human receipt" value={receiptRef(decision?.receipt)} />
@@ -4204,7 +4237,7 @@ function WorkspaceMain({
                   {overview.error && !overview.data ? <button type="button" onClick={overview.retry} aria-label="重新读取研究轮次">↻</button> : null}
                 </div>
               </div>
-              <h1 id="workspace-title">{currentQuestion?.title ?? currentQuestion?.unknown_statement ?? "当前研究问题"}</h1>
+              <h1 id="workspace-title">{currentQuestion?.title ?? currentQuestion?.objective ?? "当前研究问题"}</h1>
               <ResearchBrief snapshot={snapshot} overview={overview.data} error={overview.error} rootConversations={rootConversations} onOpenOutput={() => openOutput()} />
               {targetActivity}
             </div>
@@ -4766,7 +4799,7 @@ function DetailedApp() {
     () => manualPanel
       ? adaptManualQuestionCreation(manualPanel.raw, {
           parent_question_title:
-            manualPanel.parent.title ?? manualPanel.parent.unknown_statement,
+            manualPanel.parent.title ?? manualPanel.parent.objective,
           research_receipt: manualPanel.researchReceipt,
         })
       : null,
@@ -5121,7 +5154,7 @@ function DetailedApp() {
     );
     await reload();
     return adaptManualQuestionCreation(raw, {
-      parent_question_title: basis.parent.title ?? basis.parent.unknown_statement,
+      parent_question_title: basis.parent.title ?? basis.parent.objective,
       research_receipt: researchReceipt,
     });
   }, [reload]);

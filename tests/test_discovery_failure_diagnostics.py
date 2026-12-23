@@ -84,11 +84,14 @@ def test_dataset_read_requires_one_reference_and_preserves_owner_diagnosis(admit
 
 def test_baseline_deep_reference_names_its_required_relation(admitted):
     runtime, channel = admitted
-    details = failure(_call(runtime, channel, 'research_graph.baselines.read',
-        baseline_ref='unbound-baseline', variant_run_ref='unbound-run'), 'baseline_query_invalid')
-    assert details['path'] == ['relation']
+    rejected = _call(runtime, channel, 'research_graph.baselines.read',
+        baseline_ref='unbound-baseline', section='invalid_section')
+    assert rejected['isError']
+    assert rejected['structuredContent']['code'] == 'input.invalid'
+    assert rejected['structuredContent']['path'] == 'section'
     restored = _call(runtime, channel, 'research_graph.baselines.read', baseline_ref='unbound-baseline')
     assert not restored['isError']
+    assert restored['structuredContent'] == {'status': 'not_found', 'result': None}
 
 
 @pytest.mark.parametrize('operation', ['research_graph.questions.page', 'research_graph.literature.page',
@@ -100,8 +103,12 @@ def test_discovery_revision_diagnostics_lead_to_valid_continuation(admitted, ope
     revision = first['structuredContent']['query_revision']
     continued = _call(runtime, channel, operation, offset=1, limit=1)
     assert not continued['isError']
-    changed = failure(_call(runtime, channel, operation, offset=1, limit=1, query_revision='0' * 64), 'research_query_changed')
-    assert 'offset=0' in changed['correction']
+    changed = _call(runtime, channel, operation, offset=1, limit=1, query_revision='qrev_000000000000')
+    assert changed['isError']
+    error = changed['structuredContent']
+    assert error['code'] == 'precondition.failed'
+    assert error['path'] == 'query_revision'
+    assert 'offset=0' in error['message']
     assert not _call(runtime, channel, operation, offset=1, limit=1, query_revision=revision)['isError']
 
 
@@ -110,7 +117,7 @@ def test_literature_fulltext_diagnostic_preserves_actual_missing_status(admitted
     submitted = dict(effect_id='literature-diagnostic', record_ref='doi:10.1000/diagnostic',
         title='Abstract only', source='Supplied abstract', fulltext_status='obtained')
     details = failure(_call(runtime, channel, 'research_graph.literature.register', **submitted), 'literature_fulltext_binding_required')
-    assert 'fulltext_status' in details['message'] and 'asset_bindings' in details['message']
+    assert 'fulltext_status' in details['message'] and 'selections' in details['message']
     absent = _call(runtime, channel, 'effects.reconcile', operation_id='research_graph.literature.register', effect_id=submitted['effect_id'])
     assert absent['structuredContent']['result'] is None
     accepted = _call(runtime, channel, 'research_graph.literature.register', **{**submitted, 'fulltext_status': 'missing'})

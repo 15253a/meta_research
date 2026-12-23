@@ -187,22 +187,18 @@ class _MetricReuseReasoningSkill(ReasoningPrimaryGuidance):
         )
 
     def _output(self, request: ReasoningSkillRequest) -> dict[str, object]:
-        metric = next(
+        reused = next(
             item
             for item in request.frozen_evidence_closure
-            if item.get("kind") == "MetricResult"
+            if isinstance(item.get("ref"), str) and item["ref"]
         )
-        log = next(
-            item
-            for item in request.frozen_evidence_closure
-            if item.get("kind") == "LogAsset"
-        )
-        outcome_ref = "scientific-outcome:" + canonical_hash(
+        reused_ref = str(reused["ref"])
+        outcome_ref = "reasoning_outcome_" + canonical_hash(
             {
                 "stage_request_ref": request.stage_request_ref,
                 "attempt_ref": request.attempt_ref,
             }
-        )[:24]
+        )[:12]
         outcome = {
             "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
             "kind": "ScientificOutcomeCandidate",
@@ -213,41 +209,27 @@ class _MetricReuseReasoningSkill(ReasoningPrimaryGuidance):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "affirmed",
-            "claim": "The accepted reused metric supports the bounded claim.",
-            "evidence": [
+            "essence": "The accepted reused evidence supports the bounded claim.",
+            "key_findings": [
                 {
-                    "kind": "MetricResult",
-                    "ref": metric["ref"],
-                    "finding": "supporting",
-                },
+                    "statement": "The accepted reused evidence supports the bounded claim.",
+                    "evidence_refs": [reused_ref],
+                }
+            ],
+            "cruxes": [
                 {
-                    "kind": "LogAsset",
-                    "ref": log["ref"],
-                    "finding": "context",
-                },
+                    "problem": "No evidence outside the frozen Plan catalog is considered.",
+                    "why_critical": "The prior Target protocol limits generalization.",
+                }
             ],
-            "missing_evidence": [],
-            "uncertainty_basis": [],
-            "support_scope": [
-                "The exact MetricResult selected by the accepted FormalPlan."
-            ],
-            "limitations": [
-                "No evidence outside the frozen Plan catalog is considered."
-            ],
-            "causal_interpretation": {
-                "attribution_basis_refs": [str(metric["ref"])],
-                "statement": "The reused metric supports a bounded association.",
-                "confounders": [
-                    "The prior Target protocol limits generalization."
-                ],
-            },
-            "research_synthesis": _research_synthesis(request),
+            "big_picture": "The frozen Goal gains bounded support from the reused Plan evidence.",
+            "reframing": None,
+            "question_impacts": [],
             "is_authoritative": False,
         }
         completion = {
             "schema_ref": CANDIDATE_COMPLETION_SCHEMA_REF,
-            "kind": "CandidateCompletion",
+            "kind": "complete_quest",
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
             "source_reasoning_stage_run_request_ref": request.stage_request_ref,
@@ -260,12 +242,13 @@ class _MetricReuseReasoningSkill(ReasoningPrimaryGuidance):
                 item["commit_ref"]
                 for item in request.context_pack["upstream_stage_closure"]
             ],
-            "rationale": "The accepted reused metric closes the current goal.",
+            "rationale": "The accepted reused evidence closes the current goal.",
             "is_authoritative": False,
         }
         return {
             "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
             "scientific_outcome": outcome,
+            "new_question": None,
             "next_cycle_proposal": None,
             "candidate_completion": completion,
         }
@@ -306,6 +289,30 @@ class _MetricReuseReasoningSkill(ReasoningPrimaryGuidance):
         return self.finalize_draft(request, self.generate_draft(request))
 
 
+class _FixtureEvidencePlanSkill(_DeterministicPlanSkill):
+    def __init__(self, authority: _FixtureTargetCommitEvidenceAuthority) -> None:
+        super().__init__(no_gap=True)
+        self._authority = authority
+
+    def _document(self, request):
+        if self._authority.catalog:
+            asset_ref = str(self._authority.catalog[0]["asset_version_ref"])
+            self.selected_evidence_bindings = [
+                {
+                    "entity_kind": "asset_version",
+                    "category": "empirical",
+                    "canonical_ref": asset_ref,
+                    "quest_ref": request.context_pack["accepted_question_binding"]["quest_ref"],
+                    "reader": {
+                        "operation_id": "research_memory.content.read",
+                        "arguments": {"source_ref": asset_ref, "version_ref": asset_ref},
+                    },
+                    "metadata": {},
+                }
+            ]
+        return super()._document(request)
+
+
 def _runtime(path: Path, authority, provider):
     drafting = _DeterministicDraftingAdapter()
     runtime = build_production_runtime(
@@ -314,7 +321,7 @@ def _runtime(path: Path, authority, provider):
         intent_drafting_provider=drafting,
         host_compute_probe=_DeterministicProbe(),
         idea_skill_provider=_DeterministicIdeaSkill(),
-        plan_skill_provider=_DeterministicPlanSkill(no_gap=True),
+        plan_skill_provider=_FixtureEvidencePlanSkill(authority),
         bundle_skill_provider=_DeterministicBundleSkill(),
         reasoning_skill_provider=provider,
         target_commit_evidence_authority=authority,
@@ -350,23 +357,16 @@ def _finish_plan_and_skipped_bundle(runtime) -> None:
 
 class _ScientificContentOnlyReasoningSkill(_MetricReuseReasoningSkill):
     def _output(self, request: ReasoningSkillRequest) -> dict[str, object]:
-        output = super()._output(request)
-        outcome = output["scientific_outcome"]
-        # Only the metric is adopted; the other available assets remain available.
-        outcome["evidence"] = outcome["evidence"][:1]
-        outcome["research_synthesis"]["current_question"].pop(
-            "prior_accepted_outcome_refs"
-        )
-        return output
+        return super()._output(request)
 
 
 class _RepairConflictingSourceReasoningSkill(_ScientificContentOnlyReasoningSkill):
     def _output(self, request: ReasoningSkillRequest) -> dict[str, object]:
         output = super()._output(request)
         if request.predecessor_candidate_ref is None:
-            output["scientific_outcome"]["causal_interpretation"][
-                "attribution_basis_refs"
-            ] = ["target-commit:wrong-version"]
+            output["scientific_outcome"]["key_findings"][0]["evidence_refs"] = [
+                "target_commit_wrong_version"
+            ]
         return output
 
 
@@ -386,8 +386,8 @@ def test_conflicting_system_source_is_rejected_with_feedback_then_repaired_on_sa
         rejected = runtime.reasoning_stage.query_current()
         rejection = rejected["run"]["completion_rejection"]
         assert rejection is not None
-        assert "attribution_basis_refs" in str(rejection["feedback"])
-        assert "target-commit:wrong-version" in str(rejection["feedback"])
+        assert "reference.invalid" in str(rejection["feedback"])
+        assert "key_findings[0].evidence_refs[0]" in str(rejection["feedback"])
         assert rejected["reasoning_acceptance"]["status"] == "not_attempted"
         root_ref = rejected["run"]["root_session_ref"]
         for _step in range(12):
@@ -430,18 +430,15 @@ def test_scientific_content_only_is_bound_persisted_and_read_without_adopting_al
             outcome_ref=outcome_ref,
         )
         scientific = readback
-        assert set(scientific["causal_interpretation"]) == {
-            "attribution_basis_refs",
-            "statement",
-            "confounders",
-        }
-        assert scientific["evidence"] == [{
-            "kind": "MetricResult", "ref": "metric_result_fixture", "finding": "supporting",
+        expected_asset_ref = str(authority.catalog[0]["asset_version_ref"])
+        assert scientific["essence"] == "The accepted reused evidence supports the bounded claim."
+        assert scientific["key_findings"] == [{
+            "statement": "The accepted reused evidence supports the bounded claim.",
+            "evidence_refs": [expected_asset_ref],
         }]
-        assert scientific["research_synthesis"]["current_question"][
-            "prior_accepted_outcome_refs"
-        ] == []
-        assert scientific["claim"] == "The accepted reused metric supports the bounded claim."
+        assert scientific["big_picture"] == "The frozen Goal gains bounded support from the reused Plan evidence."
+        assert scientific["reframing"] is None
+        assert scientific["question_impacts"] == []
         assert current["reasoning_acceptance"]["content"]["receipt"]["issuer"] == "research_memory"
         assert current["reasoning_acceptance"]["domain"]["receipt"]["issuer"] == "research_graph"
     finally:
@@ -485,7 +482,7 @@ def test_completed_plan_reuse_metric_is_frozen_for_reasoning_and_restart(
         accepted_plan = bundle_request.accepted_formal_plan
         assert accepted_plan is not None
         forged_document = deepcopy(accepted_plan.plan_document)
-        forged_document["evidence_reuse_set"][0]["evidence_ref"] = (
+        forged_document["obligations"][0]["evidence_uses"][0]["evidence_ref"] = (
             "forged-evidence-ref"
         )
         with pytest.raises(OwnerConflict, match="bundle_formal_plan_binding_invalid"):
@@ -516,12 +513,7 @@ def test_completed_plan_reuse_metric_is_frozen_for_reasoning_and_restart(
         plan_input = request.context_pack["plan_evidence_input"]
         assert plan_input["kind"] == "accepted"
         reuse_closure = plan_input["evidence_reuse_closure"]
-        assert [leaf["role"] for leaf in reuse_closure] == [
-            "MetricResult",
-            "CheckpointArtifact",
-            "LogAsset",
-            "AnalysisAsset",
-        ]
+        assert [leaf["role"] for leaf in reuse_closure] == ["asset_version"]
         assert request.context_pack["question_literature_input"] == {"kind": "none"}
         assert request.context_pack["accepted_target_commit_closures"] == []
 
@@ -532,13 +524,8 @@ def test_completed_plan_reuse_metric_is_frozen_for_reasoning_and_restart(
             assert runtime.reasoning_stage.process_once()
         assert provider.requests
         evidence = provider.requests[0].frozen_evidence_closure
-        assert [item["kind"] for item in evidence] == [
-            "MetricResult",
-            "CheckpointArtifact",
-            "LogAsset",
-            "AnalysisAsset",
-        ]
-        assert current["reasoning_acceptance"]["disposition"] == "affirmed"
+        assert [item["kind"] for item in evidence] == ["asset_version"]
+        assert current["reasoning_acceptance"]["status"] == "accepted"
 
         original_request = provider.requests[0]
         original_draft = ReasoningSkillDraft(
@@ -547,16 +534,8 @@ def test_completed_plan_reuse_metric_is_frozen_for_reasoning_and_restart(
             adapter_kind="test_deterministic",
         )
         for field, forged_value in (
-            ("evidence_item_ref", "forged-metric-result"),
-            (
-                "target_commit_acceptance_receipt",
-                {
-                    **request.context_pack["plan_evidence_input"][
-                        "evidence_reuse_closure"
-                    ][0]["target_commit_acceptance_receipt"],
-                    "receipt_ref": "forged-target-commit-receipt",
-                },
-            ),
+            ("evidence_item_ref", "forged-evidence-item"),
+            ("source_subject_ref", "forged-subject-ref"),
         ):
             forged_context = deepcopy(original_request.context_pack)
             forged_context["plan_evidence_input"]["evidence_reuse_closure"][0][
@@ -593,7 +572,7 @@ def test_completed_plan_reuse_metric_is_frozen_for_reasoning_and_restart(
         assert recovered is not None
         assert recovered.context_pack == request.context_pack
         assert restarted.reasoning_stage.query_current()["reasoning_acceptance"][
-            "disposition"
-        ] == "affirmed"
+            "status"
+        ] == "accepted"
     finally:
         restarted.close()

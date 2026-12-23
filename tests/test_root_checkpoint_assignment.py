@@ -25,8 +25,16 @@ def _with_checkpoint(workspace, evidence):
 def _document(workspace, runs):
     path = workspace / 'outputs/result.json'
     document = json.loads(path.read_text())
-    document['formal_runs'] = [dict(run, evaluations=[dict(evaluation, metrics=document['metrics'])
-        for evaluation in run['evaluations']]) for run in runs]
+    metrics = document['runs'][0]['evaluations'][0]['metrics']
+    cleaned_runs = []
+    for run in runs:
+        evals = []
+        for evaluation in run['evaluations']:
+            ev = {k: v for k, v in evaluation.items() if k != 'attempt_key'}
+            ev.setdefault('metrics', metrics)
+            evals.append(ev)
+        cleaned_runs.append(dict(run, evaluations=evals))
+    document['runs'] = cleaned_runs
     path.write_text(canonical_json(document))
 
 
@@ -39,8 +47,8 @@ def test_two_actual_runs_have_distinct_checkpoint_roles_and_evaluation_subsets(t
             TargetCompletionArtifact(role='checkpoint', relative_path='outputs/other.ckpt'),)))
         _document(workspace, [
             {'run_key': 'first', 'checkpoint_paths': ['outputs/final.ckpt'], 'evaluations': [
-                {'attempt_key': 'state'}, {'attempt_key': 'stateless', 'checkpoint_paths': []}]},
-            {'run_key': 'second', 'checkpoint_paths': ['outputs/other.ckpt'], 'evaluations': [{'attempt_key': 'state'}]},
+                {'status': 'executed'}, {'status': 'executed', 'checkpoint_paths': []}]},
+            {'run_key': 'second', 'checkpoint_paths': ['outputs/other.ckpt'], 'evaluations': [{'status': 'executed'}]},
         ])
         _accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         facts = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
@@ -59,12 +67,12 @@ def test_two_actual_runs_have_distinct_checkpoint_roles_and_evaluation_subsets(t
 
 
 @pytest.mark.parametrize('runs,unassigned_checkpoint', [
-    ([{'run_key': 'one', 'evaluations': [{'attempt_key': 'done'}]},
-      {'run_key': 'two', 'evaluations': [{'attempt_key': 'done'}]}], None),
+    ([{'run_key': 'one', 'evaluations': [{'status': 'executed'}]},
+      {'run_key': 'two', 'evaluations': [{'status': 'executed'}]}], None),
     ([{'run_key': 'one', 'checkpoint_paths': [], 'evaluations': [
-        {'attempt_key': 'done', 'checkpoint_paths': ['outputs/final.ckpt']}]}], None),
+        {'status': 'executed', 'checkpoint_paths': ['outputs/final.ckpt']}]}], None),
     ([{'run_key': 'one', 'checkpoint_paths': ['outputs/final.ckpt'],
-       'evaluations': [{'attempt_key': 'done'}]},
+       'evaluations': [{'status': 'executed'}]},
       {'run_key': 'two', 'evaluations': []}], 'outputs/unassigned.ckpt'),
 ])
 def test_ambiguous_or_cross_run_checkpoint_claim_rolls_back(tmp_path, runs, unassigned_checkpoint):
@@ -99,18 +107,13 @@ def test_complete_checkpoint_ownership_accepts_omitted_empty_declarations(tmp_pa
         original_bytes = {path: (workspace / path).read_bytes() for path in checkpoints}
         runs = [
             {'run_key': 'training', 'checkpoint_paths': checkpoints,
-             'evaluations': [] if assessed_runs == 'none' else [{'attempt_key': 'measured'}]},
+             'evaluations': [] if assessed_runs == 'none' else [{'status': 'executed'}]},
             {'run_key': 'prepare-data', 'evaluations': []},
             {'run_key': 'audit-inputs', 'evaluations': []},
             {'run_key': 'summarize-results', 'evaluations': (
-                [{'attempt_key': 'stateless'}] if assessed_runs == 'training-and-summary' else [])},
+                [{'status': 'executed'}] if assessed_runs == 'training-and-summary' else [])},
         ]
         _document(workspace, runs)
-        if assessed_runs == 'none':
-            path = workspace / 'outputs/result.json'
-            document = json.loads(path.read_text())
-            document['metrics'] = {}
-            path.write_text(canonical_json(document))
         kwargs = dict(lifecycle=lifecycle, memory=memory,
             workspace_resolver=runtime.target_run_authorities.agent_runtime,
             measurement_authority=runtime.owners.research_graph,
@@ -123,7 +126,7 @@ def test_complete_checkpoint_ownership_accepts_omitted_empty_declarations(tmp_pa
         assert {path: (workspace / path).read_bytes() for path in checkpoints} == original_bytes
         accepted = memory.query(completed.manifest_ref)
         assert all('checkpoint_paths' not in run
-                   for run in accepted.result_document.as_dict()['formal_runs'][1:])
+                   for run in accepted.result_document.as_dict()['runs'][1:])
         assert finalizer.finalize(handle=handle, evidence=evidence) == completed
         facts = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
         assert len(facts) == 4
@@ -149,7 +152,7 @@ def test_multiple_assessments_of_one_run_keep_default_checkpoint_ownership(tmp_p
     try:
         evidence = _with_checkpoint(workspace, evidence)
         _document(workspace, [{'run_key': 'training', 'checkpoint_paths': ['outputs/final.ckpt'], 'evaluations': [
-            {'attempt_key': 'first'}, {'attempt_key': 'second'}]}])
+            {'status': 'executed'}, {'status': 'executed'}]}])
         accepted, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         assert accepted.target_commit_ref is not None
         facts = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
@@ -170,7 +173,7 @@ def test_reused_run_reads_original_roles_without_claiming_current_completion_out
     try:
         evidence = _with_checkpoint(workspace, evidence)
         _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt'],
-                               'evaluations': [{'attempt_key': 'primary'}]}])
+                               'evaluations': [{'status': 'executed'}]}])
         _accept(runtime, lifecycle, memory, handle, evidence)
         fact = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)[0]
         def unexpected_write(*args, **kwargs):
@@ -198,7 +201,7 @@ def test_same_reused_run_under_two_work_keys_selects_each_declared_checkpoint_su
         evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=_completion_handoff(workspace, evidence).artifacts + (
             TargetCompletionArtifact(role='checkpoint', relative_path='outputs/other.ckpt'),)))
         _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt', 'outputs/other.ckpt'],
-                               'evaluations': [{'attempt_key': 'primary'}]}])
+                               'evaluations': [{'status': 'executed'}]}])
         _accept(runtime, lifecycle, memory, handle, evidence)
         # Exercise the transaction writer with two new assessments of the same
         # real run. The first existing fact retains its immutable anchor.
@@ -211,14 +214,15 @@ def test_same_reused_run_under_two_work_keys_selects_each_declared_checkpoint_su
             completion = row('ar_target_root_completions', 'completion_ref', root['completion_ref'])
             commit = row('rg_target_commits', 'target_ref', handle.target_ref)
             result = json.loads(manifest['result_document_json'])
-            result['formal_runs'] = [
+            metrics = result['runs'][0]['evaluations'][0]['metrics']
+            result['runs'] = [
                 {'run_key': 'primary', 'variant_run_ref': root['variant_run_ref'], 'evaluations': [
-                    {'attempt_key': 'primary', 'evaluation_attempt_ref': root['evaluation_attempt_ref'],
-                     'metric_result_ref': root['metric_result_ref'], 'metrics': result['metrics']}]},
+                    {'evaluation_attempt_ref': root['evaluation_attempt_ref'],
+                     'metric_result_ref': root['metric_result_ref'], 'metrics': metrics}]},
                 {'run_key': 'first-subset', 'variant_run_ref': root['variant_run_ref'],
-                 'checkpoint_paths': ['outputs/final.ckpt'], 'evaluations': [{'attempt_key': 'new', 'metrics': result['metrics']}]},
+                 'checkpoint_paths': ['outputs/final.ckpt'], 'evaluations': [{'metrics': metrics}]},
                 {'run_key': 'second-subset', 'variant_run_ref': root['variant_run_ref'],
-                 'checkpoint_paths': ['outputs/other.ckpt'], 'evaluations': [{'attempt_key': 'new', 'metrics': result['metrics']}]},
+                 'checkpoint_paths': ['outputs/other.ckpt'], 'evaluations': [{'metrics': metrics}]},
             ]
             items = root_work_items(payload=json.loads(root['measurement_payload_json']), identities=authority, result_document=result)
             register_root_entities(connection, root=root, authority=authority, manifest=manifest,

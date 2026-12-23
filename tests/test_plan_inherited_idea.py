@@ -16,6 +16,10 @@ def verifier(origin='cycle-1'):
         receipt=binding.stage_commit_receipt)
     owner = object.__new__(SQLiteAdvancementEngine)
     owner._database = MagicMock()
+    owner._database.read.return_value.__enter__.return_value.execute.return_value.first.side_effect = [
+        SimpleNamespace(quest_ref='quest-1'),
+        MagicMock(),
+    ]
     owner._outcome_verifier = Mock()
     owner._stage_commit_from_row = Mock(return_value=commit)
     owner.query_reasoning_successor_context = Mock(return_value={
@@ -28,7 +32,9 @@ def verifier(origin='cycle-1'):
 def test_exact_idea_reuse_can_span_multiple_accepted_successors(origin):
     owner, binding, _ = verifier(origin)
     owner._verify_plan_idea_set('cycle-3', binding)
-    owner._outcome_verifier.verify_accepted_idea_set_binding.assert_called_once_with(binding)
+    owner._outcome_verifier.verify_accepted_idea_set_binding.assert_called_once_with(
+        binding, quest_ref='quest-1'
+    )
 
 
 @pytest.mark.parametrize('field,value', [('entry_stage','idea'), ('accepted_idea_set_binding',{}), ('cycle_ref','unrelated-cycle')])

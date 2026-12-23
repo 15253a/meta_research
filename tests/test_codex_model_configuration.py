@@ -52,12 +52,10 @@ assert _verified_drafting_model_catalog(_DRAFTING_MODEL_CATALOG_PATH,
     model_ref=CODEX_MODEL_REF) == _DRAFTING_MODEL_CATALOG_SHA256
 with tempfile.TemporaryDirectory() as temporary:
     workspace = Path(temporary)
-    channels = RecorderChannels()
-    channels.url = 'http://127.0.0.1:8771/mcp'
-    adapter = CodexTimelineSummaryAdapter(workspace, channels=channels)
+    drafting = CodexDraftingAdapter(workspace / 'drafting')
     for native in (None, 'existing-session'):
-        argv = adapter._provider_argv(workspace / 'schema.json', workspace / 'result.json',
-                                      native_session_ref=native, ephemeral=False)
+        argv = drafting._provider_argv(workspace / 'schema.json', workspace / 'result.json',
+                                       native_session_ref=native, ephemeral=False)
         assert argv.count('--model') == 1
         assert argv[argv.index('--model') + 1] == CODEX_MODEL_REF
         if native is not None:
@@ -77,6 +75,27 @@ with tempfile.TemporaryDirectory() as temporary:
             assert entry['max_context_window'] == 872000
             assert entry['truncation_policy'] == {'mode': 'tokens', 'limit': 10000}
             assert entry['default_reasoning_level'] == 'max'
+    channels = RecorderChannels()
+    channels.url = 'http://127.0.0.1:8771/mcp'
+    adapter = CodexTimelineSummaryAdapter(workspace / 'recorder', channels=channels)
+    for native in (None, 'existing-session'):
+        argv = adapter._provider_argv(workspace / 'schema.json', workspace / 'result.json',
+                                      native_session_ref=native, ephemeral=False)
+        assert argv.count('--model') == 1
+        assert argv[argv.index('--model') + 1] == CODEX_MODEL_REF
+        if native is not None:
+            assert argv[argv.index('resume') + 1] == native
+        configs = [argv[i + 1] for i, flag in enumerate(argv) if flag == '--config']
+        recorder_setting, = [value for value in configs if value.startswith('model_catalog_json=')]
+        recorder_path = Path(json.loads(recorder_setting.split('=', 1)[1]))
+        assert recorder_path.is_absolute()
+        assert recorder_path.name == f'recorder-model-catalog-{CODEX_MODEL_REF}.json'
+        recorder_entry, = json.loads(recorder_path.read_bytes())['models']
+        assert recorder_entry['slug'] == CODEX_MODEL_REF
+        assert recorder_entry['shell_type'] == 'disabled'
+        assert recorder_entry['apply_patch_tool_type'] is None and not recorder_entry['supports_search_tool']
+        assert recorder_entry['experimental_supported_tools'] == []
+        assert recorder_entry['default_reasoning_level'] == 'medium'
 assert StartHarnessConformanceRequest(codex_auth_profile_ref='test').codex_model_ref == CODEX_MODEL_REF
 assert StartHarnessConformanceRequest(codex_auth_profile_ref='test', codex_model_ref=CODEX_MODEL_REF).codex_model_ref == CODEX_MODEL_REF
 other = 'gpt-unmanaged'

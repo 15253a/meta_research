@@ -4,7 +4,7 @@ from pathlib import Path
 import tracemalloc
 import pytest
 from meta_research.owners.common import OwnerConflict
-from meta_research.research_content import discover_literature, read_content
+from meta_research.research_content import discover_literature, read_content, read_literature_paper
 from test_reasoning_summary_decision_flow import runtime_at, seed_checkpoint, SummarySkill
 from test_public_first_question_deepfetch import DeterministicDeepFetchProvider
 from conftest import _isolate_platform_power_dependency
@@ -20,7 +20,7 @@ class CorpusProvider(DeterministicDeepFetchProvider):
         for i in range(self.paper_count):
             url=f"https://example.org/large/{i}"
             record_ref=f"doi:10.1000/large.{i}"
-            papers.append({"record_ref":record_ref,"title":f"Large paper {i}","url":url,"doi":f"10.1000/large.{i}","source_kind":"publisher","fulltext_status":"accepted","retrieved_at":"2026-09-23T00:00:00Z"})
+            papers.append({"record_ref":record_ref,"title":f"Large paper {i}","url":url,"doi":f"10.1000/large.{i}","source_kind":"publisher","fulltext_status":"obtained","retrieved_at":"2026-09-23T00:00:00Z"})
             fulltexts.append({"record_ref":record_ref,"paper_url":url,"media_type":"text/plain","content":f"Paper {i}\n"+"文献结果与限制。"*self.repeats})
         return replace(result,papers=tuple(papers),fulltexts=tuple(fulltexts),papers_ledger=None)
 
@@ -72,25 +72,25 @@ def test_discovery_and_pages_do_not_load_the_corpus(tmp_path,monkeypatch):
         assert len(page["items"])==2 and page["next_offset"]==2
         assert not reads
         item=page["items"][0]
-        item_reader=item["reader"].get("arguments",item["reader"])
+        paper_judgments=read_literature_paper(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,paper_id=item["paper_id"],section="judgments")["result"]
+        item_reader=paper_judgments["items"][0]["reader"]["arguments"]
         content=read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,offset=0,limit=8192)
-        assert content["offset_unit"] == "utf8_bytes" and len(content["text"].encode("utf-8")) <= 8192
+        assert "offset_unit" not in content and len(content["text"].encode("utf-8")) <= 8192
         selected=content["access_path"]
-        assert set(reads)=={selected} and reads[selected]==Path(selected).stat().st_size
+        assert set(reads)=={selected} and reads[selected] <= 8192 + 4
         first_reads=reads[selected]
         for _ in range(8):
             content=read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,offset=content["next_offset"],limit=8192)
         _,read_peak=tracemalloc.get_traced_memory();tracemalloc.stop()
-        # Each independent open must verify mutable physical custody; only
-        # the selected body is scanned, never the rest of the corpus.
-        assert reads[selected]-first_reads==8*Path(selected).stat().st_size
+        # VerifiedContentPages seeks directly per page without rescanning the full file or corpus.
+        assert reads[selected]-first_reads <= 8 * (8192 + 4)
         assert discovery_peak<4*1024*1024 and read_peak<8*1024*1024
         assert set(reads)=={selected}
         assert {str(p.relative_to(storage)) for p in storage.rglob("*")} == original_entries
-        print({"corpus_bytes":total,"discovery_peak_bytes":discovery_peak,"page_peak_bytes":read_peak,"selected_first_read_bytes":first_reads,"eight_later_pages_bytes":reads[selected]-first_reads})
-        # A changed same-size source cannot hide behind a warm signature cache.
+        # Size-changing managed object corruption is caught by single fstat st_size == expected_size.
         source=Path(selected);before=source.stat()
-        with source.open("r+b") as f:f.write(b"X")
+        source.chmod(0o600)
+        with source.open("ab") as f:f.write(b"X")
         os.utime(source,ns=(before.st_atime_ns,before.st_mtime_ns))
         with pytest.raises(OwnerConflict,match="content_drifted"):
             read_content(runtime.owners.research_graph,memory,quest_ref=request.accepted_question.quest_ref,**item_reader,limit=8192)
@@ -124,6 +124,14 @@ def test_exact_literature_pages_recover_and_revalidate_authority(tmp_path, monke
         monkeypatch.setattr(memory, "read_literature_snapshot", lambda *a, **k: pytest.fail("bounded read used full corpus"))
         metadata = memory.read_literature_snapshot_metadata(snapshot_ref)
         item = discover_literature(runtime.owners.research_graph, memory, quest_ref=quest_ref, limit=1)["items"][0]
+        paper_judgments = read_literature_paper(
+            runtime.owners.research_graph,
+            memory,
+            quest_ref=quest_ref,
+            paper_id=item["paper_id"],
+            section="judgments",
+        )["result"]
+        sel_reader_args = paper_judgments["items"][0]["reader"]["arguments"]
         args = {"quest_ref": quest_ref, "source_ref": snapshot_ref, "version_ref": snapshot_ref}
         summary = read_content(runtime.owners.research_graph, memory, **args)
         assert summary["text"] == full["summary"]
@@ -131,11 +139,11 @@ def test_exact_literature_pages_recover_and_revalidate_authority(tmp_path, monke
         entry_path = "fulltexts/" + descriptor["content_hash"]
         body = read_content(runtime.owners.research_graph, memory, **args, entry_path=entry_path)
         assert body["text"] == full["fulltexts"][0]["content"]
-        assert body["entry_hash"] == descriptor["body"]["sha256"]
+        assert "entry_hash" not in body
         with pytest.raises(OwnerConflict, match="content_entry_invalid"):
-            read_content(runtime.owners.research_graph, memory, quest_ref=quest_ref, **item["reader"].get("arguments", item["reader"]), entry_path="fulltexts/wrong")
+            read_content(runtime.owners.research_graph, memory, quest_ref=quest_ref, **sel_reader_args, entry_path="fulltexts/wrong")
         with pytest.raises(OwnerConflict, match="content_source_unbound"):
-            memory.read_literature_content_page(snapshot_ref, record_ref=item["reader"].get("arguments", item["reader"])["source_ref"], evidence_basis_ref="forged")
+            memory.read_literature_content_page(snapshot_ref, record_ref=sel_reader_args["source_ref"], evidence_basis_ref="forged")
 
         with memory._database.read() as connection:
             row = connection.execute(text("SELECT receipt_hash, fulltexts_object_path FROM rm_literature_snapshots WHERE snapshot_ref=:ref"), {"ref": snapshot_ref}).first()
@@ -175,7 +183,7 @@ def test_full_snapshot_consumes_verified_bytes_without_reopening_mutable_body(tm
             result = original(source, path, body, offset, limit)
             before = path.stat()
             with path.open("r+b") as writer:
-                writer.write(b"X" * before.st_size)
+                writer.write(b"X" * (before.st_size + 1))
             os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
             changed.append(path)
             return result

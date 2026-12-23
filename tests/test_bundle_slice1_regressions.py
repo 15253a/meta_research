@@ -225,15 +225,18 @@ def test_semantic_barrier_unlocks_on_strategy_complete_and_persists_withdrawn_ta
         runtime, lifecycle, memory, _authority, handle, workspace, evidence = (
             _root_finalizer_fixture(tmp_path, runtime=runtime, ready=ready)
         )
+        goal_rev_ref = runtime.owners.research_graph.query_quest_goal_view(
+            graph.quest_ref
+        )["current"]["goal_revision_ref"]
         barrier_result = {
             "semantic_barrier": {
                 "reason": "Frozen baseline assumption falsified by observed data.",
                 "attempted_work": "Ran diagnostic validation against frozen dataset.",
-                "evidence_refs": ["analysis:diagnostic-log"],
+                "evidence_refs": [goal_rev_ref],
                 "required_changes": ["Update BoundaryConstraints in successor Plan."],
             },
             "retained_artifacts": [
-                {"role": "log", "relative_path": "logs/train.log"},
+                {"role": "log", "path": "logs/train.log"},
             ],
         }
         (workspace / "outputs/result.json").write_text(
@@ -348,14 +351,14 @@ def test_semantic_barrier_unlocks_on_strategy_complete_and_persists_withdrawn_ta
 def test_bundle_report_distinguishes_run_only_and_failed_evaluation_outcomes(
     tmp_path: Path,
 ) -> None:
-    from test_public_bundle_stage import _ParallelTwoTargetBundleSkill
+    from test_public_bundle_stage import _TwoTargetBundleSkill
     from test_slice1_batch2c_regressions import _admit_target_in_graph, _make_finalizer
     from test_target_root_finalizer import _completion_handoff, _replace_completion_evidence
     from meta_research.owners.agent_runtime_harness import TargetRootCompletionEvidence
     from meta_research.owners.research_graph import _bundle_dispatch_target_projection
     import hashlib
 
-    class _ParallelSealingSkill(_CurrentBindingBundleSkill, _ParallelTwoTargetBundleSkill):
+    class _ParallelSealingSkill(_CurrentBindingBundleSkill, _TwoTargetBundleSkill):
         def propose_target_batch(self, request):
             return BundleTargetBatchResult(
                 strategy_update={
@@ -364,7 +367,7 @@ def test_bundle_report_distinguishes_run_only_and_failed_evaluation_outcomes(
                     "candidates": [],
                     "requires_accepted_labels": [],
                     "strategy_complete": True,
-                    "notes": "Both parallel targets settled; seal strategy.",
+                    "notes": "Both targets settled; seal strategy.",
                 },
                 rationale="Seal after both Run-only and Failed-eval targets commit.",
                 native_session_ref=request.native_session_ref,
@@ -386,33 +389,25 @@ def test_bundle_report_distinguishes_run_only_and_failed_evaluation_outcomes(
         (ws_a / "logs" / "train.log").write_text("run-only log\n", encoding="utf-8")
         (ws_a / "outputs" / "final.ckpt").write_bytes(b"ckpt-ro")
         doc_a = {
-            "metrics": {},
-            "schema_ref": auth_a.measurement_contract.result_schema_ref,
-            "baseline_forward_contract": {
-                "method_key": "test/accepted-baseline-prediction",
-                "method_version": "1",
-                "method_contract": {
-                    "schema_ref": "test/baseline-forward/v1",
-                    "input_role": "accepted baseline",
-                    "output_role": "frozen prediction",
-                },
+            "baseline": {
+                "key": "test/accepted-baseline-prediction",
+                "version": "1",
+                "description": "accepted baseline -> frozen prediction",
             },
-            "variant_recipe": {
-                "schema_ref": "test/variant-recipe/v1",
-                "semantic_delta": "fixture-primary-run",
-            },
-            "formal_runs": [
+            "notes": "Target A run-only failed run.",
+            "runs": [
                 {
                     "run_key": "primary",
                     "status": "failed",
+                    "summary": "fixture-primary-run",
                     "artifact_paths": ["logs/train.log"],
                     "checkpoint_paths": ["outputs/final.ckpt"],
                     "evaluations": [],
                 }
             ],
             "retained_artifacts": [
-                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
-                {"role": "log", "relative_path": "logs/train.log"},
+                {"role": "checkpoint", "path": "outputs/final.ckpt"},
+                {"role": "log", "path": "logs/train.log"},
             ],
         }
         (ws_a / "outputs/result.json").write_text(canonical_json(doc_a), encoding="utf-8")
@@ -478,30 +473,21 @@ def test_bundle_report_distinguishes_run_only_and_failed_evaluation_outcomes(
         (ws_b / "logs" / "train.log").write_text("failed-eval log\n", encoding="utf-8")
         (ws_b / "outputs" / "final.ckpt").write_bytes(b"ckpt-fe")
         doc_b = {
-            "metrics": {},
-            "schema_ref": auth_b.measurement_contract.result_schema_ref,
-            "baseline_forward_contract": {
-                "method_key": "test/accepted-baseline-prediction",
-                "method_version": "1",
-                "method_contract": {
-                    "schema_ref": "test/baseline-forward/v1",
-                    "input_role": "accepted baseline",
-                    "output_role": "frozen prediction",
-                },
+            "baseline": {
+                "key": "test/accepted-baseline-prediction",
+                "version": "1",
+                "description": "accepted baseline -> frozen prediction",
             },
-            "variant_recipe": {
-                "schema_ref": "test/variant-recipe/v1",
-                "semantic_delta": "fixture-primary-run",
-            },
-            "formal_runs": [
+            "notes": "Target B executed run with failed evaluation.",
+            "runs": [
                 {
                     "run_key": "primary",
                     "status": "executed",
+                    "summary": "fixture-primary-run",
                     "artifact_paths": ["logs/train.log"],
                     "checkpoint_paths": ["outputs/final.ckpt"],
                     "evaluations": [
                         {
-                            "attempt_key": "eval-failed",
                             "status": "failed",
                             "metrics": {},
                             "artifact_paths": [],
@@ -510,8 +496,8 @@ def test_bundle_report_distinguishes_run_only_and_failed_evaluation_outcomes(
                 }
             ],
             "retained_artifacts": [
-                {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
-                {"role": "log", "relative_path": "logs/train.log"},
+                {"role": "checkpoint", "path": "outputs/final.ckpt"},
+                {"role": "log", "path": "logs/train.log"},
             ],
         }
         (ws_b / "outputs/result.json").write_text(canonical_json(doc_b), encoding="utf-8")
@@ -535,7 +521,13 @@ def test_bundle_report_distinguishes_run_only_and_failed_evaluation_outcomes(
         ev_b = _replace_completion_evidence(
             ws_b, ev_b, handoff=_completion_handoff(ws_b, ev_b)
         )
-        done_b = _make_finalizer(runtime, lc_b, mem_b, ev_b).finalize(handle=handle_b, evidence=ev_b)
+        finalizer_b = _make_finalizer(runtime, lc_b, mem_b, ev_b)
+        if handle_b.accepted_input_target_commit_refs or handle_b.accepted_input_asset_proofs:
+            runtime.target_run_authorities.agent_runtime.materialize_target_workspace_inputs(
+                handle=handle_b,
+                accepted_target_commit_inputs=finalizer_b._resolve_target_commit_inputs(handle_b),
+            )
+        done_b = finalizer_b.finalize(handle=handle_b, evidence=ev_b)
         assert done_b.status == "completed", done_b
         runtime.owners.agent_runtime.publish_target_root_completion(
             target_ref=handle_b.target_ref,
@@ -609,7 +601,7 @@ def test_target_candidate_implementation_revision_unverified_rejected(
                 if rejection is not None:
                     break
         assert rejection is not None
-        assert rejection.reason_code == "target_candidate_owner_proof_unverified"
+        assert rejection.reason_code == "target_candidate_implementation_revision_unverified"
         assert "target_candidate_implementation_revision_unverified" in rejection.feedback[0]
         assert "implementation:unverified-missing" in rejection.feedback[0]
         assert "code_changed=true" in rejection.feedback[0]
@@ -707,7 +699,7 @@ def test_semantic_barrier_multiline_and_over_512_reason_flows_to_bundle_inbox(
             "evidence_refs": ["analysis:diag"],
             "required_changes": ["Revise boundary constraint."],
         },
-        "retained_artifacts": [{"role": "log", "relative_path": "logs/train.log"}],
+        "retained_artifacts": [{"role": "log", "path": "logs/train.log"}],
     }
     assert validate_target_result_draft_core(draft).issues == ()
 
@@ -718,6 +710,10 @@ def test_semantic_barrier_multiline_and_over_512_reason_flows_to_bundle_inbox(
         runtime, lifecycle, memory, _auth, handle, workspace, evidence = (
             _root_finalizer_fixture(tmp_path, runtime=runtime, ready=ready)
         )
+        goal_rev_ref = runtime.owners.research_graph.query_quest_goal_view(
+            _graph.quest_ref
+        )["current"]["goal_revision_ref"]
+        draft["semantic_barrier"]["evidence_refs"] = [goal_rev_ref]
         (workspace / "outputs/result.json").write_text(canonical_json(draft), encoding="utf-8")
         finalized = TargetRunFinalizer(
             lifecycle=lifecycle,
@@ -760,14 +756,14 @@ def test_semantic_barrier_nul_byte_rejected_at_draft_core_with_revision_required
             "evidence_refs": ["analysis:diag\x001"],
             "required_changes": ["Sanitize channel\x00name."],
         },
-        "retained_artifacts": [{"role": "log", "relative_path": "logs/train.log"}],
+        "retained_artifacts": [{"role": "log", "path": "logs/train.log"}],
     }
     draft_check = validate_target_result_draft_core(nul_draft)
     assert {issue.path for issue in draft_check.issues} == {
-        "$.semantic_barrier.reason",
-        "$.semantic_barrier.attempted_work",
-        "$.semantic_barrier.evidence_refs",
-        "$.semantic_barrier.required_changes",
+        "semantic_barrier.reason",
+        "semantic_barrier.attempted_work",
+        "semantic_barrier.evidence_refs",
+        "semantic_barrier.required_changes",
     }
     oversized_refs_check = validate_target_result_draft_core({
         "semantic_barrier": {
@@ -777,7 +773,7 @@ def test_semantic_barrier_nul_byte_rejected_at_draft_core_with_revision_required
         }
     })
     assert any(
-        issue.path == "$.semantic_barrier.evidence_refs"
+        issue.path == "semantic_barrier.evidence_refs"
         for issue in oversized_refs_check.issues
     )
 
@@ -797,6 +793,6 @@ def test_semantic_barrier_nul_byte_rejected_at_draft_core_with_revision_required
             graph_authority=runtime.owners.research_graph,
         ).finalize(handle=handle, evidence=evidence)
         assert finalized.status == "revision_required"
-        assert finalized.pending_code == "target_root_declaration_invalid"
+        assert finalized.pending_code == "input.invalid"
     finally:
         runtime.close()

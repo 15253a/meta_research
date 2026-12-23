@@ -12,9 +12,9 @@ const QUESTION = {
   question_ref: "question-038",
   graph_revision: 184,
   title: "必要结构信息",
-  unknown_statement: "压缩推理轨迹后，哪些结构信息是保持长链一致性的必要条件？",
-  answer_shape: "形成带反例和证据边界的比较结论。",
-  applicability_scope: "覆盖 1.5B–3B 模型；不包含必须调用外部工具的任务。",
+  objective: "压缩推理轨迹后，哪些结构信息是保持长链一致性的必要条件？",
+  completion_criteria: "形成带反例和证据边界的比较结论。",
+  scope_and_constraints: "覆盖 1.5B–3B 模型；不包含必须调用外部工具的任务。",
 };
 
 const RECEIPT = {
@@ -350,7 +350,7 @@ test("readiness failure keeps durable Idea facts visible and names the worker bl
     "readiness-unavailable",
   );
   await expect(page.getByTestId("current-question-card")).toContainText(
-    QUESTION.unknown_statement,
+    QUESTION.objective,
   );
   const stageCard = page.getByTestId("idea-stage-card");
   await expect(stageCard.getByRole("listitem")).toHaveCount(5);
@@ -399,7 +399,7 @@ test("the active Lumen shell keeps all five Idea facts separate", async ({ page 
       .allTextContents(),
   ).toEqual(["Idea", "Plan", "Bundle", "Reasoning"]);
   await expect(page.getByTestId("current-question-card")).toContainText(
-    QUESTION.unknown_statement,
+    QUESTION.objective,
   );
   await expect(stageCard.getByRole("listitem")).toHaveCount(5);
   await expect(stageCard.getByRole("listitem").allTextContents()).resolves.toEqual([

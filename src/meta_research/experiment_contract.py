@@ -19,19 +19,6 @@ PROTOCOL_EXPERIMENT_DEFINITION_SCHEMA = (
 PROTOCOL_EXPERIMENT_RESULT_SCHEMA = "meta-research/protocol-experiment-result/v2"
 
 
-def valid_optional_result_disposition(value: object) -> bool:
-    """An old descriptive field may remain; Target results need no verdict."""
-
-    if value is None:
-        return True
-    if type(value) is not str or not value or value != value.strip():
-        return False
-    try:
-        return len(value.encode("utf-8")) <= 256
-    except UnicodeEncodeError:
-        return False
-
-
 @dataclass(frozen=True)
 class ProtocolExperimentIntent:
     """Provider-neutral Target state-formation and measurement request."""

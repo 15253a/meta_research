@@ -44,10 +44,11 @@ def test_same_root_note_revision_reaches_target_commit_and_bundle_exact_reader(
         memory = runtime.target_run_finalizer._memory
         result_path = workspace / "outputs/result.json"
         document = json.loads((workspace / "outputs/result.json").read_text(encoding="utf-8"))
-        document["formal_runs"] = [{
-            "run_key": "existing-work", "input_refs": ["not-an-admitted-input"],
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [{
+            "run_key": "existing-work", "status": "executed", "input_refs": ["not-an-admitted-input"],
             "artifact_paths": ["logs"], "checkpoint_paths": [],
-            "evaluations": [{"attempt_key": "existing-assessment", "metrics": document["metrics"]}],
+            "evaluations": [{"status": "executed", "metrics": metrics}],
         }]
         result_path.write_text(canonical_json(document), encoding="utf-8")
         note_path = workspace / "outputs/analysis/research-note.md"
@@ -91,7 +92,7 @@ def test_same_root_note_revision_reaches_target_commit_and_bundle_exact_reader(
                         if explanation_changes else first_body)
         revised_statement = ("The existing assessment is retained; independent validation is still missing."
                              if explanation_changes else first_statement)
-        document["formal_runs"][0]["input_refs"] = []
+        document["runs"][0]["input_refs"] = []
         result_path.write_text(canonical_json(document), encoding="utf-8")
         note_path.write_text(revised_body, encoding="utf-8")
         successor = replace(evidence, operation_ref="same-root-note-revision", operation_generation=3,

@@ -104,7 +104,6 @@ def test_committed_target_retains_accepted_run_without_active_execution_reads(ad
         target_spec_hash=target.spec_hash,
         closure=closure,
         closure_hash=canonical_hash(closure),
-        result_disposition="denied",
         receipt=target.receipt,
     )
     commits = Mock(return_value=(commit,))

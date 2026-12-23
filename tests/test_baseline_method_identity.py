@@ -128,8 +128,17 @@ def test_identity_rejection_is_replayed_and_delivered_to_a_correcting_bundle(tmp
 
 
 def test_unregistered_legacy_contract_requires_explicit_method_identity(tmp_path):
-    runtime, lifecycle, memory, _authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
+    runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
+        quest_ref = runtime.owners.research_graph.query_target_graph(authority.stage_request_ref).quest_ref
+        with runtime._database.write() as connection:
+            with pytest.raises(OwnerConflict, match="baseline_method_identity_required"):
+                resolve_baseline_method_identity(
+                    connection,
+                    forward=deepcopy(_LEGACY_FORWARD),
+                    quest_ref=quest_ref,
+                    accepted_at=1.0,
+                )
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
         document["baseline_forward_contract"] = deepcopy(_LEGACY_FORWARD)
@@ -137,8 +146,8 @@ def test_unregistered_legacy_contract_requires_explicit_method_identity(tmp_path
         finalizer = _finalizer(runtime, lifecycle, memory, evidence)
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
         assert rejected.status == "revision_required"
-        assert rejected.pending_code == "baseline_method_identity_required"
-        assert rejected.rejection_issuer == "research_graph"
+        assert rejected.pending_code == "input.invalid"
+        assert rejected.rejection_issuer == "research_memory"
         assert runtime.owners.research_graph.query_baselines()["items"] == []
         assert finalizer.finalize(handle=handle, evidence=evidence) == rejected
     finally:
@@ -157,7 +166,7 @@ def test_corrupted_historical_method_is_not_downgraded_to_a_bundle_correction(tm
                  "hash": canonical_hash(_LEGACY_FORWARD)})
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        document["baseline_forward_contract"] = deepcopy(_LEGACY_FORWARD)
+        document["baseline"] = {"baseline_ref": "baseline_corrupted"}
         path.write_text(canonical_json(document))
         finalizer = _finalizer(runtime, lifecycle, memory, evidence)
         with pytest.raises(OwnerConflict, match="target_measurement_native_identity_integrity_invalid"):
@@ -174,25 +183,32 @@ def test_explicit_method_reuses_baseline_variant_and_evaluation_across_run_bindi
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        checkpoints = list(document["formal_runs"][0].get("checkpoint_paths", []))
-        document.pop("baseline_forward_contract", None)
-        document.pop("variant_recipe", None)
-        document["metrics"] = {}
-        document["formal_runs"] = [
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        checkpoints = list(document["runs"][0].get("checkpoint_paths", []))
+        document.pop("baseline", None)
+        stable_baseline = {
+            "key": "audit/partition-integrity",
+            "version": "1",
+            "description": "Audit a supplied partition for overlap",
+        }
+        document["runs"] = [
             {
                 "run_key": "audit-run-0",
-                "baseline_forward_contract": _stable_forward(0),
-                "variant_recipe": deepcopy(_SHARED_RECIPE),
+                "status": "executed",
+                "summary": "Research interpretation 0",
+                "baseline": dict(stable_baseline),
+                "variant": deepcopy(_SHARED_RECIPE),
                 "checkpoint_paths": checkpoints,
-                "evaluations": [{"attempt_key": "eval-0", "metrics": metrics}],
+                "evaluations": [{"status": "executed", "metrics": metrics}],
             },
             {
                 "run_key": "audit-run-1",
-                "baseline_forward_contract": _stable_forward(1),
-                "variant_recipe": deepcopy(_SHARED_RECIPE),
+                "status": "executed",
+                "summary": "Research interpretation 1",
+                "baseline": dict(stable_baseline),
+                "variant": deepcopy(_SHARED_RECIPE),
                 "checkpoint_paths": checkpoints,
-                "evaluations": [{"attempt_key": "eval-1", "metrics": metrics}],
+                "evaluations": [{"status": "executed", "metrics": metrics}],
             },
         ]
         path.write_text(canonical_json(document))
@@ -212,10 +228,12 @@ def test_explicit_method_reuses_baseline_variant_and_evaluation_across_run_bindi
         assert baseline["method_version"] == "1"
         assert "run_bindings" not in baseline["method_contract"]
         assert "notes" not in baseline["method_contract"]
-        variants = owner.query_baseline_variants(baseline["baseline_ref"])
+        variants = owner.query_baseline_relations(baseline["baseline_ref"], section="variants")
         assert len(variants["items"]) == 1
-        selected = owner.query_baseline_variants(baseline["baseline_ref"], variant_ref=variant_ref)
-        assert selected["items"][0]["evaluations"][0]["evaluation_ref"] == evaluation_ref
+        selected = owner.query_baseline_relations(
+            baseline["baseline_ref"], section="evaluations", variant_ref=variant_ref
+        )
+        assert selected["items"][0]["evaluation_ref"] == evaluation_ref
         gateway = SemanticMcpGateway(_baseline_operations(owner, runtime.owners.agent_runtime))
         run = runtime.owners.agent_runtime.query_bundle_stage_run(authority.stage_request_ref)
         channel, _binding = gateway.issue_channel(run_ref=run.run_ref, attempt_ref=run.attempt_ref,
@@ -224,7 +242,7 @@ def test_explicit_method_reuses_baseline_variant_and_evaluation_across_run_bindi
             operation_ids=gateway.operation_ids, root_kind="bundle", phase="execute")
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "research_graph.baselines.read", "arguments": {
-                "baseline_ref": baseline["baseline_ref"], "variant_ref": variant_ref}}}
+                "baseline_ref": baseline["baseline_ref"], "section": "variants", "variant_ref": variant_ref}}}
         assert gateway.dispatch(None, message)[0] == 401
         status, response = gateway.dispatch(channel.token, message)
         assert status == 200 and not response["result"].get("isError"), response
@@ -273,31 +291,39 @@ def test_same_named_version_cannot_silently_change_method_semantics(tmp_path):
         runtime.close()
 
 
-@pytest.mark.parametrize("update", [{"method_version": "2"}, {"method_key": "audit/independent-partition-method"}])
+@pytest.mark.parametrize("update", [{"version": "2"}, {"key": "audit/independent-partition-method"}])
 def test_explicit_new_version_or_distinct_method_is_never_semantically_auto_merged(tmp_path, update):
     runtime, lifecycle, memory, _authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        metrics = document["metrics"]
-        checkpoints = list(document["formal_runs"][0].get("checkpoint_paths", []))
-        document.pop("baseline_forward_contract", None)
-        document.pop("variant_recipe", None)
-        document["metrics"] = {}
-        document["formal_runs"] = [
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        checkpoints = list(document["runs"][0].get("checkpoint_paths", []))
+        document.pop("baseline", None)
+        base_decl = {
+            "key": "audit/partition-integrity",
+            "version": "1",
+            "description": "Audit a supplied partition for overlap",
+        }
+        updated_decl = {**base_decl, **update}
+        document["runs"] = [
             {
                 "run_key": "method-0",
-                "baseline_forward_contract": _stable_forward(0),
-                "variant_recipe": deepcopy(_SHARED_RECIPE),
+                "status": "executed",
+                "summary": "Method 0",
+                "baseline": base_decl,
+                "variant": deepcopy(_SHARED_RECIPE),
                 "checkpoint_paths": checkpoints,
-                "evaluations": [{"attempt_key": "eval-0", "metrics": metrics}],
+                "evaluations": [{"status": "executed", "metrics": metrics}],
             },
             {
                 "run_key": "method-1",
-                "baseline_forward_contract": _stable_forward(1, update),
-                "variant_recipe": deepcopy(_SHARED_RECIPE),
+                "status": "executed",
+                "summary": "Method 1",
+                "baseline": updated_decl,
+                "variant": deepcopy(_SHARED_RECIPE),
                 "checkpoint_paths": checkpoints,
-                "evaluations": [{"attempt_key": "eval-1", "metrics": metrics}],
+                "evaluations": [{"status": "executed", "metrics": metrics}],
             },
         ]
         path.write_text(canonical_json(document))
@@ -310,11 +336,12 @@ def test_explicit_new_version_or_distinct_method_is_never_semantically_auto_merg
         ]
         assert refs[0] != refs[1]
         first = owner.query_baseline(refs[0])
-        page = owner.query_baselines(method_contract_hash=first["method_contract_hash"], limit=1)
-        assert page["automatic_merge"] is False
-        assert page["selection_required"] is True
+        second = owner.query_baseline(refs[1])
+        assert first["method_contract"] == second["method_contract"]
+        assert "method_contract_hash" not in first and "method_contract_hash" not in second
+        page = owner.query_baselines(query="Audit a supplied partition for overlap", limit=1)
         assert page["next_offset"] == 1
-        next_page = owner.query_baselines(method_contract_hash=first["method_contract_hash"], limit=1, offset=1,
+        next_page = owner.query_baselines(query="Audit a supplied partition for overlap", limit=1, offset=1,
             query_revision=page["query_revision"])
         assert next_page["next_offset"] is None
         assert {page["items"][0]["baseline_ref"], next_page["items"][0]["baseline_ref"]} == set(refs)
@@ -341,7 +368,7 @@ def test_selected_baseline_keeps_immutable_legacy_bytes_and_ignores_new_run_note
                 "experiment_baseline_count = experiment_baseline_count + 1 WHERE singleton = 'owner'"))
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        document["baseline_forward_contract"] = deepcopy(_LEGACY_FORWARD)
+        document["baseline"] = {"baseline_ref": legacy_ref}
         path.write_text(canonical_json(document))
         original = owner.query_target_measurement_domain_authority(handle.target_ref)
         _accept(runtime, lifecycle, memory, handle, evidence)

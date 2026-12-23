@@ -40,11 +40,10 @@ from test_harness_full_conformance import (
 
 _QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": "尚不明确哪种自监督条件能保留稀有形态。",
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "研究稀有细胞形态。",
-    "requirements_constraints": "两周内，使用获准 GPU。",
+    "objective": "尚不明确哪种自监督条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "研究稀有细胞形态。",
+    "scope_and_constraints": "低照度荧光显微公开数据。 两周内，使用获准 GPU。",
 }
 
 
@@ -95,7 +94,7 @@ class _IdeaProvider:
             "context_pack_ref": request.context_pack_ref,
             "candidates": [
                 {
-                    "candidate_key": (
+                    "key": (
                         "rejected-unresolved-evidence"
                         if rejected_shape
                         else f"topology-consistency-r{request.submission_revision}"
@@ -104,21 +103,17 @@ class _IdeaProvider:
                     "rationale": (
                         "像素重建易压低低频形态，拓扑约束保留结构。"
                     ),
-                    "evidence_boundary": {
-                        "accepted_evidence_refs": (
-                            ["asset_version_unresolved_rejection_trigger"]
-                            if rejected_shape
-                            else []
-                        ),
-                        "supported": (
-                            "Question 固定了低照度形态保真的范围。"
-                        ),
-                        "inferred": "拓扑一致性可能提高稀有结构保真。",
-                        "unknown": "跨设备稳健性仍未知。",
-                    },
+                    "unknowns": "跨设备稳健性仍未知。",
+                    "evidence_refs": (
+                        ["asset_version_unresolved_rejection_trigger"]
+                        if rejected_shape
+                        else []
+                    ),
                 }
             ],
             "recommendation": None,
+            "no_viable": None,
+            "notes": "",
         }
         return IdeaSkillDraft(
             draft=outcome,
@@ -333,26 +328,19 @@ class _NonzeroHumanRequestIdeaRunner:
             output_path.write_text(
                 json.dumps(
                     {
-                        "outcome": {
-                            "kind": "IdeaSet",
-                            "payload": {
-                                "notes": "",
-                                "candidates": [
-                                    {
-                                        "candidate_key": "human-response-continuation",
-                                        "direction": "以跨增强拓扑一致性约束自监督去噪。",
-                                        "rationale": "拓扑约束可能比像素重建更保留稀有结构。",
-                                        "evidence_boundary": {
-                                            "accepted_evidence_refs": [],
-                                            "supported": "Question 限定了低照度形态保真。",
-                                            "inferred": "拓扑一致性可能提高稀有结构保真。",
-                                            "unknown": "跨设备稳健性仍未知。",
-                                        },
-                                    }
-                                ],
-                                "recommendation": None,
-                            },
-                        }
+                        "kind": "IdeaSet",
+                        "candidates": [
+                            {
+                                "key": "human-response-continuation",
+                                "direction": "以跨增强拓扑一致性约束自监督去噪。",
+                                "rationale": "拓扑约束可能比像素重建更保留稀有结构。",
+                                "unknowns": "跨设备稳健性仍未知。",
+                                "evidence_refs": [],
+                            }
+                        ],
+                        "recommendation": None,
+                        "no_viable": None,
+                        "notes": "",
                     },
                     ensure_ascii=False,
                 ),
@@ -457,11 +445,9 @@ class _PerRequestRejectingIdeaProvider(_IdeaProvider):
         outcome = dict(result.draft)
         candidates = list(outcome["candidates"])
         candidate = dict(candidates[0])
-        boundary = dict(candidate["evidence_boundary"])
-        boundary["accepted_evidence_refs"] = [
+        candidate["evidence_refs"] = [
             "asset_version_unresolved_rejection_trigger"
         ]
-        candidate["evidence_boundary"] = boundary
         candidate["rationale"] = (
             "引用尚未解析的证据版本；纠错代次 "
             f"{request.submission_revision} 尚未修正。"
@@ -608,9 +594,10 @@ def test_restart_resumes_each_durable_boundary_without_provider_replay(
             "question_ref": completed["question_ref"],
             "graph_revision": projection["owners"]["research_graph"]["revision"],
             "title": _QUESTION["title"],
-            "unknown_statement": _QUESTION["unknown_statement"],
-            "answer_shape": _QUESTION["answer_shape"],
-            "applicability_scope": _QUESTION["applicability_scope"],
+            "objective": _QUESTION["objective"],
+            "completion_criteria": _QUESTION["completion_criteria"],
+            "background": _QUESTION["background"],
+            "scope_and_constraints": _QUESTION["scope_and_constraints"],
         }
         run = projection["idea_stage"]["run"]
         assert run["attempt_execution_receipt"]["kind"] == (

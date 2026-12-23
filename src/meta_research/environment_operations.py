@@ -153,6 +153,9 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
             raise SemanticMcpError(error.code, error.details) from error
 
     def read(context, arguments, page):
+        from meta_research.owners.resource_snapshots import read_snapshot_drawer_view
+        from meta_research.semantic_owner_gateway import _slim_snapshot_page_card
+
         try:
             arguments = dict(arguments)
             source_quest_ref = arguments.pop("source_quest_ref", None)
@@ -164,13 +167,15 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
             )
             if page:
                 result = graph.query_environments(**arguments, quest_ref=quest_ref)
-                return {
-                    **result,
-                    "items": [
-                        _public_env(item, source_quest_ref=source_quest_ref)
-                        for item in result["items"]
-                    ],
-                }
+                if result.get("kind") == "register":
+                    items = [_slim_snapshot_page_card(item, kind="environment", source_quest_ref=source_quest_ref) for item in result["items"]]
+                else:
+                    items = [_public_env(item, source_quest_ref=source_quest_ref) for item in result["items"]]
+                return {**result, "items": items}
+            section = arguments.pop("section", "selections")
+            offset = arguments.pop("offset", 0)
+            limit = arguments.pop("limit", 20)
+            query_revision = arguments.pop("query_revision", None)
             if len(arguments) != 1:
                 raise OwnerConflict(
                     "environment_read_ref_invalid",
@@ -181,12 +186,20 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
                     },
                 )
             field, ref = next(iter(arguments.items()))
-            handler = (
-                graph.query_environment
-                if field == "environment_ref"
-                else graph.query_environment_reference
-            )
-            result = handler(ref, quest_ref=quest_ref)
+            if field == "environment_ref":
+                result = read_snapshot_drawer_view(
+                    graph,
+                    kind="environment",
+                    ref=ref,
+                    quest_ref=quest_ref,
+                    section=section,
+                    offset=offset,
+                    limit=limit,
+                    query_revision=query_revision,
+                    source_quest_ref=source_quest_ref,
+                )
+                return {"status": "not_found" if result is None else "accepted", "result": result}
+            result = graph.query_environment_reference(ref, quest_ref=quest_ref)
             return {
                 "status": "not_found" if result is None else "accepted",
                 "result": _public_env(result, source_quest_ref=source_quest_ref),
@@ -225,16 +238,15 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
             owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "分页发现本 Quest 登记或使用的单层 Environment 快照（作用场）。query 按语义搜索含义/来源（可与 question_ref 组合筛选某问题关联的环境），"
-                "semantic_key 查看同资源不可变快照，environment_ref 或 question_ref 查看用途（其余过滤模式互斥）。"
-                "卡片主 reader 始终指向 research_graph.environments.read；读取具体文件请沿详情中的 selection_readers 调用 content.read。"
-                "用 offset/limit 续页（默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配）；可选 query_revision（qrev_）检测变更，research_query_changed 后从 0 重开。"
+                "分页发现本 Quest 登记或使用的单层 Environment 快照（作用场）。query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词；可与 question_ref 组合筛选）。"
+                "卡片含拓扑 3 计数 {source_count, derived_count, reference_count} 与 source；主 reader 始终指向 research_graph.environments.read(section='selections')。"
+                "用 offset/limit 续页（默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配）；可选 query_revision（qrev_）检测变更，version_stale 后省略重开。"
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "source_quest_ref": string,
-                    "query": {"type": "string", "maxLength": 1024},
+                    "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"},
                     "semantic_key": string,
                     "environment_ref": string,
                     "question_ref": string,
@@ -259,8 +271,10 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
             owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "Read one exact single-layer Environment snapshot or its research reference in this Quest, including selections, processing provenance, "
-                "source_count, Quest-visible sources[], 1-hop derived[], derived_count, and reference_count. Supply exactly one ref."
+                "Read one exact single-layer Environment snapshot with 3 symmetric paginated drawers: "
+                "section='selections' (default) | 'references' | 'derived'. "
+                "Header carries source_count, Quest-authorized sources[], and counts={selections, references, derived}. "
+                "Missing or cross-Quest ref returns {status:'not_found', result:null}. On version_stale, omit query_revision and restart at offset=0."
             ),
             input_schema={
                 "type": "object",
@@ -268,6 +282,10 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
                     "source_quest_ref": string,
                     "environment_ref": string,
                     "environment_reference_ref": string,
+                    "section": {"type": "string", "enum": ["selections", "references", "derived"], "default": "selections"},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_PAGE_LIMIT, "default": DEFAULT_LIST_PAGE_LIMIT},
+                    "query_revision": {"type": "string", "pattern": QUERY_REVISION_PATTERN},
                 },
                 "additionalProperties": False,
             },

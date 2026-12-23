@@ -10,9 +10,9 @@ const QUESTION = {
   question_ref: "question-plan-038",
   graph_revision: 208,
   title: "必要结构信息",
-  unknown_statement: "压缩推理轨迹后，哪些结构信息是保持长链一致性的必要条件？",
-  answer_shape: "形成带反例和证据边界的比较结论。",
-  applicability_scope: "覆盖 1.5B–3B 模型；不包含必须调用外部工具的任务。",
+  objective: "压缩推理轨迹后，哪些结构信息是保持长链一致性的必要条件？",
+  completion_criteria: "形成带反例和证据边界的比较结论。",
+  scope_and_constraints: "覆盖 1.5B–3B 模型；不包含必须调用外部工具的任务。",
 };
 
 function receipt(
@@ -45,9 +45,9 @@ const ELIGIBLE: PlanStageFixture = {
     status: "not_attempted",
     content: { status: "not_attempted" },
     domain: { status: "not_attempted" },
-    bundle_disposition: "experiments_required",
+    bundle_disposition: "work_required",
     gap_count: 2,
-    experiment_brief_count: 2,
+    work_brief_count: 2,
   },
   stage_commit: null,
 };
@@ -152,10 +152,9 @@ const AWAITING_CONTENT: PlanStageFixture = {
     status: "awaiting_content",
     content: { status: "not_attempted" },
     domain: { status: "not_attempted" },
-    bundle_disposition: "experiments_required",
-    answer_contract_hash: "e".repeat(64),
+    bundle_disposition: "work_required",
     gap_count: 2,
-    experiment_brief_count: 2,
+    work_brief_count: 2,
   },
 };
 
@@ -217,10 +216,9 @@ const COMMITTED_NO_GAP: PlanStageFixture = {
         "formal-plan-001",
       ),
     },
-    bundle_disposition: "no_new_experiment_required",
-    answer_contract_hash: "f".repeat(64),
+    bundle_disposition: "no_new_work_required",
     gap_count: 0,
-    experiment_brief_count: 0,
+    work_brief_count: 0,
   },
   stage_commit: {
     status: "Completed",

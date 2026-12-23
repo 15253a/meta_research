@@ -138,10 +138,18 @@ test("skipped Bundle presents its exact accepted Plan support, gaps and unschedu
   app.overview = { ...app.overview, cycles: [{ cycle_ref: scope.cycle_ref, question_ref: scope.question_ref, ordinal: 1,
     stages: {
       plan: [{ stage: "plan", status: "accepted", epoch: 1, source: { outcome_ref: "plan-original", content_hash: "accepted-hash" }, reason: null,
-        content: { answer_contract: { obligations: [{ obligation_key: "o1", statement: "已有实验支持的责任" }, { obligation_key: "o2", statement: "仍需外部数据的责任" }] },
-          coverage: [{ obligation_key: "o1", disposition: "covered", evidence_uses: [{ supported_claim: "既有证据支持局部判断", support_boundary: "限于已测条件" }], insufficiency: null },
-            { obligation_key: "o2", disposition: "uncovered", evidence_uses: [], insufficiency: "缺少另一环境的数据" }],
-          gap_set: ["o2"], experiment_briefs: [], bundle_disposition: "no_new_experiment_required", notes: "本轮等待外部数据，因此不安排新实验。" } },
+        content: {
+          rationale: "本轮等待外部数据，因此不安排新工作。",
+          obligations: [
+            { key: "o1", statement: "已有实验支持的责任", status: "covered", evidence_uses: [{ evidence_ref: "metric_result_1", claim: "既有证据支持局部判断" }], gap_reason: null },
+            { key: "o2", statement: "仍需外部数据的责任", status: "gap", evidence_uses: [], gap_reason: "缺少另一环境的数据" },
+          ],
+          gap_set: ["o2"],
+          work_briefs: [],
+          bundle_disposition: "no_new_work_required",
+          selected_evidence_bindings: [],
+          notes: "本轮等待外部数据，因此不安排新实验。",
+        } },
         { stage: "plan", status: "accepted", epoch: 2, source: { outcome_ref: "plan-later" }, reason: null, content: { notes: "不属于这次跳过的后续计划" } }],
       bundle: [{ stage: "bundle", status: "skipped", epoch: 1, source: { formal_plan_ref: "plan-original" }, content: null, reason: null }],
     } }] };

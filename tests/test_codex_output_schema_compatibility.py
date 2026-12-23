@@ -25,9 +25,9 @@ from meta_research.plan_skill import (
     _schema_template_request as _plan_template_request,
 )
 from meta_research.reasoning_skill import (
+    _reasoning_deepfetch_decision_schema,
     _reasoning_primary_output_schema,
     _reasoning_review_response_schema,
-    _reasoning_stage_output_schema,
     _schema_template_request as _reasoning_template_request,
 )
 
@@ -74,10 +74,13 @@ def _actual_operation_schemas() -> Iterator[tuple[str, dict[str, object]]]:
     yield "bundle-rolling-batch", _target_batch_schema(bundle)
 
     reasoning = _reasoning_template_request()
-    closed = _reasoning_stage_output_schema(reasoning)
-    yield "reasoning-primary", _reasoning_primary_output_schema(reasoning)
+    primary = _reasoning_primary_output_schema(reasoning)
+    yield "reasoning-primary", primary
+    yield "reasoning-deepfetch-decision", _reasoning_deepfetch_decision_schema(
+        has_snapshot=True, can_retry=False
+    )
     yield "reasoning-autonomous-resume", _reasoning_review_response_schema(
-        reasoning, closed
+        reasoning, primary
     )
 
 
@@ -176,6 +179,9 @@ def test_canonical_json_object_transport_is_schema_constrained_and_decoded() -> 
     assert _decode_codex_provider_output(
         {"document": '{"alpha":{}}'}, raw_schema
     ) == {"document": {"alpha": {}}}
+    assert _decode_codex_provider_output(
+        {"document": '{"alpha": 1}'}, raw_schema
+    ) == {"document": {"alpha": 1}}
 
 
 @pytest.mark.parametrize(
@@ -184,7 +190,6 @@ def test_canonical_json_object_transport_is_schema_constrained_and_decoded() -> 
         '{"alpha":1,"alpha":2}',
         "[]",
         "{}",
-        '{"alpha": 1}',
         '{"alpha":{"beta":{"gamma":{"delta":{"epsilon":1}}}}}',
         '{"alpha":[1,2,3,4,5]}',
         '{"alpha":"0123456789abcdefg"}',

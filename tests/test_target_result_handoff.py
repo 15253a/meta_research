@@ -19,11 +19,7 @@ def test_unclassified_result_is_accepted_persisted_and_replayable(tmp_path):
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_bytes())
-        document.pop("result_disposition")
-        document["target_spec_binding"] = projection_plain_value(
-            runtime.owners.research_graph.query_target_launch_request(handle.target_ref)
-            .target_spec_binding
-        )
+        assert "result_disposition" not in document
         original = (json.dumps(document, indent=2) + "\n").encode()
         result_path.write_bytes(original)
         frozen_schema_hash = canonical_hash(
@@ -51,7 +47,7 @@ def test_unclassified_result_is_accepted_persisted_and_replayable(tmp_path):
             item for item in graph.query_target_commits(authority.graph_ref)
             if item.commit_ref == accepted.target_commit_ref
         )
-        assert commit.result_disposition is None
+        assert not hasattr(commit, "result_disposition")
         terminal = graph.query_target_frontier_commit_transition(
             handle.target_ref
         ).canonical_terminal
@@ -79,7 +75,6 @@ def test_conflicting_result_identity_can_be_corrected_on_the_same_work(tmp_path,
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_bytes())
-        document.pop("result_disposition")
         document[field] = "another-identity"
         rejected_bytes = json.dumps(document).encode()
         result_path.write_bytes(rejected_bytes)
@@ -93,15 +88,10 @@ def test_conflicting_result_identity_can_be_corrected_on_the_same_work(tmp_path,
 
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
         assert rejected.status == "revision_required", rejected
-        assert rejected.rejection_issuer == "research_graph"
-        assert f"$.{field}" in rejected.rejection_feedback
-        assert "another-identity" in rejected.rejection_feedback
-        expected_identity = (
-            runtime.owners.research_graph.query_target_launch_request(handle.target_ref)
-            .target_spec_binding.content_hash_ref
-            if field == "target_spec_binding" else getattr(handle, field)
-        )
-        assert expected_identity in rejected.rejection_feedback
+        assert rejected.rejection_issuer == "research_memory"
+        assert rejected.pending_code == "input.invalid"
+        assert field in rejected.rejection_feedback
+        assert rejected.manifest_ref is None
         assert runtime.owners.research_graph.query_target_commits(authority.graph_ref) == ()
 
         document.pop(field)
@@ -129,11 +119,7 @@ def test_conflicting_result_identity_can_be_corrected_on_the_same_work(tmp_path,
         assert commit.target_ref == handle.target_ref
         assert commit.target_run_ref == handle.target_run_ref
         assert commit.closure["root_measurement"]["metrics"] == {"metric:effect": 1.0}
-        old_manifest = memory.query(rejected.manifest_ref)
-        old_entry = next(entry for entry in old_manifest.entries if entry.role == "result")
-        assert runtime.owners.research_memory.materialize_asset(
-            old_entry.binding.version_ref
-        ).content == rejected_bytes
+        assert memory.query_for_completion(rejected.completion_ref) is None
         revised_completion = lifecycle.query_completion(handle.target_ref)
         assert revised_completion.predecessor_completion_ref == rejected.completion_ref
     finally:
@@ -150,23 +136,17 @@ def test_frozen_available_input_is_not_inferred_as_adopted_by_new_work(tmp_path)
     try:
         graph = runtime.owners.research_graph
         document = {
-            "metrics": {"metric:effect": 1.0},
-            "baseline_forward_contract": {
-                "method_key": "test/accepted-baseline-prediction",
-                "method_version": "1",
-                "method_contract": {
-                    "schema_ref": "test/baseline-forward/v1",
-                    "input_role": "accepted baseline",
-                    "output_role": "frozen prediction",
-                },
+            "baseline": {
+                "key": "test/accepted-baseline-prediction",
+                "version": "1",
+                "description": "accepted baseline -> frozen prediction",
             },
-            "variant_recipe": {
-                "schema_ref": "test/variant-recipe/v1",
-                "semantic_delta": "fixture-primary-run",
-            },
-            "formal_runs": [{
+            "notes": "Observed without adopting available frozen input.",
+            "runs": [{
                 "run_key": "observed",
-                "evaluations": [{"attempt_key": "measured", "metrics": {"metric:effect": 1.0}}],
+                "status": "executed",
+                "summary": "fixture-primary-run",
+                "evaluations": [{"status": "executed", "metrics": {"metric:effect": 1.0}}],
             }],
         }
         (workspace / "outputs/result.json").write_text(json.dumps(document), encoding="utf-8")
@@ -208,9 +188,7 @@ def test_missing_metric_feedback_identifies_the_affected_actual_evaluation(tmp_p
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_bytes())
-        document.pop("result_disposition")
-        document["metrics"] = {"metric:unregistered": 999.0}
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = document["metrics"]
+        document["runs"][0]["evaluations"][0]["metrics"] = {"metric:unregistered": 999.0}
         result_path.write_text(json.dumps(document), encoding="utf-8")
         rejected = TargetRunFinalizer(
             lifecycle=lifecycle, memory=memory,
@@ -225,7 +203,7 @@ def test_missing_metric_feedback_identifies_the_affected_actual_evaluation(tmp_p
         assert "metric:effect" in feedback
         assert "metric:unregistered" in feedback
         assert "Run 'primary'" in feedback
-        assert "Evaluation 'primary'" in feedback
+        assert "Evaluation 'eval_0'" in feedback
         assert "preserve" in feedback.lower()
     finally:
         runtime.close()
@@ -238,9 +216,8 @@ def test_secondary_metric_conflict_can_be_revised_without_repeating_valid_work(t
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_bytes())
-        document.pop("result_disposition")
-        document["formal_runs"][0]["evaluations"].append({
-            "attempt_key": "secondary-bad", "metrics": {"metric:unregistered": 999.0},
+        document["runs"][0]["evaluations"].append({
+            "status": "executed", "metrics": {"metric:unregistered": 999.0},
         })
         rejected_bytes = json.dumps(document).encode()
         result_path.write_bytes(rejected_bytes)
@@ -257,7 +234,7 @@ def test_secondary_metric_conflict_can_be_revised_without_repeating_valid_work(t
         assert rejected.pending_code == "target_formal_metric_definition_invalid"
         feedback = rejected.rejection_feedback
         assert "Run 'primary'" in feedback
-        assert "Evaluation 'secondary-bad'" in feedback
+        assert "Evaluation 'eval_1'" in feedback
         assert "metric:effect" in feedback
         assert "metric:unregistered" in feedback
         assert authority.identities.protocol_version_ref in feedback
@@ -265,7 +242,7 @@ def test_secondary_metric_conflict_can_be_revised_without_repeating_valid_work(t
         assert graph.query_target_commits(authority.graph_ref) == ()
         assert graph.query_target_formal_results(handle.target_ref) == ()
 
-        document["formal_runs"][0]["evaluations"][1]["metrics"] = {"metric:effect": 2.0}
+        document["runs"][0]["evaluations"][1]["metrics"] = {"metric:effect": 2.0}
         result_path.write_text(json.dumps(document), encoding="utf-8")
         revised_evidence = _replace_completion_evidence(
             workspace, evidence,
@@ -289,7 +266,7 @@ def test_secondary_metric_conflict_can_be_revised_without_repeating_valid_work(t
         assert commit.target_run_ref == handle.target_run_ref
         facts = graph.query_target_formal_results(handle.target_ref)
         assert {item["attempt_key"]: item["metric_result"]["metrics"] for item in facts} == {
-            "primary": {"metric:effect": 1.0}, "secondary-bad": {"metric:effect": 2.0},
+            "eval_0": {"metric:effect": 1.0}, "eval_1": {"metric:effect": 2.0},
         }
         assert len({item["variant_run_ref"] for item in facts}) == 1
         rejected_manifest = memory.query(rejected.manifest_ref)

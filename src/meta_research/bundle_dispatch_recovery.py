@@ -122,14 +122,27 @@ def _matching_rolling_predecessor(request, operation_input):
     from meta_research.bundle_skill import _rolling_operation_identity
 
     identity = operation_input.get("identity")
-    if identity == _rolling_operation_identity(request):
+    if identity != _rolling_operation_identity(request):
+        raise ProviderOperationUnavailable("codex_operation_identity_conflict")
+    fields = operation_input.get("request")
+    if not isinstance(fields, dict):
+        raise ProviderOperationUnavailable("codex_operation_identity_conflict")
+    if "attempt_ref" in fields and "fence_ref" in fields:
+        recorded_attempt = fields.get("attempt_ref")
+        recorded_fence = fields.get("fence_ref")
+    else:
+        cp = fields.get("inbox_checkpoint")
+        if not isinstance(cp, dict):
+            raise ProviderOperationUnavailable("codex_operation_identity_conflict")
+        recorded_attempt = cp.get("attempt_ref")
+        recorded_fence = cp.get("fence_ref")
+    if (recorded_attempt, recorded_fence) == (request.attempt_ref, request.fence_ref):
         return request, False
     for old_attempt, old_fence, _generation in getattr(
         request, "replayable_continuation_attempts", ()
     ):
-        predecessor = replace(request, attempt_ref=old_attempt, fence_ref=old_fence)
-        if identity == _rolling_operation_identity(predecessor):
-            return predecessor, True
+        if (recorded_attempt, recorded_fence) == (old_attempt, old_fence):
+            return replace(request, attempt_ref=old_attempt, fence_ref=old_fence), True
     raise ProviderOperationUnavailable("codex_operation_identity_conflict")
 
 
@@ -293,15 +306,63 @@ def recover_rejected_target_batch(
             diagnostic=decode_failure[2],
             rejected_candidate=None,
         )
-    from meta_research.bundle_output_assembly import assemble_target_batch_strategy_update
+    from meta_research.bundle_output_assembly import (
+        assemble_bundle_target_spec_8_to_candidate,
+        assemble_target_batch_strategy_update,
+    )
 
     strategy_update = output.get("strategy_update")
     action = output.get("action", "propose_targets")
     replan_basis = output.get("replan_basis")
-    rationale = output.get("rationale")
+    rationale = output.get("rationale") or output.get("notes")
     try:
-        if action in {"propose_targets", "complete_bundle"} and (
-            action == "complete_bundle" or isinstance(strategy_update, dict)
+        if action == "propose_targets" and strategy_update is None and isinstance(output.get("targets"), list):
+            mapped_candidates = [
+                assemble_bundle_target_spec_8_to_candidate(item, original.plan_document)
+                for item in output["targets"]
+            ]
+            strategy_update = {
+                "notes": str(output.get("notes") or rationale or ""),
+                "candidates": mapped_candidates,
+                "requires_accepted_labels": [],
+                "strategy_complete": False,
+            }
+        validated_briefs: list[dict[str, str]] | None = None
+        raw_escalation = output.get("escalation") if action == "close_bundle" else None
+        if action == "close_bundle" and strategy_update is None:
+            from meta_research.bundle_protocol import BundleProtocolError, validate_brief_reports
+            from meta_research.bundle_skill import _effective_executed_brief_keys
+
+            raw_briefs = output.get("brief_reports") or []
+            plan_brief_keys = [
+                str(b["key"])
+                for b in (original.plan_document.get("work_briefs") or ())
+                if isinstance(b, dict) and isinstance(b.get("key"), str)
+            ]
+            executed_keys = (
+                set(request.executed_brief_keys)
+                if original.executed_brief_keys is None and request.executed_brief_keys is not None
+                else _effective_executed_brief_keys(original)
+            )
+            try:
+                validated_briefs = validate_brief_reports(
+                    plan_brief_keys=plan_brief_keys,
+                    brief_reports=raw_briefs,
+                    executed_brief_keys=executed_keys,
+                )
+            except BundleProtocolError as error:
+                _correction(
+                    adapter,
+                    request,
+                    operation_name,
+                    "bundle_close_brief_reports_invalid",
+                    session,
+                    detail_path="brief_reports",
+                    diagnostic=str(error),
+                    rejected_candidate=output,
+                )
+        if action in {"propose_targets", "close_bundle", "complete_bundle"} and (
+            action in {"close_bundle", "complete_bundle"} or isinstance(strategy_update, dict)
         ):
             strategy_update = assemble_target_batch_strategy_update(
                 action,
@@ -310,6 +371,8 @@ def recover_rejected_target_batch(
                 original.plan_document,
                 revision=original.base_generation + 2,
                 replan_basis=replan_basis,
+                brief_reports=validated_briefs,
+                escalation=raw_escalation,
             )
     except BundleTargetContractError as error:
         _correction(

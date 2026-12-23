@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from meta_research.errors import DomainRejected
 from meta_research.owners.common import OwnerConflict
 from test_human_guidance_inboxes import _InboxIdea, _run_idea, _finish
 from test_human_history_discovery import _read
@@ -20,7 +21,7 @@ def test_history_reads_original_feedback_without_consuming_delivery(tmp_path):
             changes='Compare devices separately.', continuing_work='Continue the audit.',
             reasons='Pooling hides the failed replication.', disposition='considered',
             goal_impact='none')
-        with pytest.raises(OwnerConflict, match='research_query_changed'):
+        with pytest.raises(DomainRejected):
             human.query_research_guidance(quest_ref=cut.binding.quest_ref,
                 offset=1, query_revision=directory['query_revision'])
 
@@ -152,7 +153,7 @@ def test_history_retains_superseded_assessments_and_actual_multiple_roots(tmp_pa
         with runtime._database.write() as connection:
             connection.execute(text("UPDATE hc_guidance_effects SET receipt_hash='drift' WHERE effect_key=:ref"),
                 {'ref': seen[-1]['treatment_ref']})
-        with pytest.raises(OwnerConflict, match='research_query_changed'):
+        with pytest.raises(DomainRejected):
             human.query_research_guidance_treatments(guide['constraint_ref'], **args,
                 offset=1, query_revision=first['query_revision'])
         with pytest.raises(OwnerConflict, match='guidance_receipt_invalid'):

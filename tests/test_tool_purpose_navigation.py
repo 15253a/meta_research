@@ -49,8 +49,8 @@ def test_provider_starts_with_purposes_and_loads_only_the_selected_contract():
     assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
     failed = call(gateway, channel, "tools.call", operation_id="human_interaction.read", arguments={})
     assert failed["isError"] is True
-    assert failed["structuredContent"]["code"] == "semantic_input_schema_mismatch"
-    assert failed["structuredContent"]["details"]["operation_id"] == "human_interaction.read"
+    assert failed["structuredContent"]["code"] == "input.invalid"
+    assert failed["structuredContent"]["path"] == "ref"
     assert json.loads(failed["content"][0]["text"]) == failed["structuredContent"]
 
 
@@ -70,7 +70,7 @@ def test_purpose_pages_and_direct_dispatch_follow_current_authority():
     enabled["value"] = False
     stale = call(gateway, channel, "tools.catalog.page", purpose="RG", limit=1,
                  offset=1, catalog_hash=first["catalog_hash"])
-    assert stale["structuredContent"]["code"] == "tool_catalog_changed"
+    assert stale["structuredContent"]["code"] == "precondition.failed"
     disabled = call(gateway, channel, "tools.call", operation_id="research_graph.question_history.read", arguments={"ref": "old"})
     assert disabled["structuredContent"]["details"]["reason"] == "service_disabled"
     _, restricted = gateway.dispatch(channel.token, {"jsonrpc": "2.0", "id": 3,
@@ -81,7 +81,7 @@ def test_purpose_pages_and_direct_dispatch_follow_current_authority():
     # A page from a different purpose must never be consumed as this scope.
     switched = call(gateway, channel, "tools.catalog.page", purpose="RM", offset=1,
                     catalog_hash=first["catalog_hash"])
-    assert switched["structuredContent"]["code"] == "tool_catalog_changed"
+    assert switched["structuredContent"]["code"] == "precondition.failed"
     gateway.revoke_channel(channel.token)
     assert gateway.dispatch(channel.token, {"jsonrpc": "2.0", "id": 4, "method": "tools/list"})[0] == 401
 

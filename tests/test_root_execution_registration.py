@@ -45,8 +45,7 @@ def test_legacy_unexecuted_handoff_keeps_original_anchors_without_formal_results
     try:
         path = workspace / 'outputs/result.json'
         document = json.loads(path.read_text())
-        document.update({key: value for key, value in _unexecuted().items() if key != 'metrics'})
-        path.write_text(canonical_json(document))
+        legacy_document = {**document, **{key: value for key, value in _unexecuted().items() if key != 'metrics'}}
         # Reproduce the historical v1 acceptance behavior using actual AR/RM
         # issuers, but without pretending that the legacy anchors were entities.
         material = graph_module._target_root_commit_material
@@ -78,6 +77,8 @@ def test_legacy_unexecuted_handoff_keeps_original_anchors_without_formal_results
             commit = read('rg_target_commits', 'target_ref', handle.target_ref)
             authority = read('rg_target_measurement_domain_authorities', 'authority_ref', root['authority_ref'])
             manifest = read('rm_target_root_completion_manifests', 'manifest_ref', root['manifest_ref'])
+            manifest['result_document_json'] = canonical_json(legacy_document)
+            manifest['result_document_hash'] = canonical_hash(legacy_document)
             completion = read('ar_target_root_completions', 'completion_ref', root['completion_ref'])
         old_root = {key: value for key, value in root.items() if not key.startswith(('formal_', 'execution_registration_'))}
         old_commit = {key: value for key, value in commit.items() if key != 'formal_evaluation_attempt_ref'}

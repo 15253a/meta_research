@@ -22,8 +22,8 @@ from meta_research.owners.research_graph import (
 
 
 def _run(index=0, evaluations=0):
-    return {"run_key": f"run-{index}", "evaluations": [
-        {"attempt_key": f"evaluation-{i}", "metrics": {"quality": i}}
+    return {"run_key": f"run-{index}", "status": "executed", "summary": f"run {index}", "evaluations": [
+        {"status": "executed", "metrics": {"quality": i}}
         for i in range(evaluations)
     ]}
 
@@ -54,43 +54,42 @@ def test_rg_non_finite_numbers_still_rejected(bad):
 
 
 def test_one_hundred_runs_pass_and_one_hundred_one_reject_without_truncation():
-    document = {"formal_runs": [_run(i) for i in range(100)]}
+    document = {"runs": [_run(i) for i in range(100)]}
     assert len(_declared_work(document)) == 100
-    document["formal_runs"].append(_run(100))
+    document["runs"].append(_run(100))
     original = deepcopy(document)
     with pytest.raises(OwnerConflict) as caught:
         _declared_work(document)
     feedback = caught.value.feedback
-    assert "$.formal_runs" in feedback and "101" in feedback and "100" in feedback
-    assert "merge" in feedback and "evidence" in feedback and "source" in feedback
+    assert "runs" in feedback and "101" in feedback and "100" in feedback
     assert document == original
 
 
 @pytest.mark.parametrize("count", [101, 107])
 def test_evaluation_limit_reports_actual_count_and_keeps_original(count):
-    document = {"formal_runs": [_run(evaluations=count)]}
+    document = {"runs": [_run(evaluations=count)]}
     original = deepcopy(document)
     with pytest.raises(OwnerConflict) as caught:
         _declared_work(document)
     feedback = caught.value.feedback
-    assert "$.formal_runs[0].evaluations" in feedback
-    assert str(count) in feedback and "100" in feedback and "merge" in feedback
+    assert "runs[0].evaluations" in feedback
+    assert str(count) in feedback and "100" in feedback
     assert document == original
 
 
 def test_evaluation_count_is_per_processed_run_and_skip_semantics_stay():
-    assert len(_declared_work({"formal_runs": [_run(evaluations=100)]})) == 100
-    assert len(_declared_work({"formal_runs": [_run(0, 60), _run(1, 60)]})) == 120
-    skipped = {"status": "blocked", "evaluations": [None] * 107}
-    assert len(_declared_work({"formal_runs": [_run(), skipped]})) == 1
+    assert len(_declared_work({"runs": [_run(evaluations=100)]})) == 100
+    assert len(_declared_work({"runs": [_run(0, 60), _run(1, 60)]})) == 120
+    skipped = {"status": "not_executed", "evaluations": [None] * 107}
+    assert len(_declared_work({"runs": [_run(), skipped]})) == 1
 
 
 def test_independent_inventory_errors_are_reported_together():
-    document = {"formal_runs": [_run(0, 101), _run(1, 107)]}
+    document = {"runs": [_run(0, 101), _run(1, 107)]}
     with pytest.raises(OwnerConflict) as caught:
         _declared_work(document)
-    assert "$.formal_runs[0].evaluations" in caught.value.feedback
-    assert "$.formal_runs[1].evaluations" in caught.value.feedback
+    assert "runs[0].evaluations" in caught.value.feedback
+    assert "runs[1].evaluations" in caught.value.feedback
     assert "101" in caught.value.feedback and "107" in caught.value.feedback
 
 
@@ -104,39 +103,39 @@ def test_artifact_and_checkpoint_lists_have_no_hundred_item_limit():
         _artifact_paths([paths[0], paths[0]])
 
 
-@pytest.mark.parametrize("field", ["dataset_candidates", "environment_candidates"])
-def test_all_107_reusable_candidates_are_validated_and_last_is_not_skipped(field):
+@pytest.mark.parametrize("group", ["datasets", "environments"])
+def test_all_107_reusable_candidates_are_validated_and_last_is_not_skipped(group):
     paths = [f"outputs/data/observation-{i}.json" for i in range(107)]
     entries = [{"role": "data", "declared_relative_path": path} for path in paths]
-    document = {"formal_runs": [{"run_key": "observed", "artifact_paths": paths,
-        "evaluations": []}], field: [{"artifact_path": path, "name": "Observation",
-        "purpose": "Reuse the observed results"} for path in paths]}
+    document = {
+        "runs": [{"run_key": "observed", "status": "executed", "summary": "observed",
+                  "artifact_paths": paths, "evaluations": []}],
+        "candidates": {group: [{"path": path, "summary": "Reuse the observed results"} for path in paths]},
+    }
     verify_retained_products(document, entries)
-    document[field][-1]["purpose"] = ""
+    document["candidates"][group][-1]["summary"] = ""
     with pytest.raises(OwnerConflict) as caught:
         verify_retained_products(document, entries)
-    assert f"$.{field}[106]" in caught.value.feedback
+    assert f"candidates.{group}[106]" in caught.value.feedback
 
 
 def test_feedback_retains_the_existing_channel_budget():
     with pytest.raises(OwnerConflict) as caught:
-        _declared_work({"formal_runs": [{"run_key": "", "evaluations": [None] * 100}] * 100})
+        _declared_work({"runs": [{"run_key": "", "evaluations": [None] * 100}] * 100})
     assert len(caught.value.feedback) <= 4096
     assert "additional declaration errors omitted" in caught.value.feedback
 
 
 def test_formal_metrics_do_not_require_repeated_summary():
-    document = {"formal_runs": [_run(evaluations=1)]}
-    assert primary_work_metrics(document) == {"quality": 0}
-    document["metrics"] = {}
+    document = {"runs": [_run(evaluations=1)]}
     assert primary_work_metrics(document) == {"quality": 0}
     with pytest.raises(OwnerConflict):
-        _declared_work({"formal_runs": []})
-    assert primary_work_metrics({"formal_runs": None, "metrics": {"quality": 3}}) == {"quality": 3}
+        _declared_work({"runs": []})
+    assert primary_work_metrics({"runs": None}) == {}
 
 
 def test_same_entry_can_reuse_its_parsed_work_without_reparsing(monkeypatch):
-    document = {"formal_runs": [_run(evaluations=1)]}
+    document = {"runs": [_run(evaluations=1)]}
     work = _declared_work(document)
     def unexpected_reparse(_):
         pytest.fail("the local parsed declaration should be reused")
@@ -155,11 +154,11 @@ def test_same_entry_can_reuse_its_parsed_work_without_reparsing(monkeypatch):
 
 def test_duplicate_identifiers_are_still_rejected():
     with pytest.raises(OwnerConflict):
-        _declared_work({"formal_runs": [_run(), _run()]})
+        _declared_work({"runs": [_run(), _run()]})
     run = _run(evaluations=1)
-    run["evaluations"].append(deepcopy(run["evaluations"][0]))
+    run["artifact_paths"] = ["logs/train.log", "logs/train.log"]
     with pytest.raises(OwnerConflict):
-        _declared_work({"formal_runs": [run]})
+        _declared_work({"runs": [run]})
 
 
 @pytest.mark.parametrize("source,stored", [(1, 1.0), (2**64 - 1, 2**64 - 1), (2**100, 2**100)])
@@ -187,7 +186,7 @@ def test_persisted_measurement_preserves_its_exact_value_type_and_hash(source, s
     metrics_hash = canonical_hash(metrics)
     bindings = _target_formal_measurement_receipt_bindings(authority=authority, accepted_attempt=attempt,
         generic_binding=binding, terminal=terminal, manifest=manifest, result_role=role,
-        result_schema_hash=canonical_hash({}), result_disposition=None, metrics_hash=metrics_hash)
+        result_schema_hash=canonical_hash({}), metrics_hash=metrics_hash)
     values = dict(metric_result_ref="metric", evaluation_attempt_ref="evaluation", result_role_ref="result-role",
         metrics_json=canonical_json(metrics), metrics_hash=metrics_hash,
         required_metrics_hash=canonical_hash(["quality"]), run_ref="run", execution_attempt_ref="execution",
@@ -203,7 +202,7 @@ def test_persisted_measurement_preserves_its_exact_value_type_and_hash(source, s
             connection.execute(text("INSERT INTO rg_evaluation_attempts VALUES ('evaluation', 'measurement_accepted')"))
         owner = SimpleNamespace(_database=SimpleNamespace(read=engine.connect, fenced_write=engine.begin),
             _target_formal_measurement_facts=lambda _: (authority, attempt, binding, SimpleNamespace(handle=object()), terminal,
-                manifest, role, {"metrics": {"quality": source}}, expected, None))
+                manifest, role, {"metrics": {"quality": source}}, expected))
         owner.query_target_formal_metric_result = lambda ref: SQLiteResearchGraph.query_target_formal_metric_result(owner, ref)
         accepted = SQLiteResearchGraph.query_target_formal_metric_result(owner, "evaluation")
         assert accepted.metrics == metrics and type(accepted.metrics["quality"]) is type(stored)
@@ -271,9 +270,9 @@ def test_rg_build_parses_once_but_rechecks_work_after_issuer_boundary(tmp_path, 
     try:
         parse = formal._declared_work
         callers = []
-        def counted(document):
+        def counted(document, **kwargs):
             callers.append(inspect.currentframe().f_back.f_code.co_name)
-            return parse(document)
+            return parse(document, **kwargs)
         monkeypatch.setattr(formal, "_declared_work", counted)
         owner = TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
             workspace_resolver=runtime.target_run_authorities.agent_runtime,

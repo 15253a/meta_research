@@ -74,7 +74,8 @@ def test_large_linked_content_reads_in_place_and_reports_drift_and_missing(tmp_p
         call=channel(r,q);args=dict(source_ref=asset.version_ref,version_ref=asset.version_ref,offset=65*1024*1024,limit=100)
         assert call(**args)["structuredContent"]["text"]=="a"*100
         with path.open("r+b") as f:f.write(b"b")
-        assert "drifted" in str(call(**args))
+        live = call(source_ref=asset.version_ref,version_ref=asset.version_ref,offset=0,limit=100)["structuredContent"]
+        assert live["text"] == "b" + "a" * 99 and live["custody"] == "linked_local"
         with path.open("r+b") as f:f.write(b"a")
         assert call(**args)["structuredContent"]["text"]=="a"*100
         path.unlink();assert "unavailable" in str(call(**args))

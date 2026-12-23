@@ -35,7 +35,7 @@ def test_original_evaluation_can_be_reused_and_reverified_without_new_facts(tmp_
     try:
         evidence = _with_checkpoint(workspace, evidence)
         _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt'],
-                               'evaluations': [{'attempt_key': 'primary'}]}])
+                               'evaluations': [{'status': 'executed'}]}])
         _accept(runtime, lifecycle, memory, handle, evidence)
         packet = _source_packet(runtime, handle.target_ref)
         with runtime._database.read() as connection:
@@ -56,7 +56,7 @@ def test_reuse_rejects_a_valid_but_wrong_result_role_or_changed_original_source(
     try:
         evidence = _with_checkpoint(workspace, evidence)
         _document(workspace, [{'run_key': 'primary', 'checkpoint_paths': ['outputs/final.ckpt'],
-                               'evaluations': [{'attempt_key': 'primary'}]}])
+                               'evaluations': [{'status': 'executed'}]}])
         _accept(runtime, lifecycle, memory, handle, evidence)
         packet = _source_packet(runtime, handle.target_ref)
         with runtime._database.write() as connection:

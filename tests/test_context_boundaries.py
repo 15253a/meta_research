@@ -119,12 +119,16 @@ def test_v4_frozen_literature_is_bounded_and_not_falsely_complete(count):
 
 
 def test_scientific_handoff_preserves_claim_scope_and_is_explicit_excerpt():
-    outcome={'disposition':'uncertain','claim':'some evidence', 'support_scope':'this cohort',
-        'limitations':['尚缺数据'*1000],'notes':'unrelated recovery logs '*10000}
+    outcome={
+        'essence':'some evidence',
+        'big_picture':'this cohort',
+        'cruxes':[{'problem':'尚缺数据'*1000,'why_critical':'blocks conclusion'}],
+        'notes':'unrelated recovery logs '*10000,
+    }
     view=scientific_handoff(outcome,source_ref='outcome_1',next_action='obtain missing cohort')
-    assert view['claim']['text']=='some evidence'
-    assert view['support_scope']['text']=='this cohort'
-    assert view['limitations']['truncated']
+    assert view['essence']['text']=='some evidence'
+    assert view['big_picture']['text']=='this cohort'
+    assert view['cruxes']['truncated']
     assert 'recovery' not in canonical_json(view)
     assert len(canonical_json(view).encode())<8000
 
@@ -218,8 +222,9 @@ def test_research_notes_follow_only_authenticated_frozen_predecessor_question():
         read_question_research_note=Mock(return_value=body))
     view=stage_context_view('idea',pack,context_pack_ref='ctx',context_pack_hash=canonical_hash(pack))
     pointer=view['predecessor_research_notes_readers'][0]
-    assert pointer['predecessor_ref']=='old_commit'
-    args={key:value for key,value in pointer.items() if key != 'operation'}
+    assert pointer['operation_id']=='research_memory.research_notes.read'
+    assert pointer['arguments']['predecessor_ref']=='old_commit'
+    args=dict(pointer['arguments'])
     result=_read_stage_research_notes(ae,ar,memory,ctx,args)
     assert json.loads(result['text'])==page
     memory.query_question_research_notes.assert_called_once_with(
@@ -258,7 +263,8 @@ def test_large_proof_tree_cannot_hide_short_current_research_notes():
     assert view['current_handoff_notes'][0]['notes']['text'] == note
     assert view['current_handoff_notes'][0]['notes']['truncated'] is False
     pointer = view['current_handoff_notes'][0]['reader']
-    full=context_read_page(pack,path=pointer['path'],offset=0,limit=16384)
+    assert pointer['operation_id'] == 'research_memory.stage_context.read'
+    full=context_read_page(pack,path=pointer['arguments']['path'],offset=0,limit=16384)
     assert json.loads(full['text'])==note and full['content_hash']==canonical_hash(note)
     assert canonical_hash(pack)==digest
 

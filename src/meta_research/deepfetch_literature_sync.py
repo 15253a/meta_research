@@ -10,10 +10,13 @@ from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.research_memory import AssetIntakeRequest
 
 _STATUS_MAP: dict[str, str] = {
+    "obtained": "obtained",
+    "abstract_only": "abstract_only",
+    "missing": "missing",
     "accepted": "obtained",
     "retrieved": "obtained",
     "unavailable": "missing",
-    "not_attempted": "waiting_user",
+    "not_attempted": "missing",
 }
 
 
@@ -115,8 +118,6 @@ def _reading_summary_for_paper(ledger_entry: dict[str, Any], snapshot_ref: str) 
         else ""
     )
     parts: list[str] = []
-    if reading_status:
-        parts.append(f"reading_status={reading_status}")
     if understanding:
         parts.append(understanding)
     elif pre_summary:
@@ -200,13 +201,14 @@ def sync_deepfetch_literature_to_rg(
                 raw_bytes = _raw_fulltext_bytes(fulltext)
                 raw_sha = hashlib.sha256(raw_bytes).hexdigest()
 
-        reg_key = "df-reg:" + canonical_hash(
-            {
-                "quest_ref": quest_ref,
-                "record_ref": record_ref,
-                "content_hash": raw_sha,
-            }
-        )
+        reg_key_payload: dict[str, object] = {
+            "quest_ref": quest_ref,
+            "record_ref": record_ref,
+            "content_hash": raw_sha,
+        }
+        if raw_sha is None:
+            reg_key_payload["snapshot_ref"] = snapshot_ref
+        reg_key = "df-reg:" + canonical_hash(reg_key_payload)
         ref_key = "df-ref:" + canonical_hash(
             {
                 "quest_ref": quest_ref,

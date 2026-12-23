@@ -100,87 +100,42 @@ from meta_research.semantic_owner_gateway import (
 from meta_research.web import create_app
 
 
-def _reasoning_research_synthesis(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    research_context = request.context_pack["research_context"]
-    assert isinstance(research_context, dict)
-    graph = research_context["graph_binding"]
-    assert isinstance(graph, dict)
-    parents = graph["parent_question_bindings"]
-    prior = graph["prior_current_question_outcomes"]
-    assert isinstance(parents, list) and isinstance(prior, list)
+def _t10_outcome_content(essence: str, big_picture: str) -> dict[str, object]:
     return {
-        "cycle": {
-            "cycle_ref": request.cycle_ref,
-            "impact": "The current Cycle closes one bounded evidence assessment.",
-        },
-        "current_question": {
-            "question_ref": request.question_ref,
-            "prior_accepted_outcome_refs": [item["outcome_ref"] for item in prior],
-            "progress": "The frozen evidence remains insufficient for a claim.",
-        },
-        "parent_questions": [
+        "essence": essence,
+        "key_findings": [],
+        "cruxes": [
             {
-                "question_ref": item["question_ref"],
-                "impact": "unknown",
-                "statement": "No additional parent-level claim is supported.",
+                "problem": essence,
+                "why_critical": big_picture,
             }
-            for item in parents
         ],
-        "quest": {
-            "quest_ref": request.quest_ref,
-            "goal_revision_ref": request.goal_revision_ref,
-            "graph_revision_ref": graph["graph_revision_ref"],
-            "impact": "The Quest records an explicit evidence gap.",
-        },
-    }
-
-
-def _insufficient_outcome_scope(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    research_context = request.context_pack["research_context"]
-    assert isinstance(research_context, dict)
-    causal_context = research_context["causal_context"]
-    assert isinstance(causal_context, dict)
-    return {
-        "support_scope": ["Only the exact frozen Question and Cycle context."],
-        "limitations": ["No substantive evidence supports a scientific claim."],
-        "causal_interpretation": {
-            **causal_context,
-            "attribution_basis_refs": [],
-            "claim_scope": "No causal claim is made.",
-            "statement": "The frozen closure is insufficient for attribution.",
-            "sufficiency_rationale": "No substantive cited basis is available.",
-            "confounders": ["The required intervention evidence is absent."],
-        },
-        "research_synthesis": _reasoning_research_synthesis(request),
+        "big_picture": big_picture,
+        "reframing": None,
+        "question_impacts": [],
     }
 
 
 QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": "尚不明确哪种自监督去噪条件能保留稀有形态。",
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "研究稀有细胞形态。",
-    "requirements_constraints": "两周内，使用获准 GPU。",
+    "objective": "尚不明确哪种自监督去噪条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "研究稀有细胞形态。",
+    "scope_and_constraints": "低照度荧光显微公开数据。两周内，使用获准 GPU。",
 }
 
 AUTONOMOUS_QUESTION = {
     "title": "跨数据域的稀有形态保持边界",
-    "unknown_statement": (
+    "objective": (
         "尚不明确低照度去噪的稀有形态保持结论"
         "能否跨显微数据域成立。"
     ),
-    "answer_shape": "形成带反例和迁移边界的跨域比较结论。",
-    "applicability_scope": "两个获准的低照度荧光显微公开数据域。",
-    "background_context": (
+    "completion_criteria": "形成带反例和迁移边界的跨域比较结论。",
+    "background": (
         "来源 Reasoning 只形成当前数据域内的有界判断。"
     ),
-    "requirements_constraints": (
-        "保持原标注口径，并显式报告域偏移限制。"
+    "scope_and_constraints": (
+        "两个获准的低照度荧光显微公开数据域。保持原标注口径，并显式报告域偏移限制。"
     ),
 }
 
@@ -315,14 +270,15 @@ class DeterministicDraftingAdapter:
         time.sleep(2.0)
         content = dict(QUESTION)
         if request.literature_snapshot is not None:
-            content["background_context"] = (
+            content["background"] = (
                 "DeepFetch 已核查两篇论文；一篇没有可合法获取的开放全文。"
             )
         revision = None
         if request.literature_snapshot is not None:
-            revision = {"understanding": deepcopy(request.basis["understanding"]),
-                        "corrections": [],
-                        "search_assessment": "The supplied literature retains this fixture's prepared understanding."}
+            revision = {
+                "search_assessment": "The supplied literature retains this fixture's prepared understanding.",
+                "corrections": [],
+            }
         return FirstQuestionSynthesisResult(
             content=content,
             adapter_kind="chrome_deterministic",
@@ -523,50 +479,39 @@ class DeterministicIdeaSkill:
             "question_ref": request.question_ref,
             "context_pack_ref": request.context_pack_ref,
             "exploration_scope": "比较当前证据支持的结构保持机制。",
-            "candidate_families_considered": [
-                {
-                    "family": "跨增强结构一致性",
-                    "why_not_viable": "当前证据没有可识别稀有形态的代理信号。",
-                    "evidence_refs": [],
-                }
-            ],
-            "evidence_boundary": {
-                "accepted_evidence_refs": [],
-                "supported": "Accepted Question 只固定了低照度场景。",
-                "inferred": "现有代理目标不足以支持负责的候选。",
-                "unknown": "补充形态标注后能否形成候选仍未知。",
+            "kind": "NoViableCandidate",
+            "question_ref": request.question_ref,
+            "context_pack_ref": request.context_pack_ref,
+            "candidates": None,
+            "recommendation": None,
+            "no_viable": {
+                "summary": "当前没有可冻结为实验承诺的机制。",
+                "considered": [
+                    {
+                        "approach": "跨增强结构一致性",
+                        "why_unviable": "当前证据没有可识别稀有形态的代理信号。",
+                    }
+                ],
+                "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
+                "evidence_refs": [],
             },
-            "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
-            "why_plan_cannot_proceed": "当前没有可冻结为实验承诺的机制。",
+            "notes": "",
         } if self._no_viable else {
             "kind": "IdeaSet",
             "question_ref": request.question_ref,
             "context_pack_ref": request.context_pack_ref,
             "candidates": [
                 {
-                    "candidate_key": "rare-morphology-consistency",
+                    "key": "rare-morphology-consistency",
                     "direction": "以跨增强一致性约束自监督去噪。",
                     "rationale": "结构一致性与像素重建具有不同偏置。",
-                    "assumptions": ["稀有形态在受控增强下保持拓扑稳定。"],
-                    "risks": ["一致性约束可能同时保留传感器伪影。"],
-                    "evidence_boundary": {
-                        "accepted_evidence_refs": [],
-                        "supported": "Question 固定了低照度形态保真范围。",
-                        "inferred": "结构一致性可能改善稀有形态保真。",
-                        "unknown": "跨设备稳健性未知。",
-                    },
-                    "falsification_hint": {
-                        "test": "比较稀有形态召回率与伪影率。",
-                        "would_refute": "召回率未改善或伪影显著增加。",
-                    },
-                    "material_difference": {
-                        "from_history": "当前 ContextPack 没有同一机制。",
-                        "from_peers": "干预轴是结构一致性而非像素误差。",
-                        "plan_commitment_change": "Plan 需比较一致性与像素基线。",
-                    },
+                    "unknowns": "跨设备稳健性未知。",
+                    "evidence_refs": [],
                 }
             ],
             "recommendation": None,
+            "no_viable": None,
+            "notes": "",
         }
         return IdeaSkillDraft(
             draft=outcome,
@@ -652,23 +597,20 @@ class ControlledDeterministicReasoningSkill(ReasoningGuidanceProvider):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "insufficient_evidence",
-            "claim": None,
-            "evidence": [],
-            "missing_evidence": [
-                "缺少可回答稀有形态保真的 substantive evidence。"
-            ],
-            "uncertainty_basis": [],
-            **_insufficient_outcome_scope(request),
+            **_t10_outcome_content(
+                "缺少可回答稀有形态保真的 substantive evidence。",
+                "The Quest records an explicit evidence gap.",
+            ),
             "is_authoritative": False,
         }
         return {
             "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
             "scientific_outcome": scientific_outcome,
+            "new_question": None,
             "next_cycle_proposal": None,
             "candidate_completion": {
                 "schema_ref": CANDIDATE_COMPLETION_SCHEMA_REF,
-                "kind": "CandidateCompletion",
+                "kind": "complete_quest",
                 "source_quest_ref": request.quest_ref,
                 "source_cycle_ref": request.cycle_ref,
                 "source_reasoning_stage_run_request_ref": (
@@ -686,6 +628,7 @@ class ControlledDeterministicReasoningSkill(ReasoningGuidanceProvider):
                     "当前冻结路线没有 substantive evidence；提交给用户主权下的"
                     " completion preview 决定是否结束。"
                 ),
+                "deliverables": [],
                 "is_authoritative": False,
             },
         }
@@ -767,21 +710,16 @@ class ControlledAutonomousReasoningSkill(ReasoningGuidanceProvider):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "insufficient_evidence",
-            "claim": None,
-            "evidence": [],
-            "missing_evidence": [
-                "需要针对跨域适用边界形成一个新的正式 Question。"
-            ],
-            "uncertainty_basis": [],
-            **_insufficient_outcome_scope(request),
+            **_t10_outcome_content(
+                "需要针对跨域适用边界形成一个新的正式 Question。",
+                "A separate question is warranted for cross-domain applicability.",
+            ),
             "is_authoritative": False,
         }
         scope = {
             "schema_ref": AUTONOMOUS_QUESTION_SCOPE_SCHEMA_REF,
             "kind": "AutonomousQuestionScope",
             "creation_mode": "AutonomousCreation",
-            "mode": "new",
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
             "source_reasoning_stage_run_request_ref": request.stage_request_ref,
@@ -789,8 +727,8 @@ class ControlledAutonomousReasoningSkill(ReasoningGuidanceProvider):
             "source_question_ref": request.question_ref,
             "source_foreground_epoch": request.foreground_epoch,
             "question_blueprint": dict(AUTONOMOUS_QUESTION),
-            "parent_question_ref": None,
-            "decomposition_basis_refs": [],
+            "why_separate": "跨域适用边界需要独立检索与验证。",
+            "acquisition_mode": "deepfetch",
             "entry_stage": "idea",
             "typed_skip_basis_refs_by_stage": {},
             "is_authoritative": False,
@@ -828,43 +766,25 @@ class ControlledAutonomousReasoningSkill(ReasoningGuidanceProvider):
             adapter_kind=draft.adapter_kind,
         )
 
-    def resume_after_autonomous_creation(
+    def decide_after_deepfetch(
         self,
         request: ReasoningSkillRequest,
         checkpoint: dict[str, object],
-        creation_result: dict[str, object],
-    ) -> ReasoningSkillResult:
-        self.freeze_guidance(request, "autonomous-resume")
-        outcome = checkpoint["scientific_outcome"]
-        anchor = creation_result["question_anchor"]
-        transition = {
-            "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-            "kind": "NextCycleProposal",
-            "source_quest_ref": outcome["quest_ref"],
-            "source_cycle_ref": outcome["cycle_ref"],
-            "source_reasoning_stage_run_request_ref": outcome[
-                "stage_run_request_ref"
-            ],
-            "source_scientific_outcome_ref": outcome["outcome_ref"],
-            "source_question_ref": outcome["question_ref"],
-            "source_foreground_epoch": outcome["foreground_epoch"],
-            "target_question_ref": anchor["question_ref"],
-            "target_question_anchor_ref": anchor["ref"],
-            "entry_stage": "idea",
-            "typed_skip_basis_refs_by_stage": {},
-            "is_authoritative": False,
+        facts: dict[str, object],
+        summary: object,
+    ) -> dict[str, object]:
+        del request, checkpoint, facts, summary
+        return {
+            "action": "create",
+            "revised_question": None,
+            "transition": {
+                "kind": "next_cycle",
+                "cycle_focus": "Explore cross-domain applicability of the new question.",
+                "entry_stage": "idea",
+                "target_question_ref": "$new_question",
+                "reuse_idea_set_ref": None,
+            },
         }
-        return ReasoningSkillResult(
-            reviewed_draft=checkpoint,
-            scientific_outcome=outcome,
-            next_cycle_proposal=transition,
-            candidate_completion=None,
-            primary_session_ref=request.native_session_ref
-            or "chrome-reasoning-autonomous-primary-session",
-            review_mode="advisory_unobserved",
-            reviewer_agent_ref=None,
-            adapter_kind="chrome_deterministic_reasoning",
-        )
 
     def execute(self, request: ReasoningSkillRequest) -> ReasoningSkillResult:
         raise AssertionError("autonomous Reasoning must preserve its checkpoint")
@@ -916,79 +836,36 @@ class ControlledDeterministicPlanSkill:
         )
 
     def _document(self, request: PlanSkillRequest) -> dict[str, object]:
-        idea_ref = request.accepted_idea_set["candidates"][0]["candidate_key"]
-        obligation = {
-            "obligation_key": "rare-morphology-comparison",
-            "statement": "比较去噪条件对稀有形态保真的差异并报告反例边界。",
-            "minimum_support": "至少一项可复查结果及适用范围。",
-            "question_trace": ["unknown_statement", "answer_shape"],
-            "idea_relevance": [
-                {
-                    "idea_ref": idea_ref,
-                    "role": "experiment_lens",
-                    "rationale": "该候选直接限定比较结构与证伪边界。",
-                }
-            ],
-        }
-        contract_without_hash = {
-            "source_question_ref": request.question_ref,
-            "source_idea_set_ref": request.idea_set_ref,
-            "obligations": [obligation],
-        }
-        answer_contract = {
-            **contract_without_hash,
-            "answer_contract_hash": canonical_hash(contract_without_hash),
-        }
+        idea_ref = request.accepted_idea_set["candidates"][0]["key"]
         return {
             "schema_ref": PLAN_DOCUMENT_SCHEMA_REF,
             "kind": "PlanDocument",
             "question_ref": request.question_ref,
             "idea_set_ref": request.idea_set_ref,
             "context_pack_ref": request.context_pack_ref,
-            "answer_contract": answer_contract,
-            "evidence_reuse_set": [],
-            "coverage": [
+            "rationale": "Focus on comparing denoising conditions on rare morphology.",
+            "obligations": [
                 {
-                    "obligation_key": "rare-morphology-comparison",
-                    "disposition": "gap",
+                    "key": "rare-morphology-comparison",
+                    "statement": "比较去噪条件对稀有形态保真的差异并报告反例边界。",
+                    "minimum_support": "至少一项可复查结果及适用范围。",
+                    "status": "gap",
                     "evidence_uses": [],
-                    "insufficiency": "当前证据没有可比较的条件级结果。",
+                    "gap_reason": "当前证据没有可比较的条件级结果。",
+                }
+            ],
+            "work_briefs": [
+                {
+                    "key": "compare-denoising-conditions",
+                    "obligation_keys": ["rare-morphology-comparison"],
+                    "goal": "比较两类去噪条件的形态保真与伪影。",
+                    "design_and_constraints": "固定数据拆分、预算、标注规则和主指标，仅改变去噪条件。",
+                    "idea_refs": [idea_ref],
                 }
             ],
             "gap_set": ["rare-morphology-comparison"],
-            "experiment_briefs": [
-                {
-                    "experiment_key": "compare-denoising-conditions",
-                    "gap_obligation_keys": ["rare-morphology-comparison"],
-                    "goal": "比较两类去噪条件的形态保真与伪影。",
-                    "characteristics": "固定数据拆分并报告召回率和伪影率。",
-                    "boundary_constraints": "固定预算、标注规则和主指标。",
-                    "semantic_delta": "仅改变去噪条件；保留数据与评价协议。",
-                    "contributing_idea_refs": [idea_ref],
-                }
-            ],
-            "idea_trace": [
-                {
-                    "idea_ref": idea_ref,
-                    "obligation_roles": [
-                        {
-                            "obligation_key": "rare-morphology-comparison",
-                            "role": "experiment_lens",
-                        }
-                    ],
-                }
-            ],
-            "bundle_disposition": "experiments_required",
-            "source_bindings": {
-                "question_ref": request.question_ref,
-                "idea_set_ref": request.idea_set_ref,
-                "context_pack_ref": request.context_pack_ref,
-                "context_pack_hash": request.context_pack_hash,
-                "evidence_reference_revision": request.context_pack[
-                    "evidence_reference_revision"
-                ],
-                "selected_evidence_bindings": [],
-            },
+            "bundle_disposition": "work_required",
+            "selected_evidence_bindings": [],
         }
 
     def generate_draft(self, request: PlanSkillRequest) -> PlanSkillDraft:
@@ -1057,13 +934,13 @@ class DeterministicExhaustionBundleSkill:
 
     def _assessment(self, request: BundleSkillRequest) -> dict[str, object]:
         briefs = cast(
-            list[dict[str, object]], request.plan_document["experiment_briefs"]
+            list[dict[str, object]], request.plan_document["work_briefs"]
         )
         normalization: list[dict[str, object]] = []
         records: list[dict[str, object]] = []
         plan_hash = canonical_hash(request.plan_document)
         for ordinal, brief in enumerate(briefs, start=1):
-            experiment_key = cast(str, brief["experiment_key"])
+            experiment_key = cast(str, brief["key"])
             measurement_unit_key = f"measurement:{experiment_key}"
             route = RouteSpec(
                 route_ref=f"route:semantic:{experiment_key}",

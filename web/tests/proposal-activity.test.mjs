@@ -88,7 +88,7 @@ test("unwraps tools.call mcp_tool_call semantically with neutral error copy", ()
 
 test("drops empty or JSON agent_message spam completely while preserving natural prose", () => {
   const stream = [
-    line({ type: "item.completed", item: { id: "m-json", type: "agent_message", text: '{"claims_and_conditions":[],"coverage":[],"selection":[]}' } }),
+    line({ type: "item.completed", item: { id: "m-json", type: "agent_message", text: '{"materials":[],"key_findings":[],"gaps_and_conflicts":[]}' } }),
     line({ type: "item.completed", item: { id: "m-arr", type: "agent_message", text: '[{"a":1}]' } }),
     line({ type: "item.completed", item: { id: "m-empty", type: "agent_message", text: "   " } }),
     line({ type: "item.completed", item: { id: "m-prose", type: "agent_message", phase: "commentary", text: "已查看实验脚本与指标日志，正在整理研究边界。" } }),

@@ -120,7 +120,7 @@ def test_scoped_inbox_isolates_runs_and_missing_frontier_cannot_redispatch(
             run.run_ref
         )
         assert len(first_decisions) == 1
-        assert provider.schedule_calls == 1
+        assert provider.schedule_calls == 0
         assert runtime.owners.agent_runtime.query_target_launch_ack(target_ref) is None
         graph = runtime.owners.research_graph.query_target_graph(request_ref)
         assert graph is not None
@@ -281,7 +281,7 @@ def test_scoped_inbox_isolates_runs_and_missing_frontier_cannot_redispatch(
             match="bundle_inbox_notice_frontier_invalid",
         ):
             runtime.bundle_stage.process_once()
-        assert provider.schedule_calls == 1
+        assert provider.schedule_calls == 0
         assert runtime.owners.agent_runtime.query_bundle_dispatch_decisions(
             run.run_ref
         ) == first_decisions

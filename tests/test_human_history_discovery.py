@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from meta_research.errors import DomainRejected
 from meta_research.human_research_context import read_human_research_context
 from meta_research.owners.common import OwnerConflict
 from meta_research.semantic_mcp import SemanticMcpError
@@ -69,11 +70,11 @@ def test_guidance_pages_bind_query_scope_and_detect_changed_records(tmp_path):
         second = hc.query_research_guidance(quest_ref=quest, query="negative", limit=1,
             offset=first["next_offset"], query_revision=first["query_revision"])
         assert first["items"][0]["constraint_ref"] != second["items"][0]["constraint_ref"]
-        with pytest.raises(OwnerConflict, match="research_query_changed"):
+        with pytest.raises(DomainRejected):
             hc.query_research_guidance(quest_ref=quest, query="other", limit=1,
                 offset=first["next_offset"], query_revision=first["query_revision"])
         hc.submit_human_guidance(quest_ref=quest, original_text="another finding", idempotency_key="late")
-        with pytest.raises(OwnerConflict, match="research_query_changed"):
+        with pytest.raises(DomainRejected):
             hc.query_research_guidance(quest_ref=quest, query="negative", limit=1,
                 offset=first["next_offset"], query_revision=first["query_revision"])
     finally:
@@ -103,7 +104,7 @@ def test_request_history_versions_replies_and_rejects_stale_continuation(tmp_pat
         response = hc.respond_to_human_request(request["request_ref"], decision="provided",
             facts={"observation": "A negative control did not reproduce the effect."},
             note="Keep uncertainty explicit.", idempotency_key="reply")
-        with pytest.raises(OwnerConflict, match="research_query_changed"):
+        with pytest.raises(DomainRejected):
             hc.query_research_help_page(quest_ref=quest, limit=1, cursor=first["next_cursor"])
         listed = json.loads(_read(runtime, quest, {"query": "negative observation"})["text"])
         item = next(item for item in listed["items"] if item["request_ref"] == request["request_ref"])
@@ -128,7 +129,7 @@ def test_guidance_pages_keep_withdrawn_meaning_without_delivery_side_effects(tmp
             idempotency_key="two", strength=1)
         first = hc.query_research_guidance(quest_ref=quest, limit=1)
         hc.withdraw_soft_constraint(accepted["constraint_ref"], accepted["revision"], "withdraw-one")
-        with pytest.raises(OwnerConflict, match="research_query_changed"):
+        with pytest.raises(DomainRejected):
             hc.query_research_guidance(quest_ref=quest, limit=1, offset=first["next_offset"],
                 query_revision=first["query_revision"])
         withdrawn = hc.query_research_guidance(quest_ref=quest, query="control")["items"][0]
@@ -260,7 +261,7 @@ def test_request_directory_does_not_prepare_lifecycle_or_all_replies(tmp_path):
             assert json.loads(exact_http.json()["text"])["response_ref"] == submitted[-1]
         hc.respond_to_human_request(request["request_ref"], decision="deferred",
             facts={"investigation": 5}, note="Another step", idempotency_key="reply-late")
-        with pytest.raises(OwnerConflict, match="research_query_changed"):
+        with pytest.raises(DomainRejected):
             hc.query_research_response_page(quest_ref=quest, request_ref=request["request_ref"],
                 offset=first_replies["next_offset"], query_revision=first_replies["query_revision"])
     finally:

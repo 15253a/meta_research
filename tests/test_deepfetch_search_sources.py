@@ -184,12 +184,16 @@ def test_actual_packaged_ledger_deduplicates_only_confirmed_identity_and_version
     for changed in ({"doi": "10.1234/another"}, {"paper_version": "preprint"}):
         item = module.normalized_intake({"title": "Shared title", "doi": "10.1234/one", "paper_version": "published"} | changed)
         assert module.find_existing_id(ledger, item) is None
-        assert module.generated_paper_id(item, source_schema=True) != paper_id
+        assert module.generated_paper_id(item, source_schema=True, ledger=ledger) != paper_id
     v1 = module.normalized_intake({"title": "Shared title", "arxiv_id": "2401.12345v1"})
     v2 = module.normalized_intake({"title": "Shared title", "arxiv_id": "2401.12345v2"})
     assert v1["arxiv_id"] == v2["arxiv_id"] == "2401.12345"
     assert (v1["paper_version"], v2["paper_version"]) == ("v1", "v2")
-    assert module.generated_paper_id(v1, source_schema=True) != module.generated_paper_id(v2, source_schema=True)
+    v1_id = module.generated_paper_id(v1, source_schema=True)
+    v_ledger = {"papers": {v1_id: module.new_paper(v1_id, v1["title"])}}
+    v_ledger["papers"][v1_id]["identity"]["arxiv_id"] = "2401.12345"
+    v_ledger["papers"][v1_id]["paper_version"] = "v1"
+    assert module.generated_paper_id(v2, source_schema=True, ledger=v_ledger) == f"{v1_id}@v2"
     with pytest.raises(module.PapersError, match="verified scholarly identifier"):
         module.generated_paper_id(module.normalized_intake({"title": "Title-only lead"}), source_schema=True)
     arxiv_first = module.normalized_intake({"title": "Original arXiv title", "arxiv_id": "2401.12345v2", "discovery_origins": [{"receipt_ref": "arxiv-origin"}]})
@@ -206,7 +210,7 @@ def test_actual_packaged_ledger_deduplicates_only_confirmed_identity_and_version
     module.merge_intake(original_paper, stronger)
     assert original_paper["identity"] == {"paper_id": original_id, "title": "Original arXiv title", "doi": "10.1234/stronger", "arxiv_id": "2401.12345", "openalex_id": None}
     assert original_paper["discovery_origins"] == [{"receipt_ref": "arxiv-origin"}, {"receipt_ref": "doi-origin"}]
-    assert module.generated_paper_id(stronger, source_schema=True).startswith("doi:10.1234/stronger@")
+    assert module.generated_paper_id(stronger, source_schema=True) == "doi:10.1234/stronger"
     public = tmp_path / "stable-public"
     (public / "fulltext").mkdir(parents=True)
     (public / "papers.json").write_text(json.dumps(stable_ledger), encoding="utf-8")
@@ -223,7 +227,7 @@ def test_packaged_validator_and_importer_round_trip_source_receipt_ledger(tmp_pa
     manifest = registry.admit_run(run_ref="run", basis=registry.capture(scope), runtime_binding_hash="runtime")
     registry.bind_job(manifest=manifest, job_ref="job", external_mcp_snapshot=None)
     result = registry.act(manifest=manifest, job_ref="job", command={"source_id": source["source_id"], "operation": "api_search", "query": "evidence"})
-    paper_id = "doi:10.1234/observed@" + hashlib.sha256(b"v2").hexdigest()[:12]
+    paper_id = "doi:10.1234/observed"
     ledger = copy.deepcopy(PROTOTYPE_LEDGER)
     paper = ledger["papers"].pop(next(iter(ledger["papers"])))
     paper["identity"].update(paper_id=paper_id, doi="10.1234/observed", arxiv_id="2401.12345")
@@ -237,7 +241,6 @@ def test_packaged_validator_and_importer_round_trip_source_receipt_ledger(tmp_pa
     (public / "summary.md").write_text(f"Abstract evidence [{paper_id}]. Fulltext unavailable.", encoding="utf-8")
     envelope = copy.deepcopy(PROTOTYPE_FINAL)
     envelope.update(completion="limited", limitations=["Fulltext unavailable"])
-    envelope["workflow"]["reader_assignments"] = []
     _run_exact_papers_validator(_deepfetch_skill_root(), public)
     imported = _import_v4_public_artifacts(public, envelope, acquisition_request_ids=(),
         acquisition_item_proofs=(), search_sources=registry, source_manifest=manifest)

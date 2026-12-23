@@ -67,8 +67,7 @@ class _Plan(_MultiRunPlanSkill):
         self.no_gap=True
         self.selected_evidence_bindings=[entry]
         document=super()._document(request)
-        document['coverage'][0]['evidence_uses'][0]['supported_claim']='The previous accepted synthesis reports actual bounded work and preserved outputs.'
-        document['coverage'][0]['evidence_uses'][0]['support_boundary']='Reuse of the accepted result; this cycle does not claim new execution.'
+        document['obligations'][0]['evidence_uses'][0]['claim']='The previous accepted synthesis reports actual bounded work and preserved outputs (reuse only; no new execution).'
         return _with_derived_answer_contract_hash(document,request)
 
 
@@ -79,10 +78,13 @@ class _Reasoning(_MultiRunReasoningSkill):
     def _result_parts(self,request):
         outcome,next_cycle=super()._result_parts(request)
         evidence=next((leaf for leaf in request.frozen_evidence_closure
-                       if leaf['kind'] in {'MetricResult','ScientificOutcome'}),None)
+                       if leaf['kind'] in {'MetricResult','ScientificOutcome','reasoning_outcome','metric_result'}),None)
         assert evidence is not None,request.frozen_evidence_closure
-        outcome['evidence'].append({'kind':evidence['kind'],'ref':evidence['ref'],'finding':'supporting'})
-        outcome['claim']='The literature and actual retained execution result jointly support a bounded observation.'
+        outcome['key_findings'].append({
+            'statement': 'The literature and actual retained execution result jointly support a bounded observation.',
+            'evidence_refs': [evidence['ref']],
+        })
+        outcome['essence']='The literature and actual retained execution result jointly support a bounded observation.'
         return outcome,next_cycle
 
 
@@ -201,8 +203,9 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
         assert second_commit.outcome_receipt is not None
         source=plan.discoveries[0]['source_ref']
         leaves=graph.resolve_plan_evidence_reuse_leaves(quest_ref=quest['quest_ref'],accepted_formal_plan=accepted)
-        assert len(leaves)==1 and leaves[0].role=='ScientificOutcome' and leaves[0].evidence_ref==source
-        assert leaves[0].source_binding['owner_acceptance_receipt_ref']==first_commit.outcome_receipt.receipt_ref
+        assert len(leaves)==1 and leaves[0].role=='reasoning_outcome' and leaves[0].evidence_ref==source
+        assert leaves[0].source_binding['kind']=='reasoning_outcome'
+        assert leaves[0].source_binding['reader']['operation_id']=='research_memory.content.read'
         from fastapi.testclient import TestClient
         from meta_research.web import create_app
         client=TestClient(create_app(runtime,base_url='http://testserver',control_key='isolated-history-test'))
@@ -213,13 +216,18 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
             'quest_ref':quest['quest_ref'],'question_ref':quest['question_ref']})
         assert history.status_code==200,history.text
         item=next(item for item in history.json()['items'] if item['source_ref']==first_commit.outcome_ref)
-        assert item['summary'] and item['reader']['arguments']['version_ref']==item['source_ref']
+        assert item['summary'] and item['reader']['arguments']['source_ref']==item['source_ref']
         outcome_body=client.get('/api/v1/research-content',params={'quest_ref':quest['quest_ref'],**item['reader']['arguments']})
         assert outcome_body.status_code==200,outcome_body.text
-        assert 'claim' in outcome_body.json()['text']
+        assert 'essence' in outcome_body.json()['text']
+        from meta_research.research_content import read_literature_paper
         library=discover_literature(graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'])
-        shared=next(item for item in library['items'] if {j['question_ref'] for j in item['judgments']} >= {quest['question_ref'],sibling.question_ref})
-        for judgment in shared['judgments']:
+        shared=next(item for item in library['items'] if item['question_count']>=2)
+        paper_detail=read_literature_paper(
+            graph,runtime.owners.research_memory,quest_ref=quest['quest_ref'],
+            paper_id=shared['paper_id'],section='judgments')['result']
+        assert {j['question_ref'] for j in paper_detail['items']} >= {quest['question_ref'],sibling.question_ref}
+        for judgment in paper_detail['items']:
             readers=judgment.get('readers') or (
                 [judgment['reader']] if judgment.get('reader',{}).get('operation_id')=='research_memory.content.read' else []
             )
@@ -238,7 +246,7 @@ def test_two_cycles_publish_actual_run_reuse_synthesis_and_rediscover_libraries(
             'manifest_ref':manifest.manifest_ref,'accepted_outcomes':[first_commit.outcome_ref,second_commit.outcome_ref],
             'plan_selected_source':source,'dataset_ref':version['dataset_ref'],
             'environment_ref':environment['environment_ref'],'history_api_readback':True,
-            'shared_literature_ref':shared['record_ref'],'counts':counts,'stage_commits':{
+            'shared_literature_ref':shared['paper_id'],'counts':counts,'stage_commits':{
                 'first_plan':first_plan['stage_commit'],'first_bundle':first_bundle['stage_commit'],
                 'first_reasoning':first_reasoning['stage_commit'],'second_plan':second_plan['stage_commit'],
                 'second_bundle':second_bundle['stage_commit'],'second_reasoning':second_reasoning['stage_commit']}}

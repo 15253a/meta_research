@@ -228,8 +228,9 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
     def _unpaired_eval(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["evaluations"] = [
-            {"attempt_key": "mismatched", "evaluation_attempt_ref": "eval_attempt_missing_metric", "metrics": doc["metrics"]}
+        metrics = doc["runs"][0]["evaluations"][0]["metrics"]
+        doc["runs"][0]["evaluations"] = [
+            {"evaluation_attempt_ref": "eval_attempt_missing_metric", "metrics": metrics}
         ]
         p.write_text(canonical_json(doc), encoding="utf-8")
 
@@ -239,7 +240,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
     def _unknown_variant(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["variant_ref"] = "variant-nonexistent-typo"
+        doc["runs"][0]["variant_ref"] = "variant-nonexistent-typo"
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r2 = _case("unknown-variant", _unknown_variant)
@@ -248,16 +249,16 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
     def _unknown_eval(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["evaluations"][0]["evaluation_ref"] = "evaluation-nonexistent-typo"
+        doc["runs"][0]["evaluations"][0]["evaluation_ref"] = "evaluation-nonexistent-typo"
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r3 = _case("unknown-eval", _unknown_eval)
-    assert r3.pending_code == "target_formal_evaluation_definition_invalid"
+    assert r3.pending_code == "input.invalid"
 
     def _missing_reused_primary(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["variant_run_ref"] = "variant-run-does-not-exist"
+        doc["runs"][0]["variant_run_ref"] = "variant-run-does-not-exist"
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r4 = _case("missing-reused-primary", _missing_reused_primary)
@@ -266,18 +267,18 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
     def _primary_eval_mismatch(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["evaluations"][0]["evaluation_ref"] = (
+        doc["runs"][0]["evaluations"][0]["evaluation_ref"] = (
             "evaluation_foreign_00000000000000000000000000000000"
         )
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r5 = _case("primary-eval-mismatch", _primary_eval_mismatch)
-    assert r5.pending_code == "target_formal_evaluation_definition_invalid"
+    assert r5.pending_code == "input.invalid"
 
     def _bad_ckpt_role(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["checkpoint_paths"] = ["outputs/checkpoints/does-not-exist.pt"]
+        doc["runs"][0]["checkpoint_paths"] = ["outputs/checkpoints/does-not-exist.pt"]
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r6 = _case("bad-ckpt-role", _bad_ckpt_role)
@@ -314,7 +315,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
     try:
         p = ws_foreign / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["variant_ref"] = prior_variant_ref
+        doc["runs"][0]["variant_ref"] = prior_variant_ref
         p.write_text(canonical_json(doc), encoding="utf-8")
         with rt_foreign._database.write() as conn:
             conn.execute(text(
@@ -333,7 +334,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
                 "INSERT INTO rg_experiment_variants (variant_ref, baseline_ref, recipe_hash, recipe_json, accepted_at) "
                 "VALUES ('var:foreign','base:foreign',:vh,'{}',1.0)"
             ), {"vh": vh})
-        doc["formal_runs"][0]["variant_ref"] = "var:foreign"
+        doc["runs"][0]["variant_ref"] = "var:foreign"
         p.write_text(canonical_json(doc), encoding="utf-8")
         fin_foreign = TargetRunFinalizer(
             lifecycle=lc_foreign,
@@ -361,7 +362,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
             pytest.skip("symlinks unsupported")
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["retained_artifacts"].append({"role": "analysis", "relative_path": "outputs/sublink/leak.log"})
+        doc["retained_artifacts"].append({"role": "analysis", "path": "outputs/sublink/leak.log"})
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r_sym = _case("symlink-intermediate", _symlink_intermediate)
@@ -376,7 +377,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
         os.link(src, hl)
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["retained_artifacts"].append({"role": "analysis", "relative_path": "outputs/analysis/hardlink.txt"})
+        doc["retained_artifacts"].append({"role": "analysis", "path": "outputs/analysis/hardlink.txt"})
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r_hl = _case("hardlink-artifact", _hardlink_artifact)
@@ -407,12 +408,11 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
     def _empty_metrics_no_runs(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["metrics"] = {}
-        doc["formal_runs"] = []
+        doc["runs"] = []
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r_empty_metrics = _case("empty-metrics-no-runs", _empty_metrics_no_runs)
-    assert r_empty_metrics.pending_code == "target_formal_work_inventory_invalid"
+    assert r_empty_metrics.pending_code == "input.invalid"
 
     def _blank_schema_ref(_runtime, _auth, _handle, workspace, _ev):
         p = workspace / "outputs/result.json"
@@ -421,7 +421,7 @@ def test_target_result_json_remaining_conflicts_route_to_revision_feedback_and_k
         p.write_text(canonical_json(doc), encoding="utf-8")
 
     r_blank_schema = _case("blank-schema-ref", _blank_schema_ref)
-    assert r_blank_schema.pending_code == "target_root_result_document_invalid"
+    assert r_blank_schema.pending_code == "input.invalid"
 
 
 def test_target_reused_run_conflicts_route_to_revision_feedback(tmp_path: Path) -> None:
@@ -431,9 +431,15 @@ def test_target_reused_run_conflicts_route_to_revision_feedback(tmp_path: Path) 
     try:
         p = workspace / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        metrics = doc["metrics"]
-        doc["formal_runs"] = [
-            {"run_key": "first-run", "artifact_paths": ["logs/train.log"], "evaluations": [{"attempt_key": "e1", "metrics": metrics}]},
+        primary = doc["runs"][0]
+        metrics = primary["evaluations"][0]["metrics"]
+        doc["runs"] = [
+            {
+                "run_key": "first-run",
+                "artifact_paths": ["logs/train.log"],
+                "checkpoint_paths": primary.get("checkpoint_paths", []),
+                "evaluations": [{"status": "executed", "metrics": metrics}],
+            },
         ]
         p.write_text(canonical_json(doc), encoding="utf-8")
         finalizer = TargetRunFinalizer(
@@ -492,7 +498,7 @@ def test_target_reused_run_conflicts_route_to_revision_feedback(tmp_path: Path) 
                 )
 
         bad_doc = deepcopy(doc)
-        bad_doc["formal_runs"] = [{
+        bad_doc["runs"] = [{
             "run_key": "reused-with-impl",
             "variant_run_ref": vr_ref,
             "implementation_paths": ["implementation"],
@@ -504,7 +510,7 @@ def test_target_reused_run_conflicts_route_to_revision_feedback(tmp_path: Path) 
         assert exc1.value.feedback
 
         bad_doc2 = deepcopy(doc)
-        bad_doc2["formal_runs"] = [{
+        bad_doc2["runs"] = [{
             "run_key": "reused-bad-inputs",
             "variant_run_ref": vr_ref,
             "input_refs": ["wrong-input-ref"],
@@ -516,7 +522,7 @@ def test_target_reused_run_conflicts_route_to_revision_feedback(tmp_path: Path) 
         assert exc2.value.feedback
 
         bad_doc3 = deepcopy(doc)
-        bad_doc3["formal_runs"] = [{
+        bad_doc3["runs"] = [{
             "run_key": "reused-bad-impl-rev",
             "variant_run_ref": vr_ref,
             "implementation_revision_ref": "target_impl_" + ("0" * 64),
@@ -528,7 +534,7 @@ def test_target_reused_run_conflicts_route_to_revision_feedback(tmp_path: Path) 
         assert exc3.value.feedback
 
         bad_doc4 = deepcopy(doc)
-        bad_doc4["formal_runs"] = [{
+        bad_doc4["runs"] = [{
             "run_key": "reused-bad-artifact",
             "variant_run_ref": vr_ref,
             "artifact_paths": ["logs/does_not_exist.log"],
@@ -554,7 +560,7 @@ def test_target_completion_successor_unchanged_becomes_revisable_feedback_withou
     try:
         result_path = workspace / "outputs/result.json"
         doc = json.loads(result_path.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["input_refs"] = ["not-admitted"]
+        doc["runs"][0]["input_refs"] = ["not-admitted"]
         result_path.write_text(canonical_json(doc), encoding="utf-8")
 
         finalizer = TargetRunFinalizer(
@@ -601,9 +607,9 @@ def test_target_completion_successor_unchanged_becomes_revisable_feedback_withou
                 idempotency_key="replay-old-op-must-fail",
             )
 
-        doc["formal_runs"][0]["input_refs"] = []
+        doc["runs"][0]["input_refs"] = []
         result_path.write_text(canonical_json(doc), encoding="utf-8")
-        ev3 = _fresh_evidence(workspace, evidence, gen=3, text="Fixed formal_runs input_refs.")
+        ev3 = _fresh_evidence(workspace, evidence, gen=3, text="Fixed runs input_refs.")
         gen3 = finalizer.finalize(handle=handle, evidence=ev3)
         assert gen3.status == "completed"
         assert gen3.completion_generation == 3
@@ -614,7 +620,7 @@ def test_target_completion_successor_unchanged_becomes_revisable_feedback_withou
     try:
         rp_s = ws_s / "outputs/result.json"
         doc_s = json.loads(rp_s.read_text(encoding="utf-8"))
-        doc_s["formal_runs"][0]["input_refs"] = ["not-admitted-streamed"]
+        doc_s["runs"][0]["input_refs"] = ["not-admitted-streamed"]
         rp_s.write_text(canonical_json(doc_s), encoding="utf-8")
 
         fin_s = TargetRunFinalizer(
@@ -643,7 +649,7 @@ def test_target_completion_successor_unchanged_becomes_revisable_feedback_withou
             assert sg2.pending_code == "target_root_completion_successor_unchanged"
             assert sg2.completion_generation == 2
 
-            doc_s["formal_runs"][0]["input_refs"] = []
+            doc_s["runs"][0]["input_refs"] = []
             rp_s.write_text(canonical_json(doc_s), encoding="utf-8")
             sg3_ev = _fresh_evidence(ws_s, ev_s, gen=3, text="Fixed streamed formal_runs.")
             sg3 = fin_s.finalize(handle=h_s, evidence=sg3_ev)
@@ -881,7 +887,7 @@ def test_configurable_bounded_rejection_backoff_for_target_and_stage(
     try:
         p = ws_t / "outputs/result.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
-        doc["formal_runs"][0]["input_refs"] = ["bad-input"]
+        doc["runs"][0]["input_refs"] = ["bad-input"]
         p.write_text(canonical_json(doc), encoding="utf-8")
         fin = _new_finalizer(rt_t)
         calls = []
@@ -906,7 +912,7 @@ def test_configurable_bounded_rejection_backoff_for_target_and_stage(
         assert len(calls) == 1
 
         clock.now += 10.0
-        doc["formal_runs"][0]["input_refs"] = ["bad-input-2"]
+        doc["runs"][0]["input_refs"] = ["bad-input-2"]
         p.write_text(canonical_json(doc), encoding="utf-8")
         ev2 = _fresh_evidence(ws_t, ev_t, gen=2)
         rej2 = fin.finalize(handle=h_t, evidence=ev2)
@@ -916,7 +922,7 @@ def test_configurable_bounded_rejection_backoff_for_target_and_stage(
 
         for gen in (3, 4):
             clock.now += 100.0
-            doc["formal_runs"][0]["input_refs"] = [f"bad-input-{gen}"]
+            doc["runs"][0]["input_refs"] = [f"bad-input-{gen}"]
             p.write_text(canonical_json(doc), encoding="utf-8")
             evg = _fresh_evidence(ws_t, ev_t, gen=gen)
             rejg = fin.finalize(handle=h_t, evidence=evg)
@@ -955,6 +961,8 @@ def test_plan_and_reasoning_stage_requests_do_zero_disk_io_under_write_lock(
     quest_ref = graph.quest_ref
     cycle_ref = graph.cycle_ref
 
+    for commit in runtime.owners.research_graph.query_target_commits(graph.graph_ref):
+        runtime.bundle_stage._publish_target_commit_evidence(quest_ref=quest_ref, commit=commit)
     evidence_rev, catalog_tuple = runtime.owners.research_graph.query_plan_evidence_catalog(quest_ref=quest_ref)
     catalog_items = [dict(item) for item in catalog_tuple]
     assert len(catalog_items) >= 1
@@ -1217,7 +1225,8 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
                 reasons="Checkpoint needed.",
                 disposition="goal_alignment_pending",
             )
-            cut = _mcp(invocation.mcp_token, "research_graph.quest_goal.read")["structuredContent"]["operation_basis"]
+            goal_read = _mcp(invocation.mcp_token, "research_graph.quest_goal.read")["structuredContent"]
+            active_work = goal_read["work"]["active"]
             decisions = [
                 {
                     "kind": "stop",
@@ -1231,18 +1240,18 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
                         }],
                     },
                 }
-                if w["target_ref"] == target.target_ref
+                if w.get("target_ref") == target.target_ref
                 else {"kind": "continue", "work_ref": w["work_ref"], "reason": "Continue."}
-                for w in cut["work"]["items"]
+                for w in active_work
             ]
             decision = {
-                "expected_revision": cut["goal"]["goal_revision_ref"],
+                "expected_revision": goal_read["current"]["goal_revision_ref"],
                 "cause": {"kind": "human_guidance", "delivery_ref": delivery["delivery_ref"]},
                 "replacement": {"goal": "Binary retained goal.", "completion_criteria": "Binary checkpoint preserved."},
                 "criteria_review": "Replaced.",
                 "judgment": "Retain binary artifact.",
                 "conditions": {
-                    "assessments": [{"condition_ref": c["condition_ref"], "disposition": "preserved", "explanation": "Keep."} for c in cut["conditions"]["enduring"]],
+                    "assessments": [{"condition_ref": c["condition_ref"], "disposition": "preserved", "explanation": "Keep."} for c in goal_read["conditions"]["enduring"]],
                     "newly_identified": [],
                 },
                 "arrangements": {"decisions": decisions},
@@ -1253,7 +1262,7 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
             disk_io_in_fw.clear()
             evolved = _mcp(invocation.mcp_token, "research_graph.quest_goal.evolve", effect_id="evolve-bin-stop", decision=decision)
             assert not evolved.get("isError"), evolved
-            observed["cut"] = cut
+            observed["goal_read"] = goal_read
             observed["decision"] = decision
             observed["evolved"] = evolved["structuredContent"]
             observed["evolve_lock_ms"] = list(fw_durations_ms)
@@ -1291,13 +1300,26 @@ def test_quest_goal_evolve_stop_retention_zero_lock_io_and_binary_managed_assets
         )
         target_work = next(
             w
-            for w in observed["cut"]["work"]["items"]
+            for w in observed["goal_read"]["work"]["active"]
             if w.get("target_ref") == target.target_ref
+        )
+        target_handle = WorkHandle(
+            work_ref=str(target_work["work_ref"]),
+            kind="target",
+            cycle_ref=str(target_work["cycle_ref"]),
+            run_ref=target_work.get("run_ref"),
+            attempt_ref=None,
+            lifecycle_generation=1,
+            state_revision=1,
+            frozen_contract_ref="contract",
+            state=str(target_work["state"]),
+            target_ref=target_work.get("target_ref"),
+            workspace_ref=target_work.get("workspace_ref"),
         )
         bad_stop = (
             WorkDecision(
                 kind="stop",
-                work=WorkHandle(**target_work),
+                work=target_handle,
                 reason="Attempt unrelated asset retention.",
                 retention={
                     "kind": "selected",
@@ -1476,25 +1498,39 @@ def test_human_guidance_read_pure_paths_skip_fenced_write_while_preserving_resol
 def test_migration_0090_to_0091_lossless_idempotent_and_explain_query_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    upgrade = command.upgrade
-    root = tmp_path / "mig-0091"
-    with monkeypatch.context() as prev:
-        prev.setattr(
-            command,
-            "upgrade",
-            lambda config, _rev: upgrade(config, "0090_reasoning_content_retry"),
+    from alembic.config import Config
+    from importlib.resources import files
+    from sqlalchemy import URL, create_engine
+    from meta_research.owners.common import deterministic_short_ref
+
+    db_path = tmp_path / "mig-0091" / "meta_research.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg0 = Config()
+    cfg0.set_main_option("script_location", str(files("meta_research.migrations")))
+    engine0 = create_engine(URL.create("sqlite+pysqlite", database=str(db_path)), future=True)
+    try:
+        with engine0.begin() as conn:
+            cfg0.attributes["connection"] = conn
+            command.upgrade(cfg0, "0090_reasoning_content_retry")
+    finally:
+        engine0.dispose()
+
+    quest_ref = "quest_mig0091_test"
+    draft_hash = "d" * 64
+    expected_init_ref = deterministic_short_ref(
+        "goal_rev",
+        {"quest_ref": quest_ref, "draft_revision": 1, "draft_hash": draft_hash},
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO rg_quests (quest_ref, initialization_id, draft_revision, draft_hash, "
+            "proposal_ref, proposal_hash, preview_ref, preview_hash, goal_json, confirmation_ref, "
+            "confirmation_hash, receipt_ref, receipt_hash, accepted_at) "
+            "VALUES (?, 'init:mig', 1, ?, 'prop:mig', ?, 'prev:mig', ?, '{}', 'conf:mig', ?, 'rcpt:mig', ?, 1.0)",
+            (quest_ref, draft_hash, "p" * 64, "v" * 64, "c" * 64, "r" * 64),
         )
-        rt = _bundle_runtime(root)
-        try:
-            quest = _confirm_direct_quest(rt)
-            _finish_idea_stage(rt)
-            _finish_plan_stage(rt)
-            db_path = rt._database.path
-            expected_init_ref = rt.owners.research_graph.query_current_quest_goal_revision(
-                quest["quest_ref"]
-            )["goal_revision_ref"]
-        finally:
-            rt.close()
+        conn.commit()
+    quest = {"quest_ref": quest_ref}
 
     hot_queries = {
         "rg_quests_initial": (
@@ -1579,9 +1615,6 @@ def test_migration_0090_to_0091_lossless_idempotent_and_explain_query_plan(
             print(f"  {label}: {eqp}")
             assert expected_idx in eqp, (label, expected_idx, eqp)
 
-    from alembic.config import Config
-    from importlib.resources import files
-    from sqlalchemy import URL, create_engine
     cfg = Config()
     cfg.set_main_option("script_location", str(files("meta_research.migrations")))
     url = URL.create("sqlite+pysqlite", database=str(db_path))
@@ -1776,7 +1809,7 @@ def test_first_turn_include_direction_and_turn2_delta_only_goal_propagation(
     assert "current_goal_and_conditions=" not in idea_runner.calls[1][1]
 
     plan_doc = plan_fixtures._plan()
-    plan_runner = plan_fixtures._SequenceRunner([{"plan": deepcopy(plan_doc)}, {"plan": deepcopy(plan_doc)}])
+    plan_runner = plan_fixtures._SequenceRunner([plan_fixtures._wire_plan(deepcopy(plan_doc)), plan_fixtures._wire_plan(deepcopy(plan_doc))])
     plan_adapter = CodexPlanSkillAdapter(
         tmp_path / "plan-dir", executable=str(plan_fixtures._fake_codex(tmp_path / "plan-codex")), process_runner=plan_runner
     )
@@ -1912,13 +1945,16 @@ def test_goal_evolution_g1_to_g2_propagates_to_bundle_and_subsequent_targets(
         assert t1_ctx_after["goal_revision_ref"] == g1["goal_revision_ref"]
 
         plan_req = runtime.owners.advancement_engine.query_bundle_stage_request(graph.cycle_ref)
-        second_key = str(plan_req.context_pack["accepted_formal_plan_binding"]["plan_document"]["experiment_briefs"][1]["experiment_key"])
+        plan_doc_accepted = plan_req.context_pack["accepted_formal_plan_binding"]["plan_document"]
+        briefs = plan_doc_accepted.get("work_briefs") or plan_doc_accepted["experiment_briefs"]
+        second_key = str(briefs[1].get("key") or briefs[1].get("experiment_key"))
         t2_candidate = _formal_candidate(
             completion_document=graph.target_plan["completion_contract"],
             label="target-after-g2",
             experiment_key=second_key,
             cell=f"measurement:{second_key}",
             depends_on=(),
+            risk_class="high",
         )
         from meta_research.bundle_target_contract import FORMAL_STRATEGY_UPDATE_SCHEMA_REF
         strategy_update = {
@@ -1958,6 +1994,7 @@ def test_goal_evolution_g1_to_g2_propagates_to_bundle_and_subsequent_targets(
 
         observed_requests = []
         from test_public_bundle_stage import _DeterministicBundleSkill
+        from meta_research.bundle_skill import BundleDispatchResult
 
         class _CapturingBundle(_DeterministicBundleSkill):
             def propose_target_batch(self, request):
@@ -1966,6 +2003,19 @@ def test_goal_evolution_g1_to_g2_propagates_to_bundle_and_subsequent_targets(
 
             def schedule_targets(self, request):
                 observed_requests.append(("dispatch", request.quest_goal_revision))
+                dispatchable = [
+                    str(item["target_ref"])
+                    for item in request.frontier
+                    if item.get("dispatch_allowed", True) is True
+                ]
+                if not dispatchable:
+                    return BundleDispatchResult(
+                        action="wait",
+                        selected_target_refs=(),
+                        rationale="Wait for high-risk Target authorization after G2 evolution.",
+                        native_session_ref=request.native_session_ref,
+                        adapter_kind="test_deterministic",
+                    )
                 return super().schedule_targets(request)
 
         capturing = _CapturingBundle()
@@ -2050,7 +2100,7 @@ def test_all_five_roots_concise_cycle_position_and_target_continuation_slimming(
     assert "当前你处于第 3 轮 Cycle（cycle:7）的 Idea 阶段" in idea_runner.calls[0][1]
     assert "当前你处于第 3 轮 Cycle（cycle:7）的 Idea 阶段" in idea_runner.calls[1][1]
 
-    plan_runner = plan_fixtures._SequenceRunner([{"plan": plan_fixtures._plan()}, {"plan": plan_fixtures._plan()}])
+    plan_runner = plan_fixtures._SequenceRunner([plan_fixtures._wire_plan(), plan_fixtures._wire_plan()])
     plan_ad = CodexPlanSkillAdapter(tmp_path / "pos-plan", executable=str(plan_fixtures._fake_codex(tmp_path / "pc")), process_runner=plan_runner)
     preq = plan_fixtures._request(runtime_binding=plan_ad.runtime_binding())
     preq = replace(preq, context_pack={**preq.context_pack, "cycle_ref": "cycle:7", "cycle_position": pos})
@@ -2066,7 +2116,7 @@ def test_all_five_roots_concise_cycle_position_and_target_continuation_slimming(
     bad.schedule_targets(dreq)
     assert "当前你处于第 3 轮 Cycle（cycle:7）的 Bundle 阶段" in brunner.calls[0][1]
 
-    rr = reasoning_fixtures._SequenceRunner([reasoning_fixtures._stage_output(), reasoning_fixtures._stage_output()])
+    rr = reasoning_fixtures._SequenceRunner([reasoning_fixtures._wire_stage_output(), reasoning_fixtures._wire_stage_output()])
     rad = CodexReasoningSkillAdapter(tmp_path / "pos-r", executable=str(reasoning_fixtures._fake_codex(tmp_path / "rc")), process_runner=rr)
     rad.bind_full_conformance_authority(reasoning_fixtures._FullConformanceAuthority())
     rad.configure_resident_mcp_endpoint("http://127.0.0.1:8765")
@@ -2105,7 +2155,7 @@ def test_all_five_roots_concise_cycle_position_and_target_continuation_slimming(
         isinstance(item, dict)
         and item.get("omitted_from_preview") is True
         and isinstance(item.get("reader"), dict)
-        and item["reader"].get("operation") == "research_memory.stage_context.read"
+        and item["reader"].get("operation_id") == "research_memory.stage_context.read"
         and "research_note" not in item
         and "notes" not in item
         and "scientific_summary" not in item
@@ -2174,7 +2224,7 @@ def test_work_materials_single_file_cross_turn_and_native_read_feedback(
 
         src_missing.unlink()
         rej = _call(rt, ch1, "human_interaction.read", entry_kind="materials", reference_ref=ref_missing, path="")
-        assert rej.get("isError") and "material_missing" in str(rej)
+        assert rej.get("isError") and rej["structuredContent"]["code"] == "resource.not_found"
     finally:
         rt.close()
 

@@ -96,18 +96,16 @@ def _idea_set(direction: str = "比较跨增强一致性与像素重建") -> dic
         "context_pack_ref": "context-pack:1",
         "candidates": [
             {
-                "candidate_key": "cross-augmentation",
+                "key": "cross-augmentation",
                 "direction": direction,
                 "rationale": "结构一致性可能比逐像素误差更保留低频形态。",
-                "evidence_boundary": {
-                    "accepted_evidence_refs": ["asset:accepted-1"],
-                    "supported": "已接纳材料限定了低照度场景。",
-                    "inferred": "一致性约束可能提高稀有形态召回。",
-                    "unknown": "跨设备稳健性未知。",
-                },
+                "unknowns": "跨设备稳健性未知。",
+                "evidence_refs": ["asset:accepted-1"],
             }
         ],
         "recommendation": None,
+        "no_viable": None,
+        "notes": "",
     }
 
 
@@ -116,22 +114,20 @@ def _no_viable_candidate() -> dict[str, object]:
         "kind": "NoViableCandidate",
         "question_ref": "question:1",
         "context_pack_ref": "context-pack:1",
-        "exploration_scope": "比较已获准 Evidence 支持的结构保持机制。",
-        "candidate_families_considered": [
-            {
-                "family": "跨增强结构一致性",
-                "why_not_viable": "当前 Evidence 没有可识别稀有形态的标注或代理信号。",
-                "evidence_refs": ["asset:accepted-1"],
-            }
-        ],
-        "evidence_boundary": {
-            "accepted_evidence_refs": ["asset:accepted-1"],
-            "supported": "已接纳材料只限定了低照度场景。",
-            "inferred": "现有代理目标不足以支持可负责的候选。",
-            "unknown": "补充形态标注后能否形成候选仍未知。",
+        "candidates": None,
+        "recommendation": None,
+        "no_viable": {
+            "summary": "当前没有可冻结为实验承诺的可证伪机制。",
+            "considered": [
+                {
+                    "approach": "跨增强结构一致性",
+                    "why_unviable": "当前 Evidence 没有可识别稀有形态的标注或代理信号。",
+                }
+            ],
+            "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
+            "evidence_refs": ["asset:accepted-1"],
         },
-        "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
-        "why_plan_cannot_proceed": "当前没有可冻结为实验承诺的可证伪机制。",
+        "notes": "",
     }
 
 
@@ -346,7 +342,7 @@ def test_validator_accepts_no_viable_candidate_as_a_real_outcome() -> None:
 def test_complete_idea_set_rejects_materially_duplicate_candidates() -> None:
     outcome = _idea_set()
     duplicate = json.loads(json.dumps(outcome["candidates"][0]))
-    duplicate["candidate_key"] = "identity-only-copy"
+    duplicate["key"] = "identity-only-copy"
     outcome["candidates"].append(duplicate)
 
     with pytest.raises(
@@ -365,7 +361,7 @@ def test_validator_rejects_a_claimed_internal_reviewer_identity() -> None:
 def test_validator_rejects_unaccepted_evidence_refs() -> None:
     outcome = _idea_set()
     candidate = outcome["candidates"][0]  # type: ignore[index]
-    candidate["evidence_boundary"]["accepted_evidence_refs"] = [  # type: ignore[index]
+    candidate["evidence_refs"] = [  # type: ignore[index]
         "asset:not-accepted"
     ]
 
@@ -403,8 +399,13 @@ def test_owner_rejection_requires_a_material_successor_with_exact_lineage() -> N
 
 
 def _provider_idea_message(outcome):
-    return {"outcome": {"kind": outcome["kind"],
-                        "payload": {key: value for key, value in outcome.items() if key != "kind"}}}
+    return {
+        "kind": outcome["kind"],
+        "candidates": outcome.get("candidates"),
+        "recommendation": outcome.get("recommendation"),
+        "no_viable": outcome.get("no_viable"),
+        "notes": outcome.get("notes", ""),
+    }
 
 
 class _SequenceRunner:
@@ -1410,7 +1411,7 @@ def test_production_adapter_runs_packaged_skill_with_canonical_capabilities(
     assert len(runner.calls) == 1
     primary_argv, primary_prompt, primary_schema = runner.calls[0]
     assert "只在最终答复中返回" in primary_prompt
-    assert "均不可行时交回 NoViableCandidate" in primary_prompt
+    assert "NoViableCandidate" in primary_prompt
     assert primary_argv[:2] == ["codex", "exec"]
     assert primary_argv[2:4] == ["--enable", "multi_agent"]
     assert "--ignore-user-config" not in primary_argv
@@ -1455,12 +1456,11 @@ def test_production_adapter_runs_packaged_skill_with_canonical_capabilities(
     assert any("Shared reference root:" in value for value in primary_argv)
     assert primary_prompt.startswith("当前你处于第 1 轮 Cycle（") and "Idea 阶段。" in primary_prompt.splitlines()[0]
     assert "accepted_question=" in primary_prompt
-    assert "context_pack_hash=" + request.context_pack_hash in primary_prompt
+    assert "context_pack_hash=" not in primary_prompt
     assert "不得创建 Question、Plan、Run、receipt" in primary_prompt
-    assert set(primary_schema["properties"]) == {"outcome"}
-    for variant in primary_schema["properties"]["outcome"]["anyOf"]:
-        assert list(variant["properties"]) == ["kind", "payload"]
-        assert "kind" not in variant["properties"]["payload"]["properties"]
+    assert set(primary_schema["properties"]) == {"kind", "candidates", "recommendation", "no_viable", "notes"}
+    assert "question_ref" not in primary_schema["properties"]
+    assert "context_pack_ref" not in primary_schema["properties"]
     _assert_codex_schema_types(primary_schema)
 
 
@@ -2921,4 +2921,4 @@ def test_idea_primary_prompt_avoids_duplicate_role_skill_source_injection(
     primary_prompt = calls[0]
     assert "Role skill source:" not in primary_prompt
     assert "Read references/io-contract.md" not in primary_prompt
-    assert "asset_version_..." in primary_prompt
+    assert "asset_version_*" in primary_prompt or "evidence_refs" in primary_prompt

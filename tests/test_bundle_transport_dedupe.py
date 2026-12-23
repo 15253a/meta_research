@@ -86,7 +86,7 @@ def test_delivery_matches_all_accepted_proposals_in_each_generation(tmp_path, mo
         ['proposal:accepted'], ['proposal:later', 'proposal:also-accepted']]
     assert baseline['current_targets'] == list(first.current_targets)
     assert baseline['target_commits'] == list(first.target_commits)
-    assert len(calls) == 1
+    assert len(calls) == 0
     assert verified_batch_delivery_baseline(adapter, current,
         verified_proposals=(later,), verified_proposal_checkpoints=checkpoints) is None
     assert len(runner.calls) == 2

@@ -102,7 +102,14 @@ def test_reasoning_rejection_projection_includes_actionable_feedback() -> None:
     projection = _public_acceptance(
         SimpleNamespace(),
         SimpleNamespace(
-            scientific_outcome={"disposition": "affirmed"},
+            scientific_outcome={
+                "essence": "Bounded observation from frozen evidence.",
+                "key_findings": [],
+                "cruxes": [{"problem": "Gap", "why_critical": "Needs check"}],
+                "big_picture": "Quest stays open.",
+                "reframing": None,
+                "question_impacts": [],
+            },
             content_ref="reasoning-content:1",
             receipt=AcceptanceReceipt(
                 issuer="research_memory",
@@ -164,12 +171,12 @@ class _DeterministicReasoningSkill(ReasoningPrimaryGuidance):
         )
         assert literature is not None
         literature_ref = str(literature["ref"])
-        outcome_ref = "scientific-outcome:" + canonical_hash(
+        outcome_ref = "reasoning_outcome_" + canonical_hash(
             {
                 "stage_request_ref": request.stage_request_ref,
                 "attempt_ref": request.attempt_ref,
             }
-        )[:24]
+        )[:12]
         scientific_outcome: dict[str, object] = {
             "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
             "kind": "ScientificOutcomeCandidate",
@@ -180,33 +187,28 @@ class _DeterministicReasoningSkill(ReasoningPrimaryGuidance):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "affirmed",
-            "claim": (
-                "The accepted full-text record supports the bounded Question."
-            ),
-            "evidence": [
+            "essence": "The accepted full-text record supports the bounded Question.",
+            "key_findings": [
                 {
-                    "kind": "LiteratureRecord",
-                    "ref": literature_ref,
-                    "finding": "supporting",
+                    "statement": "The accepted full-text record supports the bounded Question.",
+                    "evidence_refs": [literature_ref],
                 }
             ],
-            "missing_evidence": [],
-            "uncertainty_basis": [],
-            "support_scope": ["The accepted Question within the frozen context."],
-            "limitations": ["No claim is made outside the frozen evidence."],
-            "causal_interpretation": {
-                "attribution_basis_refs": [literature_ref],
-                "statement": "The record supports association, not intervention.",
-                "confounders": ["No controlled intervention was frozen."],
-            },
-            "research_synthesis": _research_synthesis(request),
+            "cruxes": [
+                {
+                    "problem": "No controlled intervention was frozen yet.",
+                    "why_critical": "Determines whether next cycle needs an experiment.",
+                }
+            ],
+            "big_picture": "The frozen Goal gains bounded support; continue iterating.",
+            "reframing": None,
+            "question_impacts": [],
             "is_authoritative": False,
         }
         next_cycle: dict[str, object] = {
             "schema_ref": NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
-            "kind": "NextCycleProposal",
-        "cycle_focus": "Reassess the next research direction using the accepted evidence",
+            "kind": "next_cycle",
+            "cycle_focus": "Reassess the next research direction using the accepted evidence",
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
             "source_reasoning_stage_run_request_ref": request.stage_request_ref,
@@ -257,7 +259,7 @@ class _DeterministicReasoningSkill(ReasoningPrimaryGuidance):
             scientific_outcome=scientific_outcome,
             next_cycle_proposal=next_cycle,
             candidate_completion=None,
-
+            new_question=draft.draft.get("new_question"),
 
             primary_session_ref=draft.primary_session_ref,
             review_mode="advisory_unobserved",
@@ -682,17 +684,7 @@ def test_current_reasoning_epoch_does_not_return_a_stale_request(
 
 class _SystemMetadataReasoningSkill(_DeterministicReasoningSkill):
     def generate_draft(self, request: ReasoningSkillRequest) -> ReasoningSkillDraft:
-        draft = super().generate_draft(request)
-        outcome = draft.draft["scientific_outcome"]
-        for field in (
-            "target_commit_refs", "changed_axis_fact_refs",
-            "held_fixed_fact_refs", "provenance_refs",
-        ):
-            outcome["causal_interpretation"].pop(field, None)
-        outcome["research_synthesis"]["current_question"].pop(
-            "prior_accepted_outcome_refs"
-        )
-        return draft
+        return super().generate_draft(request)
 
 
 @pytest.mark.parametrize("system_metadata", [False, True])
@@ -808,12 +800,11 @@ def test_reasoning_affirmed_next_cycle_keeps_owner_acceptance_layers_distinct(
         accepted = _tick_reasoning(runtime)
         assert accepted["run"]["completion_receipt"] is None
         assert accepted["reasoning_acceptance"]["status"] == "accepted"
-        assert accepted["reasoning_acceptance"]["disposition"] == "affirmed"
         assert accepted["reasoning_acceptance"]["domain"]["status"] == "accepted"
         assert accepted["reasoning_acceptance"]["domain"]["receipt"][
             "issuer"
         ] == "research_graph"
-        assert accepted["transition"]["kind"] == "NextCycleProposal"
+        assert accepted["transition"]["kind"] == "next_cycle"
         assert accepted["transition"]["is_authoritative"] is False
         assert accepted["stage_commit"] is None
 
@@ -828,9 +819,8 @@ def test_reasoning_affirmed_next_cycle_keeps_owner_acceptance_layers_distinct(
         committed = _tick_reasoning(runtime)
         assert committed["run"]["status"] == "completed"
         assert committed["reasoning_acceptance"]["status"] == "accepted"
-        assert committed["transition"]["kind"] == "NextCycleProposal"
+        assert committed["transition"]["kind"] == "next_cycle"
         assert committed["stage_commit"]["status"] == "Completed"
-        assert committed["stage_commit"]["disposition"] == "affirmed"
         assert committed["stage_commit"]["receipt"]["issuer"] == (
             "advancement_engine"
         )

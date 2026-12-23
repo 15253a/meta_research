@@ -151,7 +151,6 @@ CODEX_ROOT_FEATURE_INVENTORY_NAMES = (
 _RESEARCH_GRAPH_READ_OPERATION_IDS: tuple[str, ...] = (
     "research_graph.questions.page",
     "research_graph.question_history.read",
-    "research_graph.question_relations.read",
     "research_graph.baselines.page",
     "research_graph.baselines.read",
     "research_graph.target_formal_results.read",
@@ -209,7 +208,6 @@ _STAGE_BASE_OPERATION_IDS: tuple[str, ...] = (
 _UPSTREAM_STAGE_OPERATION_IDS: tuple[str, ...] = (
     *_STAGE_BASE_OPERATION_IDS,
     "research_memory.stage_context.read",
-    "research_graph.question_relations.record",
     *_RESEARCH_GRAPH_WRITE_OPERATION_IDS,
 )
 

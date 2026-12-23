@@ -187,11 +187,9 @@ def _runtime_idea_outcome(request) -> dict[str, object]:
     assert isinstance(candidates, list)
     candidate = candidates[0]
     assert isinstance(candidate, dict)
-    evidence_boundary = candidate["evidence_boundary"]
-    assert isinstance(evidence_boundary, dict)
     accepted_evidence_refs = request.context_pack.get("accepted_evidence_refs")
     assert isinstance(accepted_evidence_refs, list)
-    evidence_boundary["accepted_evidence_refs"] = list(accepted_evidence_refs)
+    candidate["evidence_refs"] = list(accepted_evidence_refs)
     return outcome
 
 
@@ -982,9 +980,9 @@ def test_reasoning_post_result_contract_failure_creates_successor(
         assert successor["blocker"] is None
         assert successor["completion_rejection"]["reason"] == {
             "code": "reasoning_local_result_contract_invalid",
-            "detail": "scientific_outcome_research_synthesis_invalid",
+            "detail": "reasoning_skill_output_binding_mismatch",
         }
-        assert "scientific_outcome_research_synthesis_invalid" in " ".join(
+        assert "reasoning_skill_output_binding_mismatch" in " ".join(
             successor["completion_rejection"]["feedback"]
         )
         assert provider.review_calls == 1
@@ -1463,7 +1461,12 @@ def test_plan_production_adapter_missing_review_trace_accepts_result(
             job_ref=run.primary_invocation.operation_ref,
         )
         document = _DeterministicPlanSkill(no_gap=False)._document(skill_request)
-        outputs.append({"plan": document})
+        outputs.append(
+            {
+                key: document[key]
+                for key in ("rationale", "obligations", "work_briefs")
+            }
+        )
 
         assert runtime.plan_stage.process_once()
         assert runtime.plan_stage.process_once(), runtime.plan_stage.transient_error
@@ -1566,7 +1569,7 @@ def test_bundle_production_adapter_persists_primary_without_second_review_turn(
             "bundle_dispatch_target_not_in_frontier",
             2,
         ),
-        ("target-batch", "codex_bundle_target_batch_invalid", 3),
+        ("target-batch", "codex_bundle_target_batch_invalid", 2),
     ],
 )
 def test_bundle_rolling_invalid_result_retains_terminal_proof_for_correction(
@@ -1610,6 +1613,8 @@ def test_bundle_rolling_invalid_result_retains_terminal_proof_for_correction(
             job_ref=run.primary_invocation.operation_ref,
         )
         target_plan = _DeterministicBundleSkill()._target_plan(skill_request)
+        if rolling_operation.startswith("dispatch"):
+            target_plan["initial_strategy_update"]["candidates"][0]["risk_class"] = "high"
         yield {"target_plan": target_plan}
         if rolling_operation.startswith("dispatch"):
             if rolling_operation == "dispatch-contract":
@@ -1621,18 +1626,6 @@ def test_bundle_rolling_invalid_result_retains_terminal_proof_for_correction(
             else:
                 yield {"action": "dispatch"}
             return
-        graph = runtime.bundle_stage.query_current()["target_graph"]
-        frontier = graph["frontier"]
-        assert frontier
-        yield {
-            "action": "dispatch",
-            "selected_target_refs": [
-                frontier[-1]
-                if isinstance(frontier[-1], str)
-                else frontier[-1]["target_ref"]
-            ],
-            "rationale": "Dispatch the current accepted frontier target.",
-        }
         yield {"strategy_update": {}}
 
     runner = _BundleSequenceRunner(provider_outputs())  # type: ignore[arg-type]
@@ -1744,23 +1737,28 @@ def test_reasoning_production_adapter_missing_review_trace_accepts_result(
             job_ref=run.primary_invocation.operation_ref,
         )
         draft = _DeterministicReasoningSkill().generate_draft(skill_request).draft
-        snap = skill_request.research_time_snapshot or {}
-        if skill_request.research_time_budget_revision not in (None, "unknown"):
-            draft["next_cycle_proposal"]["research_time_basis"] = {
-                "schema_ref": "meta-research/research-time-basis/v1",
-                "quest_ref": skill_request.quest_ref,
-                "budget_revision": skill_request.research_time_budget_revision,
-                "observed_at": snap.get("observed_at", 1_735_000_000.0),
-                "status": snap.get("status", "running"),
-                "accuracy": snap.get("accuracy", "exact"),
-                "used_seconds": snap.get("used_seconds", 0.0),
-                "remaining_seconds": snap.get("remaining_seconds", 600.0),
-                "overrun_seconds": snap.get("overrun_seconds"),
-                "unknown_intervals": list(snap.get("unknown_intervals") or []),
-                "decision": "continue",
-                "decision_rationale": "The remaining budget supports the next bounded comparison.",
+        sci = draft["scientific_outcome"]
+        nxt = draft["next_cycle_proposal"]
+        outputs.append(
+            {
+                "outcome": {
+                    "essence": sci["essence"],
+                    "key_findings": sci["key_findings"],
+                    "cruxes": sci["cruxes"],
+                    "big_picture": sci["big_picture"],
+                    "reframing": sci["reframing"],
+                    "question_impacts": sci["question_impacts"],
+                },
+                "new_question": None,
+                "transition": {
+                    "kind": "next_cycle",
+                    "cycle_focus": nxt["cycle_focus"],
+                    "entry_stage": nxt["entry_stage"],
+                    "target_question_ref": nxt["target_question_ref"],
+                    "reuse_idea_set_ref": None,
+                },
             }
-        outputs.append(draft)
+        )
 
         assert runtime.reasoning_stage.process_once()
         assert runtime.reasoning_stage.process_once(), runtime.reasoning_stage.transient_error
@@ -1824,23 +1822,28 @@ def test_reasoning_missing_semantic_trace_is_diagnostic(
             job_ref=run.primary_invocation.operation_ref,
         )
         draft = _DeterministicReasoningSkill().generate_draft(skill_request).draft
-        snap = skill_request.research_time_snapshot or {}
-        if skill_request.research_time_budget_revision not in (None, "unknown"):
-            draft["next_cycle_proposal"]["research_time_basis"] = {
-                "schema_ref": "meta-research/research-time-basis/v1",
-                "quest_ref": skill_request.quest_ref,
-                "budget_revision": skill_request.research_time_budget_revision,
-                "observed_at": snap.get("observed_at", 1_735_000_000.0),
-                "status": snap.get("status", "running"),
-                "accuracy": snap.get("accuracy", "exact"),
-                "used_seconds": snap.get("used_seconds", 0.0),
-                "remaining_seconds": snap.get("remaining_seconds", 600.0),
-                "overrun_seconds": snap.get("overrun_seconds"),
-                "unknown_intervals": list(snap.get("unknown_intervals") or []),
-                "decision": "continue",
-                "decision_rationale": "The remaining budget supports the next bounded comparison.",
+        sci = draft["scientific_outcome"]
+        nxt = draft["next_cycle_proposal"]
+        outputs.append(
+            {
+                "outcome": {
+                    "essence": sci["essence"],
+                    "key_findings": sci["key_findings"],
+                    "cruxes": sci["cruxes"],
+                    "big_picture": sci["big_picture"],
+                    "reframing": sci["reframing"],
+                    "question_impacts": sci["question_impacts"],
+                },
+                "new_question": None,
+                "transition": {
+                    "kind": "next_cycle",
+                    "cycle_focus": nxt["cycle_focus"],
+                    "entry_stage": nxt["entry_stage"],
+                    "target_question_ref": nxt["target_question_ref"],
+                    "reuse_idea_set_ref": None,
+                },
             }
-        outputs.append(draft)
+        )
         if phase == "review":
             assert runtime.reasoning_stage.process_once()
 
@@ -1991,25 +1994,20 @@ def test_resume_after_production_ceiling_uses_a_new_physical_operation(
         "context_pack_ref = value('context_pack_ref=')\n"
         "outcome = {\n"
         "    'kind': 'IdeaSet',\n"
-        "    'question_ref': question_ref,\n"
-        "    'context_pack_ref': context_pack_ref,\n"
         "    'candidates': [{\n"
-        "        'candidate_key': 'resumed-operation',\n"
+        "        'key': 'resumed-operation',\n"
         "        'direction': '以跨增强拓扑一致性约束自监督去噪。',\n"
         "        'rationale': '新物理操作可从永久封存的旧 ceiling 后继续。',\n"
-        "        'evidence_boundary': {\n"
-        "            'accepted_evidence_refs': [],\n"
-        "            'supported': 'Question 固定了低照度形态保真范围。',\n"
-        "            'inferred': '拓扑一致性可能提高稀有结构保真。',\n"
-        "            'unknown': '跨设备稳健性仍未知。',\n"
-        "        },\n"
+        "        'unknowns': '跨设备稳健性仍未知。',\n"
+        "        'evidence_refs': [],\n"
         "    }],\n"
         "    'recommendation': None,\n"
+        "    'no_viable': None,\n"
+        "    'notes': '',\n"
         "}\n"
         "args = sys.argv[1:]\n"
         "result_path = Path(args[args.index('--output-last-message') + 1])\n"
-        "tag = outcome.pop('kind')\n"
-        "result_path.write_text(json.dumps({'outcome': {'kind': tag, 'payload': outcome}}), encoding='utf-8')\n"
+        "result_path.write_text(json.dumps(outcome), encoding='utf-8')\n"
         "print(json.dumps({'type': 'thread.started', "
         "'thread_id': 'resumed-primary'}))\n",
         encoding="utf-8",

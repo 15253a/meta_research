@@ -133,9 +133,9 @@ def test_failed_target_consumes_reboot_local_closure_without_settling_effects(tm
         protection.acquire(external)
         monkeypatch.setattr(runtime.harnesses, "_finish_runtime_effect", lambda *args, **kwargs: pytest.fail("local closure cannot finish effects"))
         runtime.target_root_lifecycle.request_cancel(handle.target_ref, reason="stop unknown original work")
-        assert runtime.target_run_runtime.process_once(handle.target_ref) is True
-        failed = runtime.target_root_lifecycle.query(handle.target_ref)
-        assert failed.status == "failed" and failed.cancelled_at is None
+        assert runtime.target_run_runtime.process_once(handle.target_ref) is False
+        lifecycle = runtime.target_root_lifecycle.query(handle.target_ref)
+        assert lifecycle.status == "running" and lifecycle.cancel_ref is not None and lifecycle.cancelled_at is None
         original = owner.latest_operation(handle.target_run_ref)
         assert original.status == "unknown_outcome"
         profile = owner.query_profile(handle.target_run_ref)
@@ -154,7 +154,7 @@ def test_failed_target_consumes_reboot_local_closure_without_settling_effects(tm
         assert runtime.target_run_runtime.process_once(handle.target_ref) is False
         assert read_transport_envelope(directory / "supervisor-recovery.json", key)["outcome"] == "unknown"
         status = runtime.target_run_runtime.query_status(handle.target_ref)
-        assert (status.phase, status.pending_code) == ("failed", "provider_terminal_proof_missing")
+        assert (status.phase, status.pending_code) == ("cancel_pending", "provider_terminal_proof_missing")
         assert owner.latest_operation(handle.target_run_ref) == original
         assert owner.query_run_by_ref(handle.target_run_ref).status == run.status
         assert owner.query_profile(handle.target_run_ref)["terminal_proof_diagnostic"] == {
@@ -167,15 +167,15 @@ def test_failed_target_consumes_reboot_local_closure_without_settling_effects(tm
                 "WHERE responsibility_ref IN (:provider,:external)"), {"provider": provider.responsibility_ref, "external": external.responsibility_ref}).all())
             assert effects[provider.responsibility_ref] != "finished"
             assert effects[external.responsibility_ref] != "finished"
-            cycle = connection.execute(text("SELECT s.cycle_ref FROM ar_stage_runs s JOIN ar_bundle_inbox_entries e "
-                "ON e.run_ref=s.run_ref JOIN ar_target_work_notices n ON n.notice_ref=e.notice_ref "
-                "WHERE n.target_ref=:ref"), {"ref": handle.target_ref}).scalar_one()
+            cycle = connection.execute(text("SELECT s.cycle_ref FROM ar_stage_runs s JOIN ar_target_launches l "
+                "ON l.stage_request_ref=s.request_ref "
+                "WHERE l.target_ref=:ref"), {"ref": handle.target_ref}).scalar_one()
             assert cycle in _cycle_dependencies(connection, (cycle,))
         assert runtime.target_run_runtime.process_once(handle.target_ref) is False
         with runtime._database.read() as connection:
             after = connection.execute(text("SELECT * FROM ar_harness_runs WHERE run_ref=:ref"), {"ref": handle.target_run_ref}).mappings().one()
             assert dict(after) == dict(before)
-        assert runtime.target_root_lifecycle.query(handle.target_ref) == failed
+        assert runtime.target_root_lifecycle.query(handle.target_ref) == lifecycle
         assert not (directory / "supervisor-exit.json").exists()
     finally:
         runtime.close()

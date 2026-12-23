@@ -198,101 +198,103 @@ class ContentSelectionReader:
                 source=parents[binding.version_ref])[0])
         return tuple(descriptions)
 
-    def read_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
-        from meta_research.owners.research_asset_content import AssetContentPageReader
-        from meta_research.owners.research_memory import _asset_entry_sources
-        from meta_research.research_pagination import (
-            DEFAULT_LIST_PAGE_LIMIT,
-            MAX_LIST_PAGE_LIMIT,
-            canonical_reader,
-            page_envelope,
+    def read_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None, source_ref=None):
+        from meta_research.owners.research_asset_content import (
+            AssetContentPageReader,
+            _directory_set,
+            validate_single_file_entry_path,
         )
+        from meta_research.resource_selections import content_selection_ref
+
         if type(offset) is not int or offset < 0 or (
             limit is not None and (type(limit) is not int or not 1 <= limit <= 65536)
         ):
             raise OwnerConflict("content_page_invalid")
         description, source = self._source(binding, path)
-        _parent_desc, row, custodies, manifest = source
-        entry_path = selection_path(entry_path)
-        common = {"source_ref": binding.version_ref, "version_ref": binding.version_ref,
-                  "asset_ref": binding.asset_ref, "asset_binding": binding.as_dict(),
-                  "selection": ContentSelection(binding, path).as_dict(),
-                  "content_hash": binding.content_hash, "manifest_hash": binding.manifest_hash,
-                  "selected_hash": description.selected_hash}
-        if description.kind == "directory" and (entry_path is None or entry_path in description.directories):
-            listing = description if entry_path is None else selection_tree(
-                description.kind, description.entries, description.directories, entry_path)
-            manifest_by_path = {item["path"]: item for item in manifest["entries"]}
-            raw_members = sorted(
-                [{"kind": "directory", "path": join_logical_relative_path(entry_path, directory).as_posix(),
-                  "size": None, "parent_path": join_logical_relative_path(path, join_logical_relative_path(entry_path, directory)).as_posix()}
-                 for directory in listing.directories]
-                + [{"kind": "file", "path": join_logical_relative_path(entry_path, entry.path).as_posix(),
-                    "size": entry.size, "parent_path": join_logical_relative_path(path, join_logical_relative_path(entry_path, entry.path)).as_posix()}
-                   for entry in listing.entries],
-                key=lambda entry: entry["path"],
-            )
-            if offset > len(raw_members):
-                raise OwnerConflict("content_offset_invalid")
-            count = DEFAULT_LIST_PAGE_LIMIT if limit is None else min(limit, MAX_LIST_PAGE_LIMIT)
-            dir_entries = []
-            for member in raw_members[offset:offset + count]:
-                acc = None
-                if member["kind"] == "file":
-                    manifest_entry = manifest_by_path.get(member["parent_path"])
-                    if manifest_entry is not None:
-                        acc = next(
-                            (
-                                str(candidate)
-                                for candidate in _asset_entry_sources(
-                                    self._verifier._object_store, row, custodies, manifest, manifest_entry
-                                )
-                                if candidate.exists()
-                            ),
-                            None,
-                        )
-                dir_entries.append({
-                    "kind": member["kind"],
-                    "path": member["path"],
-                    "size": member["size"],
-                    "access_path": acc,
-                    "reader": canonical_reader(
-                        "research_memory.content.read",
-                        {
-                            "source_ref": binding.version_ref,
-                            "version_ref": binding.version_ref,
-                            "selection_path": path,
-                            "entry_path": member["path"],
-                        },
-                    ),
-                })
-            next_offset = offset + len(dir_entries) if dir_entries and offset + len(dir_entries) < len(raw_members) else None
-            return page_envelope(
-                items=dir_entries,
-                entries=dir_entries,
-                total=len(raw_members),
-                offset=offset,
-                limit=count,
-                next_offset=next_offset,
-                kind="directory",
-                entry_path=entry_path,
-                directories=[member["path"] for member in raw_members[offset:offset + count] if member["kind"] == "directory"],
-                offset_unit="entries",
-                **common,
-            )
-        if description.kind == "file":
-            if entry_path is not None:
+        parent_desc, row, custodies, manifest = source
+        selection = ContentSelection(binding, path)
+        sel_ref = content_selection_ref(selection)
+        effective_source_ref = source_ref or binding.version_ref
+        reader = AssetContentPageReader(
+            self._verifier._object_store,
+            self._verifier,
+            content_views=getattr(self._verifier, "_content_views", None),
+        )
+        selection_meta = {
+            "selection_ref": sel_ref,
+            "selection_path": path,
+            "selection": {"version_ref": binding.version_ref, "path": path},
+        }
+        if description.kind == "directory":
+            if entry_path is not None and type(entry_path) is not str:
                 raise OwnerConflict("content_entry_invalid")
-            entry = description.entries[0]
-            parent_path = path
-        else:
-            entry = next((entry for entry in description.entries if entry.path == entry_path), None)
-            if entry is None:
+            dir_set = _directory_set(description.entries, description.directories)
+            if entry_path is None or entry_path in dir_set:
+                page = reader._build_single_layer_directory_page(
+                    row=row,
+                    custodies=custodies,
+                    manifest=manifest,
+                    scope_entries=description.entries,
+                    scope_directories=description.directories,
+                    source_ref=effective_source_ref,
+                    version_ref=binding.version_ref,
+                    view_base_ref=sel_ref,
+                    selection_path=path,
+                    include_selection_path_in_reader=True,
+                    entry_path=entry_path,
+                    offset=offset,
+                    limit=limit,
+                )
+                return {**page, **selection_meta}
+            matched = next((item for item in description.entries if item.path == entry_path), None)
+            if matched is None:
                 raise OwnerConflict("content_entry_invalid")
             parent_path = join_logical_relative_path(path, entry_path).as_posix()
-        result = AssetContentPageReader(self._verifier._object_store, self._verifier)._read_verified_page(
-            binding.version_ref, source, entry_path=parent_path, offset=offset, limit=limit)
-        return {**result, **common, "kind": "file", "entry_path": entry_path}
+            manifest_by_path = {str(item["path"]): item for item in manifest["entries"]}
+            parent_entry = manifest_by_path.get(parent_path)
+            if parent_entry is None:
+                raise OwnerConflict("content_entry_invalid")
+            page = reader._read_file_page(
+                row=row,
+                custodies=custodies,
+                manifest=manifest,
+                entry=parent_entry,
+                is_single_file_asset=False,
+                source_ref=effective_source_ref,
+                version_ref=binding.version_ref,
+                view_base_ref=sel_ref,
+                file_view_entry_key=entry_path,
+                response_entry_path=entry_path,
+                offset=offset,
+                limit=limit,
+            )
+            return {**page, **selection_meta}
+
+        # Single-file selection: accept None or logical filename; reject others as input.invalid.
+        logical_name = description.entries[0].path
+        validate_single_file_entry_path(logical_name, entry_path)
+        if parent_desc.kind == "file":
+            parent_entry = manifest["entries"][0]
+        else:
+            manifest_by_path = {str(item["path"]): item for item in manifest["entries"]}
+            parent_entry = manifest_by_path.get(path)
+            if parent_entry is None:
+                raise OwnerConflict("content_entry_invalid")
+        page = reader._read_file_page(
+            row=row,
+            custodies=custodies,
+            manifest=manifest,
+            entry=parent_entry,
+            is_single_file_asset=(parent_desc.kind == "file"),
+            source_ref=effective_source_ref,
+            version_ref=binding.version_ref,
+            view_base_ref=sel_ref,
+            file_view_entry_key=None,
+            response_entry_path=entry_path,
+            offset=offset,
+            limit=limit,
+        )
+        return {**page, **selection_meta}
 
     def export(self, binding, path, destination):
         from meta_research.owners.research_memory import ExportedAsset, _export_asset_entry

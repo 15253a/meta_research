@@ -41,8 +41,9 @@ def test_primary_may_explicitly_select_an_existing_cross_baseline_variant(tmp_pa
                 {'method':'count'},
                 accepted_at=2.0)
         path=workspace/'outputs/result.json'; doc=json.loads(path.read_text())
-        doc['formal_runs']=[{'run_key':'selected','variant_ref':variant,
-            'evaluations':[{'attempt_key':'actual','metrics':doc['metrics']}] if evaluated else []}]
+        metrics=doc['runs'][0]['evaluations'][0]['metrics']
+        doc['runs']=[{'run_key':'selected','status':'executed','summary':'selected variant','variant_ref':variant,
+            'evaluations':[{'status':'executed','metrics':metrics}] if evaluated else []}]
         path.write_text(canonical_json(doc))
         accepted,_ = _accept(runtime,lifecycle,memory,handle,evidence)
         fact, = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
@@ -56,8 +57,9 @@ def test_primary_may_explicitly_select_an_existing_cross_baseline_variant(tmp_pa
             baselines.extend(page['items'])
         assert {initial_baseline, baseline} <= {item['baseline_ref'] for item in baselines}
         assert len(baselines)>=2
-        selected=graph.query_baseline_variants(baseline,quest_ref=quest,variant_ref=variant)['items'][0]
-        assert selected['recipe'] and any(run['variant_run_ref']==fact['variant_run_ref'] for run in selected['runs'])
+        selected=graph.query_baseline_relations(baseline,section='variants',quest_ref=quest,variant_ref=variant)['items'][0]
+        selected_runs=graph.query_baseline_relations(baseline,section='runs',quest_ref=quest,variant_ref=variant)['items']
+        assert selected['recipe'] and any(run['variant_run_ref']==fact['variant_run_ref'] for run in selected_runs)
         assert graph.query_formal_result_by_ref(fact['variant_run_ref'],quest_ref=quest)['items'][0]['variant_run']['variant_ref']==variant
         if evaluated:
             assert fact['evaluation_attempt']['evaluation_ref'] != initial_evaluation
@@ -114,7 +116,7 @@ def test_explicit_variant_from_another_quest_is_rejected(tmp_path):
         assert graph.query_baseline(baseline,quest_ref=current) is None
         assert baseline not in {item['baseline_ref'] for item in graph.query_baselines(quest_ref=current)['items']}
         path=workspace/'outputs/result.json';doc=json.loads(path.read_text())
-        doc['formal_runs']=[{'run_key':'foreign','variant_ref':variant,'evaluations':[]}]
+        doc['runs']=[{'run_key':'foreign','status':'executed','summary':'foreign variant','variant_ref':variant,'evaluations':[]}]
         path.write_text(canonical_json(doc))
         from meta_research.target_run_finalizer import TargetRootOwnerRejection
         outcome, _ = _accept(runtime, lifecycle, memory, handle, evidence)

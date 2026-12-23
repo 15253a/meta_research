@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { observedTargetRetry, selectTarget, targetIsExecuting, targetResearchFacts } from "../src/targetResearchFacts.ts";
+import { mergeOverviewTimelineTargets, observedTargetRetry, selectTarget, targetIsExecuting, targetResearchFacts } from "../src/targetResearchFacts.ts";
 
 const target = { target_ref: "target:1", target_key: "trial", target_run_ref: "work:1", spec_hash: "hash:1", dependency_refs: [], status: "committed" };
-const commit = (measurement, disposition = "uncertain") => ({ target_ref: "target:1", target_run_ref: "work:1", target_spec_hash: "hash:1", commit_ref: "commit:1", result_disposition: disposition,
+const commit = (measurement) => ({ target_ref: "target:1", target_run_ref: "work:1", target_spec_hash: "hash:1", commit_ref: "commit:1",
   closure: { root_measurement: measurement, research_notes: [{ version_ref: "note:v1" }] } });
 
 test("accepted work without an overall classification retains evaluation, missing metrics and exact sources", () => {
@@ -11,9 +11,8 @@ test("accepted work without an overall classification retains evaluation, missin
     metrics: { observed_loss: 0.25, validation_accuracy: null },
     formal_entities: [{ variant_run_ref: "run:1", evaluation_attempt_ref: null }],
     result_asset: { asset_ref: "observations", version_ref: "observations:v2" } };
-  const unclassified = commit(measurement);
-  delete unclassified.result_disposition;
-  for (const accepted of [unclassified, { ...unclassified, result_disposition: null }]) {
+  const accepted = commit(measurement);
+  {
     const facts = targetResearchFacts(target, accepted);
     assert.equal(facts.summary, "研究记录已接纳");
     assert.equal(facts.result, null);
@@ -50,13 +49,13 @@ test("snapshot scientific numbers are never presented as exact technical source 
   assert.ok(facts.readableAssets.some(asset => asset.versionRef === "result:v1"));
 });
 
-test("accepted run-only work keeps its evaluation pending and its negative finding out of technical failure", () => {
-  const facts = targetResearchFacts(target, commit({ execution_status: "executed", evaluation_status: "pending", formal_entities: [{ variant_run_ref: "run:1", evaluation_attempt_ref: null }] }, "negative"));
+test("accepted run-only work keeps its evaluation pending and out of technical failure", () => {
+  const facts = targetResearchFacts(target, commit({ execution_status: "executed", evaluation_status: "pending", formal_entities: [{ variant_run_ref: "run:1", evaluation_attempt_ref: null }] }));
   assert.equal(facts.pendingEvaluation, true);
   assert.equal(facts.technicalFailure, false);
   assert.deepEqual(facts.runRefs, ["run:1"]);
   assert.deepEqual(facts.attemptRefs, []);
-  assert.match(facts.summary, /已接纳.*负面/);
+  assert.equal(facts.summary, "研究记录已接纳");
   assert.match(facts.facts.find(item => item.label === "评价").text, /评价待办/);
 });
 
@@ -67,7 +66,7 @@ test("mixed work retains pending evaluation even when another execution has an a
   assert.match(facts.facts.find(item => item.label === "评价").text, /部分已评价/);
 });
 
-test("failed evaluation is displayed separately from the accepted uncertain research record and runs are counted once", () => {
+test("failed evaluation is displayed separately from the accepted research record and runs are counted once", () => {
   const facts = targetResearchFacts(target, commit({ formal_entities: [
     { variant_run_ref: "run:1", evaluation_attempt_ref: "eval:1", evaluation_status: "completed" },
     { variant_run_ref: "run:1", evaluation_attempt_ref: "eval:2", evaluation_status: "failed", metric_result_ref: null },
@@ -76,7 +75,7 @@ test("failed evaluation is displayed separately from the accepted uncertain rese
   assert.equal(facts.failedAttempts, 1);
   assert.equal(facts.technicalFailure, false);
   assert.match(facts.facts.find(item => item.label === "评价").text, /1 项评价执行失败.*重试/);
-  assert.match(facts.summary, /已接纳.*不确定/);
+  assert.equal(facts.summary, "研究记录已接纳");
 });
 
 test("a Target process and empty metrics cannot fabricate an actual method execution or evaluation", () => {
@@ -209,3 +208,28 @@ test("default execution requires the exact current root and foreground scope, in
   }
   for (const status of ["completed", "stopped", "pending", "failed", "unavailable"]) assert.equal(targetIsExecuting({ ...liveTarget, current_execution: { ...execution, status } }, exactRoots, retryStatus.foreground), false);
 });
+
+test("r9 #09: cancelled overview target carrying blocker details stays cancelled instead of blocked", () => {
+  const entries = mergeOverviewTimelineTargets({
+    cycleRef: "cycle:1",
+    questionRef: "question:1",
+    paused: false,
+    overviewTargets: [
+      {
+        target_ref: "target:cancel1",
+        target_key: "cancelled-high-risk",
+        status: "cancelled",
+        blocker: { code: "authorization_declined", summary_zh: "人类拒绝高风险执行" },
+      },
+    ],
+    liveGraphTargets: [],
+    liveCommits: [],
+    sessions: [],
+    recordedNodes: [],
+  });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].status, "已取消");
+  assert.equal(entries[0].blocked, false);
+  assert.equal(entries[0].executing, false);
+});
+

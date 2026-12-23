@@ -622,7 +622,7 @@ class PublicProjection:
                                 "quest_ref": question.quest_ref,
                                 "parent_question_ref": question.parent_question_ref,
                                 "title": content.get("title"),
-                                "unknown_statement": content.get("unknown_statement"),
+                                "objective": content.get("objective"),
                                 "content_ref": question.content_ref,
                                 "content_hash": question.content_hash,
                                 "schema_ref": question.schema_ref,
@@ -824,7 +824,7 @@ class PublicProjection:
             summarize_health_alerts,
         )
         submission_revision = None
-        db = getattr(self._feed, "_database", None) or getattr(self._owners.get("research_graph"), "_database", None)
+        db = getattr(self._feed, "_database", None) or getattr(self._research_graph, "_database", None)
         if db is not None and isinstance(current_foreground, dict):
             try:
                 with db.read() as conn:
@@ -1108,9 +1108,10 @@ def _query_foreground_question(
     }
     for field in (
         "title",
-        "unknown_statement",
-        "answer_shape",
-        "applicability_scope",
+        "objective",
+        "completion_criteria",
+        "background",
+        "scope_and_constraints",
     ):
         value = content.get(field)
         if isinstance(value, str):
@@ -1229,7 +1230,7 @@ def _furthest_accepted_stage_result(
                 "result_ref": result_ref,
             }
             disposition = result.get("disposition")
-            if isinstance(disposition, str):
+            if stage.lower() != "reasoning" and isinstance(disposition, str):
                 summary["disposition"] = disposition
             return summary
     return None
@@ -1272,8 +1273,6 @@ def _committed_stage_result(
     closure = commit.closure or {}
     if stage == "bundle" and isinstance(closure.get("bundle_report"), dict):
         result["disposition"] = closure["bundle_report"].get("disposition")
-    elif stage == "reasoning":
-        result["disposition"] = closure.get("scientific_disposition")
     return result
 
 

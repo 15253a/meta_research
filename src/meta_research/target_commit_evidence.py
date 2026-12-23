@@ -83,8 +83,6 @@ def target_commit_evidence_provenance(
         "provenance_closure_refs": list(target_commit_evidence_closure_refs(commit)),
         "capabilities": list(_evidence_capabilities(commit)),
         "target_commit_closure_hash": commit.closure_hash,
-        **({"result_disposition": commit.result_disposition}
-           if commit.result_disposition is not None else {}),
     }
 
 
@@ -134,8 +132,6 @@ def target_commit_evidence_document(
         "evaluation_attempt_ref": commit.evaluation_attempt_ref,
         "target_spec_hash": commit.target_spec_hash,
         "target_commit_closure_hash": commit.closure_hash,
-        **({"result_disposition": commit.result_disposition}
-           if commit.result_disposition is not None else {}),
         "metric_result": _target_commit_metric_document(commit),
         "result_content": commit.closure["result_content"],
         "target_commit_receipt": commit.receipt.as_public_dict(),
@@ -278,12 +274,11 @@ def verify_plan_evidence_catalog_current_in_transaction(
                 AND p.plan_document_hash = d.plan_document_hash
             JOIN rg_question_lifecycle shared ON shared.question_ref = d.question_ref
                 AND shared.quest_ref = d.quest_ref
-            JOIN json_each(p.plan_document_json, '$.source_bindings.selected_evidence_bindings') adopted
+            JOIN json_each(p.plan_document_json, '$.selected_evidence_bindings') adopted
             WHERE d.quest_ref = g.quest_ref AND d.decision = 'accepted'
                 AND shared.status = 'active'
-                AND json_extract(adopted.value, '$.source_kind') = 'TargetCommit'
-                AND json_extract(adopted.value, '$.source_binding.asset_version_ref') = r.version_ref
-                AND json_extract(adopted.value, '$.source_binding.target_commit_root_ref') = c.commit_ref
+                AND json_extract(adopted.value, '$.entity_kind') = 'target_commit'
+                AND json_extract(adopted.value, '$.canonical_ref') = c.commit_ref
         ))"""
     for offset in range(0, len(target_bindings), 256):
         batch = target_bindings[offset : offset + 256]
@@ -537,8 +532,6 @@ class TargetCommitEvidenceCatalog(TargetCommitEvidenceAuthority):
                                 compact=True,
                             ),
                         ),
-                        **({"result_disposition": commit.result_disposition}
-                           if commit.result_disposition is not None else {}),
                         "exact_content_reader": "research_memory.content.read",
                     }
         catalog = tuple(

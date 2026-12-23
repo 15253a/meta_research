@@ -166,7 +166,7 @@ def test_current_target_reads_own_saved_note_through_real_mcp_without_stage_cont
             target_ref=handle.target_ref, research_note_directory=tmp_path / "reading")
         assert note["version_ref"] in {item["version_ref"] for item in reading["research_notes"]}
         assert "context_pack_ref" not in reading["research_notes_reader"]
-        assert reading["research_notes_reader"]["operation"] == "research_memory.research_notes.read"
+        assert reading["research_notes_reader"]["operation_id"] == "research_memory.research_notes.read"
     finally:
         runtime.close()
 

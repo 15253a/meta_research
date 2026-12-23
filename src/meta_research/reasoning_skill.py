@@ -40,6 +40,7 @@ from meta_research.idea_skill import (
     _file_sha256,
     _shared_codex_adapter_source_hash,
 )
+from meta_research.errors import ContractViolation
 from meta_research.owners.agent_runtime import ReasoningRuntimeBinding
 from meta_research.owners.common import canonical_hash, canonical_json
 from meta_research.plan_skill import CodexPlanSkillAdapter
@@ -64,22 +65,30 @@ from meta_research.root_capabilities import (
     root_operation_catalog,
 )
 from meta_research.reasoning_contract import (
+    ACQUISITION_MODES,
     AUTONOMOUS_QUESTION_SCOPE_SCHEMA_REF,
     CANDIDATE_COMPLETION_SCHEMA_REF,
+    FORMAL_QUESTION_FIELDS,
+    MAX_CRUXES,
+    MAX_DELIVERABLES,
+    NEW_QUESTION_ENTRY_STAGES,
+    NEW_QUESTION_PLACEHOLDER,
     NEXT_CYCLE_PROPOSAL_SCHEMA_REF,
     REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF,
     REASONING_REVIEW_SCHEMA_REF,
     REASONING_AUTHORITATIVE_RESEARCH_CONTEXT_SCHEMA_REF,
     REASONING_STAGE_OUTPUT_SCHEMA_REF,
     REASONING_SUCCESSOR_ENTRY_STAGES,
+    REQUIRED_FORMAL_QUESTION_FIELDS,
     SCIENTIFIC_OUTCOME_SCHEMA_REF,
     VALID_CITATION_KINDS,
+    EvidenceRefResolver,
     ReasoningContractError,
     assemble_reasoning_authoritative_metadata,
-    bind_autonomous_checkpoint_outcome_ref,
     completion_milestone_basis_refs,
     material_reasoning_outcome_hash,
     plan_evidence_reuse_leaves,
+    validate_deepfetch_decision_wire,
     validate_frozen_research_context,
     validate_reasoning_autonomous_checkpoint,
     validate_new_reasoning_successor_entry,
@@ -253,6 +262,8 @@ class ReasoningSkillRequest:
     rg_overview: dict[str, object] | None = None
     target_result_summaries: dict[str, dict[str, object]] | None = None
     provider_feedback: dict[str, object] | None = None
+    current_cycle_idea_set_ref: str | None = None
+    evidence_ref_resolver: EvidenceRefResolver | None = None
 
 
 @dataclass(frozen=True)
@@ -272,14 +283,18 @@ class ReasoningSkillResult:
     review_mode: str
     reviewer_agent_ref: str | None
     adapter_kind: str
+    new_question: dict[str, object] | None = None
 
     def outcome_document(self) -> dict[str, object]:
-        return {
+        doc: dict[str, object] = {
             "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
             "scientific_outcome": self.scientific_outcome,
             "next_cycle_proposal": self.next_cycle_proposal,
             "candidate_completion": self.candidate_completion,
         }
+        if self.new_question is not None:
+            doc["new_question"] = self.new_question
+        return doc
 
     @property
     def final_output(self) -> dict[str, object]:
@@ -325,13 +340,6 @@ class ReasoningSkillProvider(Protocol):
 
     def decide_after_deepfetch(self, request: ReasoningSkillRequest, checkpoint: dict[str, object], facts: dict[str, object], summary: object) -> dict[str, object]: ...
 
-    def resume_after_autonomous_creation(
-        self,
-        request: ReasoningSkillRequest,
-        checkpoint: dict[str, object],
-        creation_result: dict[str, object],
-    ) -> ReasoningSkillResult: ...
-
     def execute(self, request: ReasoningSkillRequest) -> ReasoningSkillResult: ...
 
     def reconcile_cancelled_job(self, job_ref: str) -> bool: ...
@@ -364,6 +372,7 @@ def validate_reasoning_skill_draft(
                     dict[str, object], request.context_pack["research_context"]
                 ),
                 historical_resolver=request.historical_evidence_resolver,
+                evidence_ref_resolver=request.evidence_ref_resolver,
             )
         return validate_reasoning_stage_output(
             result.draft,
@@ -376,9 +385,10 @@ def validate_reasoning_skill_draft(
                 _completion_basis_for_output(request, result.draft)
             ),
             historical_resolver=request.historical_evidence_resolver,
+            evidence_ref_resolver=request.evidence_ref_resolver,
         )
-    except ReasoningSkillContractError as error:
-        raise RecoverableReasoningSkillCandidateError(error.diagnostic) from error
+    except (ContractViolation, ReasoningSkillContractError) as error:
+        raise RecoverableReasoningSkillCandidateError(_error_diagnostic(error)) from error
 
 
 def validate_reasoning_autonomous_checkpoint_result(
@@ -414,6 +424,7 @@ def validate_reasoning_autonomous_checkpoint_result(
                     dict[str, object], request.context_pack["research_context"]
                 ),
                 historical_resolver=request.historical_evidence_resolver,
+                evidence_ref_resolver=request.evidence_ref_resolver,
             )
         )
         checkpoint_hash, outcome_hash, scope_hash = (
@@ -424,6 +435,7 @@ def validate_reasoning_autonomous_checkpoint_result(
                     dict[str, object], request.context_pack["research_context"]
                 ),
                 historical_resolver=request.historical_evidence_resolver,
+                evidence_ref_resolver=request.evidence_ref_resolver,
             )
         )
         review = result.review_document()
@@ -432,13 +444,31 @@ def validate_reasoning_autonomous_checkpoint_result(
             reviewed_draft_hash=draft_hash,
             final_output_hash=checkpoint_hash,
         )
-    except ReasoningSkillContractError as error:
-        raise RecoverableReasoningSkillCandidateError(error.diagnostic) from error
+    except (ContractViolation, ReasoningSkillContractError) as error:
+        raise RecoverableReasoningSkillCandidateError(_error_diagnostic(error)) from error
     return checkpoint_hash, outcome_hash, scope_hash, canonical_hash(review)
 
 
-def validate_reasoning_deepfetch_decision(request: ReasoningSkillRequest, decision: dict[str, object], facts: dict[str, object]) -> None:
-    if not isinstance(decision, dict) or set(decision) != {"action", "final_output"}:
+def validate_reasoning_deepfetch_decision(
+    request: ReasoningSkillRequest,
+    decision: dict[str, object],
+    facts: dict[str, object],
+) -> None:
+    if not isinstance(decision, dict):
+        raise ReasoningContractError("reasoning_deepfetch_decision_invalid")
+    if set(decision) == {"action", "revised_question", "transition"}:
+        validate_deepfetch_decision_wire(
+            decision,
+            has_snapshot=facts.get("snapshot_ref") is not None,
+            status=cast(str | None, facts.get("status")),
+            current_question_ref=request.question_ref,
+            current_cycle_idea_set_ref=_effective_cycle_idea_set_ref(request),
+        )
+        return
+    if set(decision) not in (
+        {"action", "final_output"},
+        {"action", "final_output", "revised_question", "transition"},
+    ):
         raise ReasoningContractError("reasoning_deepfetch_decision_invalid")
     action, output = decision["action"], decision["final_output"]
     if action == "retry":
@@ -454,120 +484,21 @@ def validate_reasoning_deepfetch_decision(request: ReasoningSkillRequest, decisi
         validate_reasoning_autonomous_checkpoint(
             output,
             frozen_evidence_closure=list(request.frozen_evidence_closure),
-            frozen_research_context=request.context_pack["research_context"],
+            frozen_research_context=cast(dict[str, object], request.context_pack["research_context"]),
             historical_resolver=request.historical_evidence_resolver,
+            evidence_ref_resolver=request.evidence_ref_resolver,
         )
     else:
         _validate_material_revision(request, output)
         validate_reasoning_stage_output(
             output,
             frozen_evidence_closure=list(request.frozen_evidence_closure),
-            frozen_research_context=request.context_pack["research_context"],
+            frozen_research_context=cast(dict[str, object], request.context_pack["research_context"]),
             enforce_typed_skip_prefixes=True,
             historical_resolver=request.historical_evidence_resolver,
             expected_completion_milestone_basis_refs=_completion_basis_for_output(request, output),
+            evidence_ref_resolver=request.evidence_ref_resolver,
         )
-
-
-def validate_reasoning_autonomous_resume_result(
-    request: ReasoningSkillRequest,
-    checkpoint: dict[str, object],
-    creation_result: dict[str, object],
-    result: ReasoningSkillResult,
-) -> tuple[str, str, str, str, str]:
-    """Validate the sole closed output after create_question completed."""
-
-    _validate_request(request)
-    _validate_result_identity(
-        request,
-        primary_session_ref=result.primary_session_ref,
-        reviewer_agent_ref=result.reviewer_agent_ref,
-        adapter_kind=result.adapter_kind,
-    )
-    if (
-        result.review_mode != "advisory_unobserved"
-        or result.reviewer_agent_ref is not None
-    ):
-        raise RecoverableReasoningSkillCandidateError(
-            "reasoning_review_mode_invalid"
-        )
-    _validate_output_bindings(request, checkpoint)
-    checkpoint_hash, _checkpoint_outcome_hash, _checkpoint_scope_hash = (
-        validate_reasoning_autonomous_checkpoint(
-            checkpoint,
-            frozen_evidence_closure=list(request.frozen_evidence_closure),
-            frozen_research_context=cast(
-                dict[str, object], request.context_pack["research_context"]
-            ),
-            historical_resolver=request.historical_evidence_resolver,
-        )
-    )
-    if result.reviewed_draft != checkpoint:
-        raise RecoverableReasoningSkillCandidateError(
-            "reasoning_autonomous_resume_lineage_invalid"
-        )
-
-    try:
-        final_output = result.outcome_document()
-        _validate_output_bindings(request, final_output)
-        _validate_material_revision(request, final_output)
-        final_hash, outcome_hash, transition_hash = validate_reasoning_stage_output(
-            final_output,
-            frozen_evidence_closure=list(request.frozen_evidence_closure),
-            frozen_research_context=cast(
-                dict[str, object], request.context_pack["research_context"]
-            ),
-            enforce_typed_skip_prefixes=True,
-            expected_completion_milestone_basis_refs=(
-                _completion_basis_for_output(request, final_output)
-            ),
-            historical_resolver=request.historical_evidence_resolver,
-        )
-        review = result.review_document()
-        _validate_reasoning_review(
-            review,
-            reviewed_draft_hash=checkpoint_hash,
-            final_output_hash=final_hash,
-        )
-    except ReasoningSkillContractError as error:
-        raise RecoverableReasoningSkillCandidateError(error.diagnostic) from error
-    checkpoint_outcome = checkpoint.get("scientific_outcome")
-    checkpoint_scope = checkpoint.get("autonomous_scope")
-    anchor = creation_result.get("question_anchor")
-    presence = creation_result.get("graph_presence_fact")
-    research_state = creation_result.get("question_research_state_fact")
-    if (
-        not isinstance(anchor, dict)
-        or not isinstance(presence, dict)
-        or not isinstance(research_state, dict)
-        or not isinstance(checkpoint_scope, dict)
-        or presence.get("question_ref") != anchor.get("question_ref")
-        or presence.get("value") != "present"
-        or presence.get("is_current") is not True
-        or research_state.get("question_ref") != anchor.get("question_ref")
-        or research_state.get("value") != "open"
-        or research_state.get("is_current") is not True
-        or presence.get("graph_revision_ref")
-        != research_state.get("graph_revision_ref")
-    ):
-        raise ReasoningContractError("reasoning_autonomous_resume_lineage_invalid")
-    # Creation has an immutable checkpoint/source identity, but it does not
-    # commit the next research choice.  Validate the final output against the
-    # frozen evidence and source bindings above; RG authenticates whichever
-    # current/open Question and entry route the final proposal selects.
-    if (
-        result.scientific_outcome != creation_result.get("scientific_outcome", checkpoint_outcome)
-    ):
-        raise RecoverableReasoningSkillCandidateError(
-            "reasoning_autonomous_resume_lineage_invalid"
-        )
-    return (
-        checkpoint_hash,
-        final_hash,
-        outcome_hash,
-        transition_hash,
-        canonical_hash(review),
-    )
 
 
 def validate_reasoning_skill_result(
@@ -603,6 +534,7 @@ def validate_reasoning_skill_result(
                     _completion_basis_for_output(request, result.reviewed_draft)
                 ),
                 historical_resolver=request.historical_evidence_resolver,
+                evidence_ref_resolver=request.evidence_ref_resolver,
             )
         )
         final_output = result.outcome_document()
@@ -619,6 +551,7 @@ def validate_reasoning_skill_result(
                 _completion_basis_for_output(request, final_output)
             ),
             historical_resolver=request.historical_evidence_resolver,
+            evidence_ref_resolver=request.evidence_ref_resolver,
         )
         review = result.review_document()
         _validate_reasoning_review(
@@ -626,8 +559,8 @@ def validate_reasoning_skill_result(
             reviewed_draft_hash=draft_hash,
             final_output_hash=final_hash,
         )
-    except ReasoningSkillContractError as error:
-        raise RecoverableReasoningSkillCandidateError(error.diagnostic) from error
+    except (ContractViolation, ReasoningSkillContractError) as error:
+        raise RecoverableReasoningSkillCandidateError(_error_diagnostic(error)) from error
     return (
         draft_hash,
         final_hash,
@@ -692,9 +625,21 @@ def _validate_request(request: ReasoningSkillRequest) -> None:
         raise ReasoningContractError("accepted_question_content_mismatch")
     if not isinstance(request.frozen_evidence_closure, tuple):
         raise ReasoningContractError("reasoning_evidence_closure_invalid")
+    lit_refs = {
+        item.get("ref")
+        for item in request.frozen_evidence_closure
+        if isinstance(item, dict)
+        and item.get("kind") == "LiteratureRecord"
+        and isinstance(item.get("ref"), str)
+    }
     reused_leaves = plan_evidence_reuse_leaves(request.context_pack)
     if any(
         leaf not in request.frozen_evidence_closure
+        and not (
+            isinstance(leaf, dict)
+            and leaf.get("kind") == "paper"
+            and leaf.get("ref") in lit_refs
+        )
         for leaf in reused_leaves
     ):
         raise ReasoningContractError("reasoning_plan_evidence_closure_invalid")
@@ -789,19 +734,22 @@ def _validate_output_bindings(
         )
     ):
         raise ReasoningContractError("reasoning_skill_output_binding_mismatch")
-    expected_revision = request.research_time_budget_revision
-    if (
-        expected_revision is None
-        or expected_revision == RESEARCH_TIME_BUDGET_UNKNOWN
-    ):
-        return
-    for field in ("next_cycle_proposal", "candidate_completion", "autonomous_scope"):
-        transition = output.get(field)
-        if not isinstance(transition, dict):
-            continue
-        basis = transition.get("research_time_basis")
-        if not isinstance(basis, dict):
-            raise ReasoningContractError("reasoning_research_time_basis_invalid")
+
+
+def _error_diagnostic(error: BaseException) -> str:
+    if isinstance(error, ContractViolation):
+        return f"{error.code}: {error.path}: {error.message}" if error.path else f"{error.code}: {error.message}"
+    if isinstance(error, ReasoningContractError):
+        return error.diagnostic
+    return str(error)
+
+
+def _error_detail_code(error: BaseException) -> str:
+    if isinstance(error, ContractViolation):
+        return error.code
+    if isinstance(error, ReasoningContractError):
+        return error.detail_code
+    return str(error).partition(":")[0]
 
 
 def persisted_research_time_budget_revision(
@@ -972,22 +920,15 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             )
         try:
             assembled = _assemble_reasoning_output(request, output)
-            outcome = assembled.get("scientific_outcome")
-            if isinstance(outcome, dict):
-                validate_scientific_evidence_selection(
-                    outcome.get("evidence"),
-                    frozen_evidence_closure=request.frozen_evidence_closure,
-                    historical_resolver=request.historical_evidence_resolver,
-                )
             return assembled
-        except ReasoningContractError as error:
+        except (ContractViolation, ReasoningContractError) as error:
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name=operation_name,
                 native_session_ref=native_session_ref,
                 failure_code=self._transport_contract_failure_code(operation_name),
-                detail_code=error.detail_code,
-                diagnostic=error.diagnostic,
+                detail_code=_error_detail_code(error),
+                diagnostic=_error_diagnostic(error),
                 rejected_candidate=output,
             ) from error
 
@@ -1151,8 +1092,8 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
         template = _schema_template_request()
         schemas = {
             "reasoning-primary-output": _reasoning_primary_output_schema(template),
-            "reasoning-autonomous-resume": _reasoning_autonomous_resume_schema(
-                template
+            "reasoning-deepfetch-decision": _reasoning_deepfetch_decision_schema(
+                has_snapshot=True, can_retry=False
             ),
         }
         schemas = {
@@ -1207,8 +1148,6 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
                 "codex-config:approval_policy=never",
                 "codex-config:reasoning-primary.features.multi_agent=true",
                 "codex-config:reasoning-review.features.multi_agent=true",
-                "codex-config:reasoning-autonomous-resume."
-                "features.multi_agent=true",
                 CODEX_REASONING_EFFORT_BINDING,
                 "codex-config:web_search=live",
                 "output-route:codex-output-last-message/json-schema/v1",
@@ -1269,16 +1208,24 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             "根承担最终判断，不提前返回草稿。"
             "你是当前 Reasoning 根 Agent，而不是 State Owner；按需要通过 resident Semantic MCP 读回事实，无需仪式化调用。"
             "核对 request/run/attempt/fence、Foreground epoch、Question/Quest/Goal binding 与冻结 evidence closure；"
-            "任何 missing、stale、unknown 或不一致即停止，不得伪装成功。"
-            "常规闭合返回 reasoning-stage-output（ScientificOutcomeCandidate 选定四档之一 + 互斥 NextCycleProposal | CandidateCompletion）；"
-            "阅读 Bundle notes 线索并结合本轮结果自主判断是否需要提出新建/分解 Question——确有必要时返回非终态 reasoning-autonomous-checkpoint"
-            "（同一 scientific_outcome 加 internal AutonomousQuestionScope，仅用于 DeepFetch 前提案）。\n"
+            "任何 missing、stale、unknown 或不一致即停止，不得伪装成功。\n"
+            "请返回扁平三字段 JSON 对象 `{outcome, new_question, transition}`（禁止包裹 provider_output，禁止填 schema_ref、outcome_ref、disposition 或 research_time_basis；outcome_ref 由系统自动签发）：\n"
+            "- `outcome`（6 字段）：`essence`（核心定性总结）、`key_findings`（`[{statement, evidence_refs}]`，每条至少引用 1 个真实可解引用）、"
+            "`cruxes`（最多 5 条 `[{problem, why_critical}]`）、`big_picture`（全局认识）、`reframing`（`null` 或重构说明）、"
+            "`question_impacts`（`[{question_ref, statement}]`，仅列受影响的同 Quest 其他问题，排除当前问题）。`key_findings` 与 `cruxes` 不可同时为空。\n"
+            "- `new_question`：结合 Bundle notes 线索与本轮结果自主决定是否建 0–1 题（`null` 或 `{question: {title, objective, completion_criteria, background, scope_and_constraints}, why_separate, acquisition_mode: \"direct\" | \"deepfetch\"}`）。"
+            "若新问题无需前置文献 DeepFetch，设 `acquisition_mode=\"direct\"`（系统原子直建，下轮可留原题或设 `transition.target_question_ref=\"$new_question\"` 切往新题）；"
+            "确需前置文献 DeepFetch 时设 `acquisition_mode=\"deepfetch\"`，系统随后将在本会话发起一次 DeepFetch 摘要复核回合。\n"
+            "- `transition`（二选一，按 `kind` 区分）：\n"
+            "  1. `{\"kind\": \"next_cycle\", \"cycle_focus\": ..., \"entry_stage\": \"idea\"|\"plan\"|\"reasoning\", \"target_question_ref\": ...|null, \"reuse_idea_set_ref\": ...|null}`。"
+            "禁止直接进入 bundle；`target_question_ref=null` 表示续做当前问题；`\"$new_question\"` 仅允许 `entry_stage` 为 `idea` 或 `plan`。"
+            "选 `entry_stage=\"plan\"` 时支持 S1 跨题复用同 Quest 已接纳 IdeaSet；同题续轮且当前 Cycle 已有绑定 IdeaSet 时 `reuse_idea_set_ref` 可留 `null` 由系统门后回填。\n"
+            "  2. `{\"kind\": \"complete_quest\", \"rationale\": ..., \"deliverables\": [{version_ref, path, title}]}`。"
+            "要求 `new_question` 为 `null`；结题必须直接提交 `complete_quest`，严禁再调用 `human_request.open` 重复请示结题。\n"
             "注意 `provider_context_view.sections.research_context` 位于 64 KiB 预览区（可能为 preview 或 omitted）；"
             "需要完整 `graph_binding.active_question_refs`、竞争/父子路线或历史综合时，沿其 `reader`（或 `graph_binding.reader`）"
-            "及 `research_graph.questions.page` / `question_relations.read` / `question_history.read` 补读，再决定是否建题与下一轮入口。\n"
+            "及 `research_graph.questions.page` / `question_history.read` 补读，再决定是否建题与下一轮入口。\n"
             f"{QUESTION_CONTENT_GUIDANCE}"
-            "正式建题须先经 AutonomousCreation DeepFetch，再决定建题（create）或改出常规闭合（decline）。"
-            "下一 Cycle 只能进入 idea、plan 或 reasoning，不能直接进入 bundle；选 plan 时通过 reuse_idea_set_ref（idea_outcome_*）复用已接纳 IdeaSet。\n"
             f"{reuse_hint_text}"
             "不得自称接纳内容或领域语义、自建 Question/Cycle、关闭 Quest 或签发 StageCommit。"
             "不得在此 managed root Session 内创建第二个顶层 supervisor 或 Session。"
@@ -1294,7 +1241,6 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             "当前 Quest Goal 是本请求冻结的有效版本，可被新证据质疑；不得静默改写，正式变化只能通过 research_graph.quest_goal.evolve。\n"
             f"foreground_epoch={request.foreground_epoch}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"context_pack_hash={request.context_pack_hash}\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
             f"provider_context_view={stage_context_json('reasoning', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview, target_result_summaries=request.target_result_summaries)}\n"
             "Additional exact sources are available through the authenticated stage context reader. "
@@ -1354,14 +1300,14 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             raise ReasoningSkillUnavailable("reasoning_runtime_binding_drift")
         try:
             validate_reasoning_skill_draft(request, draft)
-        except ReasoningContractError as error:
+        except (ContractViolation, ReasoningContractError) as error:
             raise self._sealed_result_failure(
                 job_ref=None,
                 operation_name="local",
                 native_session_ref=draft.primary_session_ref,
                 failure_code="reasoning_local_result_contract_invalid",
-                detail_code=error.detail_code,
-                diagnostic=error.diagnostic,
+                detail_code=_error_detail_code(error),
+                diagnostic=_error_diagnostic(error),
                 rejected_candidate=draft.draft,
             ) from error
         final_output = draft.draft
@@ -1400,6 +1346,7 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             review_mode="advisory_unobserved",
             reviewer_agent_ref=None,
             adapter_kind=draft.adapter_kind,
+            new_question=cast(dict[str, object] | None, final_output.get("new_question")),
         )
         return result
 
@@ -1434,56 +1381,29 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             return None
 
     def decide_after_deepfetch(self, request: ReasoningSkillRequest, checkpoint: dict[str, object], facts: dict[str, object], summary: object) -> dict[str, object]:
-        """Read the exact accepted summary in the original native Session."""
+        """Read the exact accepted summary in the original native Session and return flat {action, revised_question, transition}."""
         _validate_request(request)
         if request.native_session_ref is None:
             raise ReasoningSkillUnavailable("reasoning_native_session_missing")
         has_snapshot = facts.get("snapshot_ref") is not None
         can_retry = (not has_snapshot) and (facts.get("status") in {"failed", "cancelled"})
-        decline_variant = {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "action": {"const": "decline"},
-                "final_output": _reasoning_stage_output_schema(request),
-            },
-            "required": ["action", "final_output"],
-        }
-        if has_snapshot:
-            variants = [
-                {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "action": {"const": "create"},
-                        "final_output": _reasoning_autonomous_checkpoint_schema(request),
-                    },
-                    "required": ["action", "final_output"],
-                },
-                decline_variant,
-            ]
-        else:
-            variants = []
-            if can_retry:
-                variants.append(
-                    {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {
-                            "action": {"const": "retry"},
-                            "final_output": {"type": "null"},
-                        },
-                        "required": ["action", "final_output"],
-                    }
-                )
-            variants.append(decline_variant)
-        schema = variants[0] if len(variants) == 1 else {"oneOf": variants}
+        schema = _reasoning_deepfetch_decision_schema(
+            has_snapshot=has_snapshot, can_retry=can_retry
+        )
         previous = self._previous_continuation_input(request)
         if previous is not None and "summary" not in previous:
             previous = None
         prompt = (
-            "在原 Reasoning Session 中阅读下面精确 DeepFetch summary；当前 checkpoint 只是执行草稿，尚未接纳科学判断。继续评估已进入本次 DeepFetch 的唯一候选，保留其实际交接来源；候选可来自 Bundle notes 线索或本根综合判断。依据摘要中的当前研究现状、已有题覆盖范围及后续可开展的研究，判断其是否值得独立追踪，可调整结论及拟题六字段，再决定是否创建，不扩为多个问题或轮流启动其余保留项。已有题足以承载且无需独立追踪，或独立价值不成立时选择 decline，检索完成本身不要求建题；是否委托只读独立子智能体辅助复核由你按需自主决定。create 返回修订后的完整 checkpoint；decline 返回普通最终 Reasoning output，不创建问题。若事实明确失败/取消且没有摘要，可 retry（final_output=null）或 decline，禁止伪造摘要。\n"
-            if previous is None else "继续本次 DeepFetch summary 的决定，修正本次反馈并交回完整结果。\n"
+            "在原 Reasoning Session 中阅读下面精确 DeepFetch summary；当前 checkpoint 只是执行草稿，尚未接纳科学判断。"
+            "继续评估已进入本次 DeepFetch 的唯一候选。依据摘要中的当前研究现状、已有题覆盖范围及后续可开展的研究，"
+            "判断其是否值得独立追踪，可修订拟题五字段（title, objective, completion_criteria, background, scope_and_constraints），"
+            "并一次性决定后继 transition（系统在建题完成后将直接确定性装配终态结果，不再发起第三回合）。\n"
+            "请返回扁平三字段 JSON `{action, revised_question, transition}`（禁止包裹 provider_output，禁止重复输出 scientific_outcome）：\n"
+            "- `action=\"create\"`（仅在有摘要快照时可选）：`revised_question` 填修订后的五字段问题对象（不改可填 `null`），`transition` 填 `next_cycle`（指向 `\"$new_question\"` 或其他已有问题）。\n"
+            "- `action=\"decline\"`：`revised_question` 填 `null`，`transition` 填常规 `next_cycle` 或 `complete_quest`（不可指向 `\"$new_question\"`）。\n"
+            "- `action=\"retry\"`（仅在明确 failed/cancelled 且无摘要快照时可选）：`revised_question=null`, `transition=null`，禁止伪造摘要。\n"
+            "已有题足以承载且无需独立追踪，或独立价值不成立时选择 decline；检索完成本身不要求建题。是否委托只读独立子智能体辅助复核由你按需自主决定。\n"
+            if previous is None else "继续本次 DeepFetch summary 的决定，修正本次反馈并交回完整 `{action, revised_question, transition}`。\n"
         )
         feedback = (request.continuation_feedback if request.current_continuation_feedback is None
                     else request.current_continuation_feedback)
@@ -1507,165 +1427,36 @@ class CodexReasoningSkillAdapter(CodexPlanSkillAdapter):
             decision, native_session, _original_invocation = recovered
         if native_session != request.native_session_ref:
             raise ReasoningSkillUnavailable("codex_primary_session_changed")
-        if isinstance(decision.get("final_output"), dict):
-            raw_output = decision["final_output"]
-            if decision.get("action") == "create":
-                raw_output = bind_autonomous_checkpoint_outcome_ref(raw_output, checkpoint)
-            decision["final_output"] = self._assemble_provider_output(
-                request, raw_output, operation_name="autonomous-resume", native_session_ref=native_session
-            )
-        try:
-            validate_reasoning_deepfetch_decision(request, decision, facts)
-        except (ReasoningContractError, ReasoningSkillContractError) as error:
+        if isinstance(decision, dict) and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in decision:
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name="autonomous-resume",
-                native_session_ref=request.native_session_ref,
+                native_session_ref=native_session,
                 failure_code="reasoning_review_result_contract_invalid",
-                detail_code=error.detail_code,
-                diagnostic=error.diagnostic,
+                detail_code=str(decision.get(_CODEX_TRANSPORT_DECODE_FAILURE_KEY) or "codex_json_object_transport_invalid"),
+                detail_path=cast(str | None, decision.get(_CODEX_TRANSPORT_DECODE_PATH_KEY)) if isinstance(decision.get(_CODEX_TRANSPORT_DECODE_PATH_KEY), str) else None,
+                diagnostic=cast(str | None, decision.get(_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY)) if isinstance(decision.get(_CODEX_TRANSPORT_DECODE_DIAGNOSTIC_KEY), str) else None,
                 rejected_candidate=decision,
-            ) from error
-        return decision
-
-    def resume_after_autonomous_creation(
-        self,
-        request: ReasoningSkillRequest,
-        checkpoint: dict[str, object],
-        creation_result: dict[str, object],
-    ) -> ReasoningSkillResult:
-        """Resume the same native Session after create_question is selectable."""
-
-        _validate_request(request)
-        if not reasoning_bindings_compatible(request.runtime_binding, self.runtime_binding()):
-            raise ReasoningSkillUnavailable("reasoning_runtime_binding_drift")
+            )
         try:
-            validate_reasoning_autonomous_checkpoint(
-                checkpoint,
-                frozen_evidence_closure=list(request.frozen_evidence_closure),
-                frozen_research_context=cast(
-                    dict[str, object], request.context_pack["research_context"]
-                ),
-                historical_resolver=request.historical_evidence_resolver,
+            normalized = validate_deepfetch_decision_wire(
+                decision,
+                has_snapshot=has_snapshot,
+                status=cast(str | None, facts.get("status")),
+                current_question_ref=request.question_ref,
+                current_cycle_idea_set_ref=_effective_cycle_idea_set_ref(request),
             )
-        except ReasoningContractError as error:
-            raise ReasoningSkillUnavailable(error.args[0]) from error
-        if request.native_session_ref is None:
-            raise ReasoningSkillUnavailable("reasoning_native_session_missing")
-        lineage = _owner_rejection_prompt(request)
-        previous = self._previous_continuation_input(request)
-        if previous is not None and "creation_result" not in previous:
-            previous = None
-        if previous is not None:
-            lineage = ""
-        prompt = (
-            "本回合是同一 Reasoning root/native Session 的 autonomous finalization phase。"
-            "create_question 已返回 accepted QuestionAnchor、present/open facts 和真实 "
-            "QuestionLiteratureRevision。结合新信息检查当前选择事实及已有成果。创建新问题"
-            "与选择后继分别判断：下一 Cycle 可继续当前问题、其他已有问题或刚创建的问题，"
-            "并重新选择有依据的入口。checkpoint 中的入口只是创建前设想。"
-            "新资料可改变尚未提交的后继选择；后续 Cycle 再将其纳入新的证据与综合。"
-            "仅返回本轮后继选择（next_cycle_proposal 或 candidate_completion，二选一），"
-            "系统将直接复用已接纳的 scientific_outcome 并交由 Owner 接纳。\n"
-            if previous is None else "继续 autonomous finalization，修正本次反馈并交回完整结果。\n"
-        )
-        feedback = (request.continuation_feedback if request.current_continuation_feedback is None
-                    else request.current_continuation_feedback)
-        provider_correction = stage_provider_correction_prompt(request.provider_feedback)
-        prompt += f"{lineage}{provider_correction}\ncompletion_feedback={canonical_json(list(feedback))}\n"
-        materials = {"checkpoint": checkpoint, "creation_result": creation_result}
-        for name, value in materials.items():
-            if previous is None or name not in previous or previous[name] != value:
-                prompt += name + "=" + canonical_json(value) + "\n"
-        review_schema = _reasoning_autonomous_resume_schema(request)
-        recovered = self._recover_replaced_stage_operation(
-            request,
-            stage="reasoning",
-            schema=review_schema,
-            operation_name="autonomous-resume",
-            extra=materials,
-            replayable_attempts=request.replayable_continuation_attempts,
-        )
-        if recovered is None:
-            reviewed, resumed_session, _stdout = self._invoke_with_resident_mcp(
-                request=request,
-                operation_name="autonomous-resume",
-                prompt=prompt,
-                schema=review_schema,
-                native_session_ref=request.native_session_ref,
-                operation_input=stage_operation_input(request, "reasoning", extra=materials),
-            )
-        else:
-            reviewed, resumed_session, _original_invocation = recovered
-        if (
-            resumed_session != request.native_session_ref
-            or not isinstance(reviewed, dict)
-            or set(reviewed) != {"next_cycle_proposal", "candidate_completion"}
-            or (reviewed.get("next_cycle_proposal") is None)
-            == (reviewed.get("candidate_completion") is None)
-        ):
-            is_decode_failure = (
-                isinstance(reviewed, dict)
-                and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in reviewed
-            )
+        except (ContractViolation, ReasoningContractError, ReasoningSkillContractError) as error:
             raise self._sealed_result_failure(
                 job_ref=request.job_ref,
                 operation_name="autonomous-resume",
                 native_session_ref=request.native_session_ref,
                 failure_code="reasoning_review_result_contract_invalid",
-                detail_code="codex_reasoning_review_invalid",
-                diagnostic=(
-                    None
-                    if is_decode_failure
-                    else (
-                        "Autonomous resume output must be {\"next_cycle_proposal\": ..., "
-                        "\"candidate_completion\": ...} with exactly one non-null transition."
-                    )
-                ),
-                rejected_candidate=reviewed,
-            )
-        base_outcome = deepcopy(
-            cast(
-                dict[str, object],
-                creation_result.get("scientific_outcome", checkpoint["scientific_outcome"]),
-            )
-        )
-        final_output: dict[str, object] = {
-            "schema_ref": REASONING_STAGE_OUTPUT_SCHEMA_REF,
-            "scientific_outcome": base_outcome,
-            "next_cycle_proposal": reviewed["next_cycle_proposal"],
-            "candidate_completion": reviewed["candidate_completion"],
-        }
-        final_output = self._assemble_provider_output(
-            request, final_output, operation_name="autonomous-resume", native_session_ref=request.native_session_ref
-        )
-        outcome = final_output.get("scientific_outcome")
-        next_cycle = final_output.get("next_cycle_proposal")
-        completion = final_output.get("candidate_completion")
-        if not isinstance(outcome, dict) or ((next_cycle is None) == (completion is None)):
-            raise self._sealed_result_failure(
-                job_ref=request.job_ref,
-                operation_name="autonomous-resume",
-                native_session_ref=request.native_session_ref,
-                failure_code="reasoning_review_result_contract_invalid",
-                detail_code="codex_reasoning_review_invalid",
-                diagnostic=(
-                    "Assembled autonomous resume output must include a valid scientific_outcome "
-                    "and exactly one of next_cycle_proposal or candidate_completion."
-                ),
-                rejected_candidate=reviewed,
-            )
-        result = ReasoningSkillResult(
-            reviewed_draft=checkpoint,
-            scientific_outcome=outcome,
-            next_cycle_proposal=next_cycle,
-            candidate_completion=completion,
-            primary_session_ref=request.native_session_ref,
-            review_mode="advisory_unobserved",
-            reviewer_agent_ref=None,
-            adapter_kind="codex_cli",
-        )
-        return result
+                detail_code=_error_detail_code(error),
+                diagnostic=_error_diagnostic(error),
+                rejected_candidate=decision if isinstance(decision, dict) else {"value": decision},
+            ) from error
+        return normalized
 
     def execute(self, request: ReasoningSkillRequest) -> ReasoningSkillResult:
         draft = self.generate_draft(request)
@@ -1776,8 +1567,23 @@ def _reasoning_skill_instructions(
             + "\n角色方法由 Harness 持续提供；按本次研究需要读取相对该文件的合同与参考。")
 
 
+def _default_cycle_idea_set_ref(request: ReasoningSkillRequest) -> str | None:
+    hints = _typed_skip_basis_candidates(request)
+    idea_refs = hints.get("idea")
+    if idea_refs and len(idea_refs) == 1:
+        return idea_refs[0]
+    return None
+
+
+def _effective_cycle_idea_set_ref(request: ReasoningSkillRequest) -> str | None:
+    return request.current_cycle_idea_set_ref or _default_cycle_idea_set_ref(request)
+
+
 def _assemble_reasoning_output(
-    request: ReasoningSkillRequest, output: dict[str, object]
+    request: ReasoningSkillRequest,
+    output: dict[str, object],
+    *,
+    issued_outcome_ref: str | None = None,
 ) -> dict[str, object]:
     return assemble_reasoning_authoritative_metadata(
         output,
@@ -1789,7 +1595,8 @@ def _assemble_reasoning_output(
         completion_milestone_basis_refs=completion_milestone_basis_refs(
             request.context_pack
         ),
-        research_time_snapshot=request.research_time_snapshot,
+        current_cycle_idea_set_ref=_effective_cycle_idea_set_ref(request),
+        issued_outcome_ref=issued_outcome_ref,
     )
 
 
@@ -1871,316 +1678,200 @@ def _schema_template_request() -> ReasoningSkillRequest:
     )
 
 
-def _reasoning_stage_output_schema(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    next_cycle = _next_cycle_proposal_schema(request)
-    completion = _candidate_completion_schema(request)
-    base_properties = {
-        "schema_ref": {"const": REASONING_STAGE_OUTPUT_SCHEMA_REF},
-        "scientific_outcome": _scientific_outcome_schema(request),
+def _wire_formal_question_schema() -> dict[str, object]:
+    properties = {
+        field: {
+            "type": "string",
+            "minLength": 1 if field in REQUIRED_FORMAL_QUESTION_FIELDS else 0,
+            "maxLength": QUESTION_FIELD_MAX_LENGTHS[field],
+        }
+        for field in FORMAL_QUESTION_FIELDS
     }
     return {
-        "anyOf": [
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    **base_properties,
-                    "next_cycle_proposal": next_cycle,
-                    "candidate_completion": {"type": "null"},
+        "type": "object",
+        "additionalProperties": False,
+        "properties": properties,
+        "required": list(FORMAL_QUESTION_FIELDS),
+    }
+
+
+def _wire_outcome_schema() -> dict[str, object]:
+    text = {"type": "string", "minLength": 1}
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "essence": text,
+            "key_findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "statement": text,
+                        "evidence_refs": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": text,
+                        },
+                    },
+                    "required": ["statement", "evidence_refs"],
                 },
-                "required": [
-                    *base_properties,
-                    "next_cycle_proposal",
-                    "candidate_completion",
-                ],
             },
+            "cruxes": {
+                "type": "array",
+                "maxItems": MAX_CRUXES,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "problem": text,
+                        "why_critical": text,
+                    },
+                    "required": ["problem", "why_critical"],
+                },
+            },
+            "big_picture": text,
+            "reframing": {"anyOf": [text, {"type": "null"}]},
+            "question_impacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "question_ref": text,
+                        "statement": text,
+                    },
+                    "required": ["question_ref", "statement"],
+                },
+            },
+        },
+        "required": [
+            "essence",
+            "key_findings",
+            "cruxes",
+            "big_picture",
+            "reframing",
+            "question_impacts",
+        ],
+    }
+
+
+def _wire_new_question_schema() -> dict[str, object]:
+    text = {"type": "string", "minLength": 1}
+    return {
+        "anyOf": [
+            {"type": "null"},
             {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    **base_properties,
-                    "next_cycle_proposal": {"type": "null"},
-                    "candidate_completion": completion,
+                    "question": _wire_formal_question_schema(),
+                    "why_separate": text,
+                    "acquisition_mode": {
+                        "type": "string",
+                        "enum": sorted(ACQUISITION_MODES),
+                    },
                 },
-                "required": [
-                    *base_properties,
-                    "next_cycle_proposal",
-                    "candidate_completion",
-                ],
+                "required": ["question", "why_separate", "acquisition_mode"],
             },
         ]
     }
+
+
+def _wire_transition_schema() -> dict[str, object]:
+    text = {"type": "string", "minLength": 1}
+    next_cycle_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"const": "next_cycle"},
+            "cycle_focus": text,
+            "entry_stage": {
+                "type": "string",
+                "enum": list(REASONING_SUCCESSOR_ENTRY_STAGES),
+            },
+            "target_question_ref": {"anyOf": [text, {"type": "null"}]},
+            "reuse_idea_set_ref": {"anyOf": [text, {"type": "null"}]},
+        },
+        "required": [
+            "kind",
+            "cycle_focus",
+            "entry_stage",
+            "target_question_ref",
+            "reuse_idea_set_ref",
+        ],
+    }
+    complete_quest_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"const": "complete_quest"},
+            "rationale": text,
+            "deliverables": {
+                "type": "array",
+                "maxItems": MAX_DELIVERABLES,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "version_ref": text,
+                        "path": {"anyOf": [text, {"type": "null"}]},
+                        "title": text,
+                    },
+                    "required": ["version_ref", "path", "title"],
+                },
+            },
+        },
+        "required": ["kind", "rationale", "deliverables"],
+    }
+    return {"anyOf": [next_cycle_schema, complete_quest_schema]}
 
 
 def _reasoning_primary_output_schema(
     request: ReasoningSkillRequest,
 ) -> dict[str, object]:
-    closed = _reasoning_stage_output_schema(request)
-    autonomous = _reasoning_autonomous_checkpoint_schema(request)
-    closed_variants = cast(list[dict[str, object]], closed["anyOf"])
-    return {
-        "oneOf": [
-            *closed_variants,
-            autonomous,
-        ]
-    }
-
-
-def _reasoning_autonomous_checkpoint_schema(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    text = {"type": "string", "minLength": 1}
-    question_properties = {
-        field: {
-            "type": "string",
-            "minLength": 1 if field in REQUIRED_QUESTION_FIELDS else 0,
-            "maxLength": maximum,
-        }
-        for field, maximum in QUESTION_FIELD_MAX_LENGTHS.items()
-    }
-    scope_common: dict[str, object] = {
-        "question_blueprint": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": question_properties,
-            "required": list(question_properties),
-        },
-        "entry_stage": {
-            "type": "string",
-            "enum": list(REASONING_SUCCESSOR_ENTRY_STAGES),
-        },
-    }
-    if request.research_time_budget_revision not in (
-        None,
-        RESEARCH_TIME_BUDGET_UNKNOWN,
-    ):
-        scope_common["research_time_basis"] = _research_time_basis_schema(request)
-    new_variant = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "mode": {"const": "new"},
-            **scope_common,
-        },
-        "required": ["mode", *scope_common],
-    }
-    decompose_props = {
-        "mode": {"const": "decompose"},
-        **scope_common,
-        "parent_question_ref": text,
-        "decomposition_basis_refs": {
-            "type": "array",
-            "minItems": 1,
-            "uniqueItems": True,
-            "items": text,
-        },
-    }
-    decompose_variant = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": decompose_props,
-        "required": list(decompose_props),
-    }
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "schema_ref": {
-                "const": REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF
-            },
-            "scientific_outcome": _scientific_outcome_schema(request),
-            "autonomous_scope": {"anyOf": [new_variant, decompose_variant]},
-        },
-        "required": ["schema_ref", "scientific_outcome", "autonomous_scope"],
-    }
-
-
-def _scientific_outcome_schema(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
+    """Flat 3-field wire schema (no top-level oneOf -> no provider_output wrapper)."""
     del request
-    text = {"type": "string", "minLength": 1}
-    # Exact source identity and kind/ref pairing are Owner-verified.
-    # Keep the provider projection fixed-size so a valid large closure cannot
-    # overflow Structured Outputs' aggregate enum/property limits.
-    citation = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "kind": {
-                "type": "string",
-                "enum": list(VALID_CITATION_KINDS),
-            },
-            "ref": text,
-            "finding": {
-                "type": "string",
-                "enum": [
-                    "supporting",
-                    "negative",
-                    "partial",
-                    "context",
-                ],
-            },
-        },
-        "required": ["kind", "ref", "finding"],
-    }
-    text_array = {"type": "array", "items": text, "uniqueItems": True}
-    causal_object = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "attribution_basis_refs": {
-                "type": "array",
-                "items": text,
-                "uniqueItems": True,
-            },
-            "statement": text,
-            "confounders": text_array,
-        },
-        "required": [
-            "attribution_basis_refs",
-            "statement",
-            "confounders",
-        ],
-    }
     return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "outcome_ref": text,
-            "disposition": {
-                "type": "string",
-                "enum": [
-                    "affirmed",
-                    "denied",
-                    "uncertain",
-                    "insufficient_evidence",
-                ],
-            },
-            "claim": {"anyOf": [text, {"type": "null"}]},
-            "evidence": {
-                "type": "array",
-                "uniqueItems": True,
-                "items": citation,
-            },
-            "missing_evidence": {"type": "array", "items": text},
-            "uncertainty_basis": {"type": "array", "items": text},
-            "support_scope": {
-                "type": "array", "items": text, "uniqueItems": True
-            },
-            "limitations": text_array,
-            "causal_interpretation": {"anyOf": [causal_object, {"type": "null"}]},
-            "research_synthesis": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "cycle": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {"impact": text},
-                        "required": ["impact"],
-                    },
-                    "current_question": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {"progress": text},
-                        "required": ["progress"],
-                    },
-                    "parent_questions": {
-                        "type": "array",
-                        "description": (
-                            "Include entries only for frozen parent Questions where this Cycle "
-                            "has a material or noteworthy update; use [] if none apply."
-                        ),
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "properties": {
-                                "question_ref": text,
-                                "impact": {
-                                    "type": "string",
-                                    "enum": ["material", "no_material", "unknown"],
-                                },
-                                "statement": text,
-                            },
-                            "required": ["question_ref", "impact", "statement"],
-                        },
-                    },
-                    "quest": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {"impact": text},
-                        "required": ["impact"],
-                    },
-                },
-                "required": ["cycle", "current_question", "parent_questions", "quest"],
-            },
-            "notes": {"type": "string"},
+            "outcome": _wire_outcome_schema(),
+            "new_question": _wire_new_question_schema(),
+            "transition": _wire_transition_schema(),
         },
-        "required": [
-            "outcome_ref",
-            "disposition",
-            "claim",
-            "evidence",
-            "missing_evidence",
-            "uncertainty_basis",
-            "support_scope",
-            "limitations",
-            "causal_interpretation",
-            "research_synthesis",
-            "notes",
-        ],
+        "required": ["outcome", "new_question", "transition"],
     }
 
 
-def _next_cycle_proposal_schema(
-    request: ReasoningSkillRequest,
+def _reasoning_deepfetch_decision_schema(
+    *,
+    has_snapshot: bool,
+    can_retry: bool,
 ) -> dict[str, object]:
-    base_properties: dict[str, object] = {
-        "cycle_focus": {"type": "string", "minLength": 1},
-        "target_question_ref": {"type": "string", "minLength": 1},
-        **(
-            {}
-            if request.research_time_budget_revision in (None, RESEARCH_TIME_BUDGET_UNKNOWN)
-            else {"research_time_basis": _research_time_basis_schema(request)}
-        ),
-    }
+    """Flat 3-field Turn-2 DeepFetch decision schema (no top-level oneOf -> no provider_output wrapper)."""
+    if has_snapshot:
+        actions = ["create", "decline"]
+    elif can_retry:
+        actions = ["retry", "decline"]
+    else:
+        actions = ["decline"]
+    transition_schema = _wire_transition_schema()
+    transition_variants = list(cast(list[dict[str, object]], transition_schema["anyOf"]))
     return {
-        "anyOf": [
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    **base_properties,
-                    "entry_stage": {"const": "idea"},
-                },
-                "required": [*base_properties, "entry_stage"],
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": actions},
+            "revised_question": {
+                "anyOf": [{"type": "null"}, _wire_formal_question_schema()]
             },
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    **base_properties,
-                    "entry_stage": {"const": "plan"},
-                    "reuse_idea_set_ref": {
-                        "type": "string",
-                        "pattern": "^idea_outcome_[A-Za-z0-9_-]+$",
-                    },
-                },
-                "required": [*base_properties, "entry_stage", "reuse_idea_set_ref"],
+            "transition": {
+                "anyOf": [{"type": "null"}, *transition_variants]
             },
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    **base_properties,
-                    "entry_stage": {"const": "reasoning"},
-                },
-                "required": [*base_properties, "entry_stage"],
-            },
-        ],
+        },
+        "required": ["action", "revised_question", "transition"],
     }
 
 
@@ -2260,97 +1951,6 @@ def _typed_skip_basis_candidates(
             add_idea(accepted_idea.get("outcome_ref"))
 
     return {"idea": tuple(sorted(found))} if found else {}
-
-
-def _candidate_completion_schema(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    text = {"type": "string", "minLength": 1}
-    deliverable_item = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "version_ref": text,
-            "path": {"anyOf": [text, {"type": "null"}]},
-            "title": text,
-        },
-        "required": ["version_ref", "path", "title"],
-    }
-    properties: dict[str, object] = {
-        "rationale": text,
-        "deliverables": {
-            "type": "array",
-            "maxItems": 64,
-            "items": deliverable_item,
-        },
-        **(
-            {}
-            if request.research_time_budget_revision in (None, RESEARCH_TIME_BUDGET_UNKNOWN)
-            else {"research_time_basis": _research_time_basis_schema(request)}
-        ),
-    }
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": properties,
-        "required": list(properties),
-    }
-
-
-def _research_time_basis_schema(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    """Require the Agent's budget decision and rationale on live Reasoning routes."""
-
-    del request
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "decision": {
-                "type": "string",
-                "enum": [
-                    "continue",
-                    "pause",
-                    "redirect",
-                    "ask_human",
-                    "complete",
-                    "undetermined",
-                ],
-            },
-            "decision_rationale": {"type": "string", "minLength": 1},
-        },
-        "required": ["decision", "decision_rationale"],
-    }
-
-
-def _reasoning_autonomous_resume_schema(
-    request: ReasoningSkillRequest,
-) -> dict[str, object]:
-    next_cycle = _next_cycle_proposal_schema(request)
-    completion = _candidate_completion_schema(request)
-    return {
-        "oneOf": [
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "next_cycle_proposal": next_cycle,
-                    "candidate_completion": {"type": "null"},
-                },
-                "required": ["next_cycle_proposal", "candidate_completion"],
-            },
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "next_cycle_proposal": {"type": "null"},
-                    "candidate_completion": completion,
-                },
-                "required": ["next_cycle_proposal", "candidate_completion"],
-            },
-        ]
-    }
 
 
 def _reasoning_review_response_schema(request: ReasoningSkillRequest, final_output_schema: dict[str, object]) -> dict[str, object]:

@@ -452,17 +452,17 @@ def test_every_native_session_can_page_the_complete_live_catalog(root_kind):
 def test_live_bundle_channel_gates_other_role_effect_and_reconcile():
     gateway, _graph, _memory, _runtime = _gateway()
     ungranted = _issue(gateway, TARGET_ROOT_SEMANTIC_OPERATION_IDS, root_kind="target")
-    denied = _call(gateway, ungranted, "research_graph.question_relations.record", {})
+    denied = _call(gateway, ungranted, "research_graph.datasets.register", {})
     assert denied["isError"] is True
     assert denied["structuredContent"]["code"] == "capability_unavailable"
     assert denied["structuredContent"]["details"]["reason"] == "not_granted"
 
     explicit = _issue(
         gateway,
-        (*TARGET_ROOT_SEMANTIC_OPERATION_IDS, "research_graph.question_relations.record"),
+        (*TARGET_ROOT_SEMANTIC_OPERATION_IDS, "research_graph.datasets.register"),
         root_kind="target",
     )
-    owner_gated = _call(gateway, explicit, "research_graph.question_relations.record", {})
+    owner_gated = _call(gateway, explicit, "research_graph.datasets.register", {})
     assert owner_gated["isError"] is True
     assert owner_gated["structuredContent"]["code"] == "access.denied"
     assert owner_gated["structuredContent"]["owner"] == "agent"
@@ -572,7 +572,7 @@ def test_role_only_readers_report_owner_scope_before_handler(
     (
         ("research_graph.baselines.page", {}, ["items"]),
         ("research_graph.baselines.read", {"baseline_ref": "baseline:1"}, ["status"]),
-        ("research_graph.target_formal_results.read", {"target_ref": "target:1"}, ["items"]),
+        ("research_graph.target_formal_results.read", {"target_ref": "target:1"}, ["status"]),
         ("research_graph.formal_results.read", {"ref": "variant_run:1"}, ["status"]),
         ("research_graph.datasets.page", {}, ["kind"]),
         ("research_graph.datasets.read", {}, ["status"]),
@@ -657,8 +657,6 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
         "research_graph.literature.page",
         "research_graph.questions.page",
         "research_graph.question_history.read",
-        "research_graph.question_relations.read",
-        "research_graph.question_relations.record",
         "human_interaction.read",
         "agent_runtime.target_run.progress",
         "assistant.content.generate",
@@ -669,17 +667,12 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
         *("research_graph.environments." + action for action in ("page", "read", "register", "reference")),
     }
     opaque_inputs = {
-        "research_graph.literature.register": (("metadata",), ("asset_bindings", "items")),
-        "research_graph.literature.reference": (("reading_bindings", "items"),),
+        "research_graph.literature.register": (("metadata",),),
         "research_graph.datasets.register": (("metadata",),),
-        "research_graph.environments.register": (
-            ("metadata",),
-            ("selections", "items", "asset_binding"),
-        ),
+        "research_graph.environments.register": (("metadata",),),
         "research_memory.assets.intake": (
             ("intake", "source"),
             ("intake", "provenance"),
-            ("intake", "change", "evidence_bindings", "items"),
         ),
         "deepfetch_source_action": (("arguments",),),
     }
@@ -691,14 +684,10 @@ def test_formal_catalog_closes_commands_and_preserves_dynamic_research_content()
             assert_closed(tool["inputSchema"], opaque_inputs.get(tool["name"], ()))
             if tool["name"] == "research_memory.assets.intake":
                 intake = tool["inputSchema"]["properties"]["intake"]
-                binding = intake["properties"]["change"]["properties"]["evidence_bindings"]["items"]
-                assert set(binding["properties"]) == set(binding["required"]) == {
-                    "asset_ref", "version_ref", "content_hash", "manifest_hash", "receipt",
-                }
-                receipt = binding["properties"]["receipt"]
-                assert set(receipt["properties"]) == set(receipt["required"]) == {
-                    "issuer", "kind", "receipt_ref", "subject_ref", "payload_hash",
-                }
+                change_props = intake["properties"]["change"]["properties"]
+                assert "evidence_bindings" not in change_props
+                assert change_props["evidence_version_refs"]["type"] == "array"
+                assert change_props["evidence_version_refs"]["items"]["type"] == "string"
             if tool["name"] in owner_record_outputs:
                 assert tool["outputSchema"] == {"type": "object"}
             else:

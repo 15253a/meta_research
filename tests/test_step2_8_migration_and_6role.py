@@ -152,12 +152,12 @@ def test_run_only_6role_environment_and_flat_literature_candidates_roundtrip(tmp
 
         document = json.loads((workspace / "outputs/result.json").read_text(encoding="utf-8"))
         checkpoints = [
-            item["relative_path"] for item in document.get("retained_artifacts", []) if item["role"] == "checkpoint"
+            item["path"] for item in document.get("retained_artifacts", []) if item["role"] == "checkpoint"
         ]
-        document["metrics"] = {}
-        document["result_disposition"] = "uncertain"
-        document["formal_runs"] = [{
+        document["notes"] = "Run-only 6-role environment and flat literature candidates."
+        document["runs"] = [{
             "run_key": "run-only-lit",
+            "status": "executed",
             "checkpoint_paths": checkpoints,
             "artifact_paths": [
                 "logs/train.log",
@@ -168,35 +168,36 @@ def test_run_only_6role_environment_and_flat_literature_candidates_roundtrip(tmp
             "evaluations": [],
         }]
         document["retained_artifacts"] = [
-            *[{"role": "checkpoint", "relative_path": cp} for cp in checkpoints],
-            {"role": "log", "relative_path": "logs/train.log"},
-            {"role": "environment", "relative_path": "outputs/environments/env.json"},
-            {"role": "literature", "relative_path": "outputs/literature/paper-a.txt"},
-            {"role": "analysis", "relative_path": "outputs/analysis/note-a.md"},
+            *[{"role": "checkpoint", "path": cp} for cp in checkpoints],
+            {"role": "log", "path": "logs/train.log"},
+            {"role": "environment", "path": "outputs/environments/env.json"},
+            {"role": "literature", "path": "outputs/literature/paper-a.txt"},
+            {"role": "analysis", "path": "outputs/analysis/note-a.md"},
         ]
-        document["environment_candidates"] = [{
-            "artifact_path": "outputs/environments/env.json",
-            "name": "Python 3.10 environment",
-            "purpose": "Reproduce execution dependencies.",
-        }]
-        document["literature_candidates"] = [
-            {
-                "record_ref": "lit:paper-a",
-                "title": "Paper A",
-                "source": "arxiv:2501.0001",
-                "fulltext_status": "obtained",
-                "reading_summary": "Supports baseline feasibility.",
-                "artifact_path": "outputs/literature/paper-a.txt",
-            },
-            {
-                "record_ref": "lit:paper-b",
-                "title": "Paper B",
-                "source": "doi:10.1000/paper-b",
-                "fulltext_status": "missing",
-                "reading_summary": "Metadata only: abstract contradicts baseline.",
-                "artifact_path": None,
-            },
-        ]
+        document["candidates"] = {
+            "environments": [{
+                "path": "outputs/environments/env.json",
+                "summary": "Python 3.10 environment to reproduce execution dependencies.",
+            }],
+            "literature": [
+                {
+                    "record_ref": "lit:paper-a",
+                    "title": "Paper A",
+                    "source": "arxiv:2501.0001",
+                    "fulltext_status": "obtained",
+                    "summary": "Supports baseline feasibility.",
+                    "path": "outputs/literature/paper-a.txt",
+                },
+                {
+                    "record_ref": "lit:paper-b",
+                    "title": "Paper B",
+                    "source": "doi:10.1000/paper-b",
+                    "fulltext_status": "missing",
+                    "summary": "Metadata only: abstract contradicts baseline.",
+                    "path": None,
+                },
+            ],
+        }
         (workspace / "outputs/result.json").write_text(canonical_json(document), encoding="utf-8")
 
         accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
@@ -215,10 +216,10 @@ def test_run_only_6role_environment_and_flat_literature_candidates_roundtrip(tmp
         assert len(lit_cands) == 2
         obtained, missing = lit_cands
         assert obtained["fulltext_status"] == "obtained"
-        assert isinstance(obtained["asset_binding"], dict) and "reader" in obtained
+        assert "asset_binding" not in obtained and "reader" in obtained
         assert obtained["producers"][0]["role"] == "literature_asset"
         assert missing["fulltext_status"] == "missing"
-        assert missing["asset_binding"] is None and missing["producers"] == [] and "reader" not in missing
+        assert "asset_binding" not in missing and missing["producers"] == [] and "reader" not in missing
 
         graph_record = runtime.owners.research_graph.query_target_graph(authority.stage_request_ref)
 
@@ -229,6 +230,7 @@ def test_run_only_6role_environment_and_flat_literature_candidates_roundtrip(tmp
         content = call_gw("research_memory.content.read", **read_args, offset=0, limit=1024)
         assert content["text"] == "Paper A full text\n"
 
+        obtained_version_ref = read_args["version_ref"]
         reg = call_gw(
             "research_graph.literature.register",
             effect_id="reg-lit-a",
@@ -236,10 +238,10 @@ def test_run_only_6role_environment_and_flat_literature_candidates_roundtrip(tmp
             title="Paper A",
             source="arxiv:2501.0001",
             fulltext_status="obtained",
-            asset_bindings=[obtained["asset_binding"]],
+            selections=[{"version_ref": obtained_version_ref}],
         )["result"]
-        note_binding = next(
-            e.binding.as_dict() for e in manifest.entries if e.declared_relative_path == "outputs/analysis/note-a.md"
+        note_version_ref = next(
+            e.binding.version_ref for e in manifest.entries if e.declared_relative_path == "outputs/analysis/note-a.md"
         )
         quest_question_ref = call_gw("research_graph.questions.page", query="", offset=0, limit=1)["items"][0]["question_ref"]
         ref_res = call_gw(
@@ -250,9 +252,9 @@ def test_run_only_6role_environment_and_flat_literature_candidates_roundtrip(tmp
             research_ref=handle.target_ref,
             purpose="Cite Target-frozen literature and analysis note.",
             reading_summary="Supports baseline feasibility.",
-            reading_bindings=[obtained["asset_binding"], note_binding],
+            selections=[{"version_ref": obtained_version_ref}, {"version_ref": note_version_ref}],
         )["result"]
-        assert len(ref_res["reading_bindings"]) == 2
+        assert len(ref_res["selections"]) == 2
 
         commit = next(
             c for c in runtime.owners.research_graph.query_target_commits(authority.graph_ref)
@@ -292,16 +294,15 @@ def test_failed_evaluation_workproduct_receipt_3way_consistency(tmp_path: Path) 
         )
         document = json.loads((workspace / "outputs/result.json").read_text(encoding="utf-8"))
         checkpoints = [
-            item["relative_path"] for item in document.get("retained_artifacts", []) if item["role"] == "checkpoint"
+            item["path"] for item in document.get("retained_artifacts", []) if item["role"] == "checkpoint"
         ]
-        document["metrics"] = {}
-        document["result_disposition"] = "uncertain"
-        document["formal_runs"] = [{
+        document["notes"] = "Failed evaluation retained with failure report."
+        document["runs"] = [{
             "run_key": "failed-eval-run",
+            "status": "executed",
             "checkpoint_paths": checkpoints,
             "artifact_paths": ["logs/train.log"],
             "evaluations": [{
-                "attempt_key": "failed-eval",
                 "status": "failed",
                 "summary": "Diverged cleanly during verification.",
                 "verdict": "inconclusive",
@@ -309,9 +310,9 @@ def test_failed_evaluation_workproduct_receipt_3way_consistency(tmp_path: Path) 
             }],
         }]
         document["retained_artifacts"] = [
-            *[{"role": "checkpoint", "relative_path": cp} for cp in checkpoints],
-            {"role": "log", "relative_path": "logs/train.log"},
-            {"role": "analysis", "relative_path": "outputs/analysis/failure-report.md"},
+            *[{"role": "checkpoint", "path": cp} for cp in checkpoints],
+            {"role": "log", "path": "logs/train.log"},
+            {"role": "analysis", "path": "outputs/analysis/failure-report.md"},
         ]
         (workspace / "outputs/result.json").write_text(canonical_json(document), encoding="utf-8")
 
@@ -462,44 +463,37 @@ def test_cross_commit_shared_variant_run_runs_distinct_evaluations(tmp_path: Pat
             }
             if shared_run_ref is None:
                 checkpoints = []
-                retained = [{"role": "log", "relative_path": "logs/eval.log"}]
+                retained = [{"role": "log", "path": "logs/eval.log"}]
                 if auth.measurement_contract.checkpoint_policy == "required":
                     (ws / "outputs/shared.ckpt").write_bytes(b"ckpt-r")
                     checkpoints = ["outputs/shared.ckpt"]
-                    retained.append({"role": "checkpoint", "relative_path": "outputs/shared.ckpt"})
+                    retained.append({"role": "checkpoint", "path": "outputs/shared.ckpt"})
                 run_decl = {
                     "run_key": "shared-run",
+                    "status": "executed",
+                    "summary": "fixture-primary-run",
                     "checkpoint_paths": checkpoints,
                     "artifact_paths": ["logs/eval.log"],
-                    "evaluations": [{"attempt_key": "eval-1", "metrics": metrics, "artifact_paths": []}],
+                    "evaluations": [{"status": "executed", "metrics": metrics, "artifact_paths": []}],
                 }
             else:
-                retained = [{"role": "log", "relative_path": "logs/eval.log"}]
+                retained = [{"role": "log", "path": "logs/eval.log"}]
                 run_decl = {
                     "run_key": "shared-run",
+                    "status": "executed",
                     "variant_run_ref": shared_run_ref,
-                    "evaluations": [{"attempt_key": "eval-2", "metrics": metrics, "artifact_paths": ["logs/eval.log"]}],
+                    "evaluations": [{"status": "executed", "metrics": metrics, "artifact_paths": ["logs/eval.log"]}],
                 }
             doc = {
-                "schema_ref": auth.measurement_contract.result_schema_ref,
-                "metrics": metrics,
-                "result_disposition": "positive",
-                "formal_runs": [run_decl],
+                "notes": f"Completed {key}.",
+                "runs": [run_decl],
                 "retained_artifacts": retained,
             }
             if shared_run_ref is None:
-                doc["baseline_forward_contract"] = {
-                    "method_key": "test/accepted-baseline-prediction",
-                    "method_version": "1",
-                    "method_contract": {
-                        "schema_ref": "test/baseline-forward/v1",
-                        "input_role": "accepted baseline",
-                        "output_role": "frozen prediction",
-                    },
-                }
-                doc["variant_recipe"] = {
-                    "schema_ref": "test/variant-recipe/v1",
-                    "semantic_delta": "fixture-primary-run",
+                doc["baseline"] = {
+                    "key": "test/accepted-baseline-prediction",
+                    "version": "1",
+                    "description": "accepted baseline -> frozen prediction",
                 }
             (ws / "outputs/result.json").write_text(canonical_json(doc), encoding="utf-8")
             ev = TargetRootCompletionEvidence(
@@ -520,7 +514,9 @@ def test_cross_commit_shared_variant_run_runs_distinct_evaluations(tmp_path: Pat
                 measurement_authority=runtime.owners.research_graph,
             )
             frozen = fin.finalize(handle=handle, evidence=ev)
+            assert frozen.status == "rm_accepted", (frozen.status, frozen.pending_code, frozen.rejection_feedback)
             man = memory.query(frozen.manifest_ref)
+            assert man is not None
             acc = runtime.owners.research_graph.accept_target_commit_from_root_completion(
                 completion=lifecycle.query_completion(handle.target_ref),
                 manifest=man, result_document=man.result_document, idempotency_key=f"commit-{key}",
@@ -582,9 +578,11 @@ def test_rejected_manifest_m1_cannot_borrow_accepted_m2_commit(tmp_path: Path) -
         (workspace / "outputs/data/m1_only.txt").write_text("m1 unaccepted asset\n", encoding="utf-8")
         good_doc = json.loads((workspace / "outputs/result.json").read_text(encoding="utf-8"))
         bad_doc = json.loads(canonical_json(good_doc))
-        bad_doc["formal_runs"][0]["artifact_paths"].append("outputs/data/m1_only.txt")
-        bad_doc["formal_runs"][0]["evaluations"][0]["evaluation_ref"] = "does-not-exist"
-        bad_doc["retained_artifacts"].append({"role": "data", "relative_path": "outputs/data/m1_only.txt"})
+        bad_doc["runs"][0]["artifact_paths"].append("outputs/data/m1_only.txt")
+        bad_doc["runs"][0]["evaluations"].append(
+            {"status": "executed", "evaluation_attempt_ref": "evaluation_attempt_nonexistent"}
+        )
+        bad_doc["retained_artifacts"].append({"role": "data", "path": "outputs/data/m1_only.txt"})
         (workspace / "outputs/result.json").write_text(canonical_json(bad_doc), encoding="utf-8")
 
         finalizer = TargetRunFinalizer(

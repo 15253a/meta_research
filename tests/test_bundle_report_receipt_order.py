@@ -32,9 +32,18 @@ def _finish_native_target(runtime, graph, target, dispatch):
     candidate_projection = owner.research_graph.accept_target_candidate_projection(
         target_ref=key, idempotency_key=f'candidate:{key}')
     launch_request = owner.research_graph.query_target_launch_request(key)
-    owner.agent_runtime.admit_target_launch(launch_request,
-        dispatch_decision_ref=dispatch.decision_ref, idempotency_key=f'launch:{key}')
     launch = owner.agent_runtime.query_admitted_target_launch(key)
+    if launch is None:
+        if len(dispatch.selected_target_refs) > 1:
+            for peer_ref in dispatch.selected_target_refs:
+                owner.research_graph.accept_target_candidate_projection(
+                    target_ref=peer_ref, idempotency_key=f'candidate:{peer_ref}')
+            owner.agent_runtime.settle_bundle_dispatch_launches(
+                dispatch.decision_ref, authorizations={})
+        else:
+            owner.agent_runtime.admit_target_launch(launch_request,
+                dispatch_decision_ref=dispatch.decision_ref, idempotency_key=f'launch:{key}')
+        launch = owner.agent_runtime.query_admitted_target_launch(key)
     assert launch is not None
     candidate, formal_plan = candidate_projection.candidate, projection.formal_plan
     scope = canonical_target_scope_binding(target_ref=key, target_run_ref=launch.target_run_ref,
@@ -68,32 +77,36 @@ def _finish_native_target(runtime, graph, target, dispatch):
     (workspace / 'implementation/train.py').write_text("print('fixture')\n")
     (workspace / 'outputs').mkdir()
     (workspace / 'logs').mkdir()
-    result = {'metrics': {metric: float(i + 1) for i, metric in enumerate(
-        authority.measurement_contract.protocol_version.required_metric_keys)},
-        'result_disposition': 'positive', 'schema_ref': authority.measurement_contract.result_schema_ref,
-        'baseline_forward_contract': {
-            'method_key': 'test/accepted-baseline-prediction',
-            'method_version': '1',
-            'method_contract': {
-                'schema_ref': 'test/baseline-forward/v1',
-                'input_role': 'accepted baseline',
-                'output_role': 'frozen prediction',
-            },
-        },
-        'variant_recipe': {
-            'schema_ref': 'test/variant-recipe/v1',
-            'semantic_delta': 'fixture-primary-run',
-        }}
-    (workspace / 'outputs/result.json').write_text(canonical_json(result))
+    metrics = {metric: float(i + 1) for i, metric in enumerate(
+        authority.measurement_contract.protocol_version.required_metric_keys)}
     (workspace / 'logs/train.log').write_text('fixture execution complete\n')
-    artifacts = [{'role': 'implementation', 'relative_path': 'implementation'},
-        {'role': 'result', 'relative_path': 'outputs/result.json'},
-        {'role': 'log', 'relative_path': 'logs/train.log'}]
+    retained = [{'role': 'log', 'path': 'logs/train.log'}]
+    checkpoint_paths = []
     if authority.measurement_contract.checkpoint_policy == 'required':
         (workspace / 'outputs/final.ckpt').write_bytes(b'fixture-checkpoint')
-        artifacts.append({'role': 'checkpoint', 'relative_path': 'outputs/final.ckpt'})
+        retained.append({'role': 'checkpoint', 'path': 'outputs/final.ckpt'})
+        checkpoint_paths.append('outputs/final.ckpt')
+    result = {
+        'baseline': {
+            'key': 'test/accepted-baseline-prediction',
+            'version': '1',
+            'description': 'accepted baseline -> frozen prediction',
+        },
+        'notes': 'Fixture native root completed.',
+        'retained_artifacts': retained,
+        'runs': [
+            {
+                'run_key': 'primary',
+                'status': 'executed',
+                'summary': 'fixture-primary-run',
+                'variant': {'semantic_delta': 'fixture-primary-run'},
+                'artifact_paths': ['logs/train.log'],
+                'checkpoint_paths': checkpoint_paths,
+                'evaluations': [{'status': 'executed', 'metrics': metrics}],
+            }
+        ],
+    }
     final_text = "Fixture native root completed."
-    result["retained_artifacts"] = [a for a in artifacts if a["role"] not in {"result", "implementation"}]
     (workspace / "outputs/result.json").write_text(canonical_json(result))
     evidence = TargetRootCompletionEvidence(target_ref=key, target_run_ref=handle.target_run_ref,
         attempt_ref=handle.execution_attempt_ref, attempt_generation=admission.run.attempt_generation,
@@ -122,17 +135,21 @@ def committed_targets(tmp_path):
         closures = []
         closure, source, projection = _finish_native_target(runtime, graph, target, dispatch)
         closures.append(closure)
-        for _step in range(16):
-            runtime.bundle_stage.process_once()
-            decisions = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
-            dispatch = decisions[-1]
-            if dispatch.selected_target_refs and target.target_ref not in dispatch.selected_target_refs:
-                selected, = dispatch.selected_target_refs
-                second = next(value for value in graph.targets if value.target_ref == selected)
-                if runtime.owners.research_graph.query_target_candidate_projection(target_ref=second.target_ref) is not None:
-                    break
+        if len(dispatch.selected_target_refs) > 1:
+            second_ref = next(ref for ref in dispatch.selected_target_refs if ref != target.target_ref)
+            second = next(value for value in graph.targets if value.target_ref == second_ref)
         else:
-            raise AssertionError('Second native Target was not dispatched')
+            for _step in range(16):
+                runtime.bundle_stage.process_once()
+                decisions = runtime.owners.agent_runtime.query_bundle_dispatch_decisions(run.run_ref)
+                dispatch = decisions[-1]
+                if dispatch.selected_target_refs and target.target_ref not in dispatch.selected_target_refs:
+                    selected, = dispatch.selected_target_refs
+                    second = next(value for value in graph.targets if value.target_ref == selected)
+                    if runtime.owners.research_graph.query_target_candidate_projection(target_ref=second.target_ref) is not None:
+                        break
+            else:
+                raise AssertionError('Second native Target was not dispatched')
         closure, source, projection = _finish_native_target(runtime, graph, second, dispatch)
         closures.append(closure)
         graph = runtime.owners.research_graph.query_target_graph(run.request_ref)

@@ -241,7 +241,7 @@ def test_public_cleanup_reclaims_retired_cycle_and_companion_but_preserves_spool
         # allocated native root. Only its historical observation binds the ID.
         from test_target_root_observations import _event
         lease = "retired-target-fixture"
-        name = canonical_hash({"workspace_ref": lease})
+        name = lease
         old_directory = runtime.target_run_runtime._target_agent._workspace_root / name
         old_directory.mkdir()
         pending = old_directory / ".target-completion-intakes"

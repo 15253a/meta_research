@@ -451,18 +451,14 @@ def compose_runtime_prompt(prompt: str, conditions: str) -> str:
     return f"{_PREFIX}{len(conditions)}]\n{conditions}\n\n{prompt}"
 
 
-_MOUNTED_MATERIALS_MARKER = (
-    "Mounted server materials (persistent read-only references, directly accessible on host "
-    "or via human_interaction.read with entry_kind=\"materials\"): "
-)
-
-
 def resume_runtime_conditions(conditions: str, previous: tuple[str, ...], *, ordered=False) -> str:
+    if not conditions:
+        return ""
     if not previous:
         return conditions
-    current_values, current_directories, current_mounted = _runtime_prompt_values(conditions)
+    current_values = _runtime_prompt_values(conditions)
     observed = [_runtime_prompt_values(value) for value in previous]
-    if not current_values and current_directories is None and current_mounted is None:
+    if not current_values:
         compared = previous[:1] if ordered else previous
         return "" if all(value == conditions for value in compared) else conditions
     updates = {}
@@ -476,7 +472,7 @@ def resume_runtime_conditions(conditions: str, previous: tuple[str, ...], *, ord
             updates[field] = snapshot
             known_policies = [
                 values["research_time"].get("budget_policy")
-                for values, _, _ in observed
+                for values in observed
                 if isinstance(values.get("research_time"), dict)
             ]
             if ordered:
@@ -485,7 +481,7 @@ def resume_runtime_conditions(conditions: str, previous: tuple[str, ...], *, ord
             if not known_policies or any(policy != current_policy for policy in known_policies):
                 time_policy_changed = True
         else:
-            known = [values[field] for values, _, _ in observed if field in values]
+            known = [values[field] for values in observed if field in values]
             if ordered:
                 known = known[:1]
             if not known or any(item != value for item in known):
@@ -497,51 +493,6 @@ def resume_runtime_conditions(conditions: str, previous: tuple[str, ...], *, ord
             lines.append(_RESEARCH_TIME_GUIDANCE.rstrip())
         if "research_style" in updates:
             lines.append(render_research_style(updates["research_style"]))
-    if current_directories is not None:
-        prior_lists = [directories for _, directories, _ in observed if directories is not None]
-        if ordered:
-            prior_lists = prior_lists[:1]
-        current_by_ref = {item["workspace_ref"]: item for item in current_directories}
-        known_refs = {item["workspace_ref"] for directories in prior_lists for item in directories}
-        changed = [item for ref, item in current_by_ref.items()
-                   if not prior_lists or any(item not in directories for directories in prior_lists)]
-        removed = sorted(known_refs - current_by_ref.keys())
-        if changed or removed:
-            lines.append("工作目录授权更新=" + json.dumps({"directories": current_directories,
-                "removed_workspace_refs": removed}, ensure_ascii=False, separators=(",", ":")))
-    current_mounted_page = _mounted_materials_page_from_conditions(conditions)
-    observed_mounted_pages = [_mounted_materials_page_from_conditions(value) for value in previous]
-    prior_mounted_entries = [
-        (mounted, page)
-        for (_, _, mounted), page in zip(observed, observed_mounted_pages)
-        if mounted is not None
-    ]
-    if ordered:
-        prior_mounted_entries = prior_mounted_entries[:1]
-    prior_mounted_lists = [mounted for mounted, _ in prior_mounted_entries]
-    prior_mounted_pages = [page for _, page in prior_mounted_entries]
-    if current_mounted is not None or prior_mounted_lists:
-        current_list = current_mounted or []
-        current_by_ref = {item["reference_ref"]: item for item in current_list}
-        known_refs = {item["reference_ref"] for mounted in prior_mounted_lists for item in mounted}
-        changed = [item for item in current_list
-                   if not prior_mounted_lists or any(item not in mounted for mounted in prior_mounted_lists)]
-        removed = sorted(known_refs - current_by_ref.keys())
-        has_page_info = current_mounted_page is not None or any(
-            page is not None for page in prior_mounted_pages
-        )
-        page_changed = has_page_info and (
-            not prior_mounted_pages
-            or any(page != current_mounted_page for page in prior_mounted_pages)
-        )
-        if changed or removed or page_changed:
-            payload: dict[str, object] = {
-                "mounted_materials": current_list,
-                "removed_reference_refs": removed,
-            }
-            if has_page_info:
-                payload["mounted_materials_page"] = current_mounted_page
-            lines.append("挂载材料授权更新=" + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     return "\n".join(lines)
 
 
@@ -554,7 +505,7 @@ def runtime_conditions_from_prompt(prompt: str) -> str:
 
 
 def _runtime_prompt_values(conditions):
-    values, directories, mounted = {}, None, None
+    values = {}
     for line in conditions.splitlines():
         if line.startswith("当前运行条件更新="):
             values.update(json.loads(line.split("=", 1)[1]))
@@ -562,32 +513,7 @@ def _runtime_prompt_values(conditions):
             value = json.loads(line)
             if "quest_ref" in value and "revision" in value:
                 values.update(value)
-        elif line.startswith(_MOUNTED_MATERIALS_MARKER):
-            mounted = json.loads(line.split(_MOUNTED_MATERIALS_MARKER, 1)[1])
-        elif line.startswith("挂载材料授权更新="):
-            mounted = json.loads(line.split("=", 1)[1])["mounted_materials"]
-        elif line.startswith("工作目录授权更新="):
-            directories = json.loads(line.split("=", 1)[1])["directories"]
-        elif "Work directories: " in line:
-            directories = json.loads(line.split("Work directories: ", 1)[1])
-    return values, directories, mounted
-
-
-_MOUNTED_MATERIALS_PAGE_MARKER = "Mounted server materials page: "
-
-
-def _mounted_materials_page_from_conditions(conditions: str) -> dict[str, object] | None:
-    page = None
-    for line in conditions.splitlines():
-        if line.startswith(_MOUNTED_MATERIALS_PAGE_MARKER):
-            page = json.loads(line.split(_MOUNTED_MATERIALS_PAGE_MARKER, 1)[1])
-        elif line.startswith("挂载材料授权更新="):
-            parsed = json.loads(line.split("=", 1)[1])
-            if "mounted_materials_page" in parsed:
-                page = parsed["mounted_materials_page"]
-            else:
-                page = None
-    return page
+    return values
 
 
 def split_runtime_prompt(prompt: str) -> tuple[str, str]:

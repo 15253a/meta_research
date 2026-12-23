@@ -11,12 +11,16 @@ from test_formal_run_snapshots import _scenario
 
 
 def _declare_candidates(document):
-    document["dataset_candidates"] = [{
-        "artifact_path": "outputs/data/run1.txt", "name": "Squared observations",
-        "purpose": "Reuse the actual retained observations."}]
-    document["environment_candidates"] = [{
-        "artifact_path": "outputs/data/run1.txt", "name": "Simulator fixture",
-        "purpose": "Use the same observations as simulator fixtures."}]
+    document["candidates"] = {
+        "datasets": [{
+            "path": "outputs/data/run1.txt",
+            "summary": "Reuse the actual retained observations.",
+        }],
+        "environments": [{
+            "path": "outputs/data/run1.txt",
+            "summary": "Use the same observations as simulator fixtures.",
+        }],
+    }
 
 
 def _bundle_channel(runtime):
@@ -66,19 +70,18 @@ def test_bundle_reads_exact_accepted_resource_candidates_with_actual_producers(t
         assert candidates["target_run_ref"] == handle.target_run_ref
         assert candidates["target_commit_ref"] == commit.target_commit_ref
         assert candidates["manifest_ref"] == manifest.manifest_ref
-        assert candidates["manifest_receipt"] == manifest.receipt.as_public_dict()
+        assert "manifest_receipt" not in candidates
         entry = next(entry for entry in manifest.entries
                      if entry.declared_relative_path == "outputs/data/run1.txt")
         first = next(item for item in facts["items"] if item["run_key"] == "first")
         role = next(item for item in first["run_artifacts"] if item["version_ref"] == entry.binding.version_ref)
-        for kind, name, purpose in (("dataset_candidates", "Squared observations",
-                                    "Reuse the actual retained observations."),
-                                   ("environment_candidates", "Simulator fixture",
-                                    "Use the same observations as simulator fixtures.")):
+        for kind, summary in (("dataset_candidates", "Reuse the actual retained observations."),
+                              ("environment_candidates", "Use the same observations as simulator fixtures.")):
             candidate, = candidates[kind]
-            assert candidate["artifact_path"] == "outputs/data/run1.txt"
-            assert (candidate["name"], candidate["purpose"]) == (name, purpose)
-            assert candidate["asset_binding"] == entry.binding.as_dict()
+            assert candidate["path"] == "outputs/data/run1.txt"
+            assert candidate["summary"] == summary
+            assert "asset_binding" not in candidate
+            assert candidate["reader"]["arguments"]["version_ref"] == entry.binding.version_ref
             producer, = candidate["producers"]
             assert (producer["subject_kind"], producer["subject_ref"], producer["role"], producer["role_ref"]) == (
                 "variant_run", first["variant_run_ref"], "data_asset", role["role_ref"])
@@ -88,9 +91,12 @@ def test_bundle_reads_exact_accepted_resource_candidates_with_actual_producers(t
 
 def test_environment_snapshot_candidate_keeps_its_exact_implementing_run(tmp_path):
     def declare(document):
-        document["environment_candidates"] = [{
-            "artifact_path": "implementation/v1", "name": "Squared simulator",
-            "purpose": "Reuse the exact first simulator implementation."}]
+        document["candidates"] = {
+            "environments": [{
+                "path": "implementation/v1",
+                "summary": "Reuse the exact first simulator implementation.",
+            }]
+        }
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path, declare)
     try:
         manifest, _ = _accept(runtime, lifecycle, memory, handle, evidence, finalizer)
@@ -99,7 +105,7 @@ def test_environment_snapshot_candidate_keeps_its_exact_implementing_run(tmp_pat
         candidate, = facts["resource_candidates"]["environment_candidates"]
         entry = next(entry for entry in manifest.entries if entry.declared_relative_path == "implementation/v1")
         first = next(item for item in facts["items"] if item["run_key"] == "first")
-        assert candidate["asset_binding"] == entry.binding.as_dict()
+        assert candidate["reader"]["arguments"]["version_ref"] == entry.binding.version_ref
         producer, = candidate["producers"]
         assert producer["subject_ref"] == first["variant_run_ref"]
         assert producer["subject_kind"] == "variant_run"
@@ -112,10 +118,13 @@ def test_environment_snapshot_candidate_keeps_its_exact_implementing_run(tmp_pat
 
 def test_implementation_candidate_ignores_nonexecuted_work_without_a_run_key(tmp_path):
     def declare(document):
-        document["formal_runs"].append({"status": "cancelled"})
-        document["environment_candidates"] = [{
-            "artifact_path": "implementation/v1", "name": "Squared simulator",
-            "purpose": "Reuse the implementation of actual executed work."}]
+        document["runs"].append({"status": "not_executed"})
+        document["candidates"] = {
+            "environments": [{
+                "path": "implementation/v1",
+                "summary": "Reuse the implementation of actual executed work.",
+            }]
+        }
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path, declare)
     try:
         _accept(runtime, lifecycle, memory, handle, evidence, finalizer)
@@ -137,26 +146,28 @@ def test_bundle_registers_one_original_for_dataset_and_environment_and_successor
         facts = _accepted(_call(runtime, channel, "research_graph.target_formal_results.read", target_ref=handle.target_ref))
         candidate, = facts["resource_candidates"]["dataset_candidates"]
         environment_candidate, = facts["resource_candidates"]["environment_candidates"]
+        candidate_version_ref = candidate["reader"]["arguments"]["version_ref"]
+        env_version_ref = environment_candidate["reader"]["arguments"]["version_ref"]
         graph = runtime.owners.research_graph.query_target_graph(
             runtime.bundle_stage.query_current()["stage_run_request"]["request_ref"])
         question_ref = runtime.owners.advancement_engine.query_bundle_stage_request(
             graph.cycle_ref).accepted_question.question_ref
         dataset = _accepted(_call(runtime, channel, "research_graph.datasets.register",
             effect_id="retained-observations", semantic_key="squared:observations",
-            name=candidate["name"], meaning=candidate["purpose"],
-            selections=[{"version_ref": candidate["selection"]["asset_binding"]["version_ref"], "path": candidate["selection"]["path"]}]))["result"]
+            name="Squared observations", meaning=candidate["summary"],
+            selections=[{"version_ref": candidate_version_ref, "path": candidate["selection"]["path"]}]))["result"]
         reference = _accepted(_call(runtime, channel, "research_graph.datasets.reference",
             effect_id="observation-use", dataset_ref=dataset["dataset_ref"],
-            question_ref=question_ref, research_ref=handle.target_ref, purpose=candidate["purpose"]))["result"]
+            question_ref=question_ref, research_ref=handle.target_ref, purpose=candidate["summary"]))["result"]
         environment = _accepted(_call(runtime, channel, "research_graph.environments.register",
             effect_id="fixture-environment", semantic_key="squared:fixtures",
-            name=environment_candidate["name"], meaning=environment_candidate["purpose"],
+            name="Simulator fixture", meaning=environment_candidate["summary"],
             source="Retained first simulator run in " + handle.target_ref,
-            selections=[{"version_ref": environment_candidate["selection"]["asset_binding"]["version_ref"], "path": environment_candidate["selection"]["path"]}]))["result"]
+            selections=[{"version_ref": env_version_ref, "path": environment_candidate["selection"]["path"]}]))["result"]
         environment_reference = _accepted(_call(runtime, channel, "research_graph.environments.reference",
             effect_id="fixture-use", environment_ref=environment["environment_ref"],
             question_ref=question_ref, research_ref=candidate["producers"][0]["subject_ref"],
-            purpose=environment_candidate["purpose"]))["result"]
+            purpose=environment_candidate["summary"]))["result"]
         assert _accepted(_call(runtime, channel, "effects.reconcile",
             operation_id="research_graph.datasets.register",
             effect_id="retained-observations"))["result"] == dataset
@@ -181,15 +192,22 @@ def test_bundle_registers_one_original_for_dataset_and_environment_and_successor
             return _accepted(response["result"])
 
         assert read("research_graph.datasets.page", query="squared:observations")["items"][0]["dataset_ref"] == dataset["dataset_ref"]
-        assert read("research_graph.datasets.read", dataset_ref=dataset["dataset_ref"])["result"]["selections"] == [{"version_ref": candidate["asset_binding"]["version_ref"], "path": candidate["selection"]["path"]}]
+        dataset_drawer = read("research_graph.datasets.read", dataset_ref=dataset["dataset_ref"])["result"]
+        assert [item["selection"] for item in dataset_drawer["items"]] == [
+            {"version_ref": candidate_version_ref, "path": candidate["selection"]["path"]}
+        ]
         assert read("research_graph.datasets.read", dataset_reference_ref=reference["dataset_reference_ref"])["result"]["dataset_reference_ref"] == reference["dataset_reference_ref"]
         assert read("research_graph.environments.page", query="squared:fixtures")["items"][0]["environment_ref"] == environment["environment_ref"]
         assert read("research_graph.environments.read", environment_reference_ref=environment_reference["environment_reference_ref"])["result"]["environment_reference_ref"] == environment_reference["environment_reference_ref"]
         for source_ref in (dataset["dataset_ref"], environment["environment_ref"]):
             content = read("research_memory.content.read", source_ref=source_ref,
-                version_ref=candidate["asset_binding"]["version_ref"], offset=0, limit=1024)
+                version_ref=candidate_version_ref, offset=0, limit=1024)
             assert content["text"] == "36\n"
-            assert content["asset_binding"] == candidate["asset_binding"]
+            assert content["selection"] == {
+                "version_ref": candidate_version_ref,
+                "path": candidate["selection"]["path"],
+            }
+            assert "asset_binding" not in content
         unchanged = _accepted(_call(runtime, channel, "research_graph.target_formal_results.read", target_ref=handle.target_ref))
         assert unchanged["items"] == facts["items"]
         assert unchanged["resource_candidates"] == facts["resource_candidates"]
@@ -212,17 +230,21 @@ def test_candidate_read_preserves_exact_content_and_current_corrected_producer(t
             role_ref=original["role_ref"], to_subject_kind="variant_run",
             to_subject_ref=second["variant_run_ref"], reason="Correct attribution after checking the work record.",
             quest_ref=graph.quest_ref, idempotency_key="correct-resource-producer")
+        expected_adjustment = {
+            k: v for k, v in adjustment.items()
+            if k not in {"payload_hash", "receipt", "receipt_hash"}
+        }
         after = _accepted(_call(runtime, channel, "research_graph.target_formal_results.read", target_ref=handle.target_ref))
         for kind in ("dataset_candidates", "environment_candidates"):
             corrected, = after["resource_candidates"][kind]
             producer, = corrected["producers"]
-            assert corrected["asset_binding"] == candidate["asset_binding"]
+            assert corrected["reader"] == candidate["reader"]
             assert (producer["subject_kind"], producer["subject_ref"]) == ("variant_run", second["variant_run_ref"])
             assert (producer["accepted_subject_kind"], producer["accepted_subject_ref"]) == (
                 original["subject_kind"], original["subject_ref"])
             assert producer["role_ref"] == original["role_ref"]
-            assert producer["receipt"] == original["receipt"]
-            assert producer["attribution_adjustments"] == [adjustment]
+            assert "receipt" not in producer
+            assert producer["attribution_adjustments"] == [expected_adjustment]
     finally:
         runtime.close()
 
@@ -283,7 +305,7 @@ def test_frozen_candidates_are_unavailable_until_target_commit_acceptance(tmp_pa
             "research_graph.target_formal_results.read", target_ref=handle.target_ref))
         assert facts["resource_candidates"] == {
             "status": "not_found", "target_ref": handle.target_ref, "target_run_ref": None,
-            "target_commit_ref": None, "manifest_ref": None, "manifest_receipt": None,
+            "target_commit_ref": None, "manifest_ref": None,
             "dataset_candidates": [], "environment_candidates": [], "literature_candidates": []}
     finally:
         runtime.close()
@@ -291,8 +313,7 @@ def test_frozen_candidates_are_unavailable_until_target_commit_acceptance(tmp_pa
 
 def test_empty_accepted_candidates_create_no_resource_registrations(tmp_path):
     def declare(document):
-        document["dataset_candidates"] = []
-        document["environment_candidates"] = []
+        document["candidates"] = {"datasets": [], "environments": []}
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path, declare)
     try:
         _accept(runtime, lifecycle, memory, handle, evidence, finalizer)
@@ -310,8 +331,7 @@ def test_empty_accepted_candidates_create_no_resource_registrations(tmp_path):
 def test_run_only_resource_handoff_does_not_manufacture_an_assessment(tmp_path):
     def declare(document):
         _declare_candidates(document)
-        document["metrics"] = {}
-        for run in document["formal_runs"]:
+        for run in document["runs"]:
             run["evaluations"] = []
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path, declare)
     try:
@@ -357,7 +377,7 @@ def test_resource_candidates_remain_quest_scoped_and_stale_root_cannot_read_them
         foreign = channel(_scope(runtime, quest_ref="foreign-quest", run_ref="foreign-resource-reader",
             root_ref="foreign-resource-root"))
         denied = read(foreign)
-        assert denied.get("isError") and "formal_result_quest_scope_invalid" in str(denied)
+        assert _accepted(denied) == {"status": "not_found", "result": None}
         own_scope = _scope(runtime, quest_ref=graph.quest_ref,
             run_ref="scope-resource-reader", root_ref="scope-resource-root")
         old = channel(own_scope)

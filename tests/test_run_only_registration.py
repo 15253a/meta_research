@@ -26,11 +26,12 @@ def _declare(workspace, evidence):
     path = workspace / "outputs/result.json"
     document = json.loads(path.read_text())
     paths = [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts if artifact.role == "checkpoint"]
-    document["formal_runs"] = [
+    document["runs"] = [
         {"run_key": "actual-a", "status": "executed", "checkpoint_paths": paths,
-         "evaluations": [{"attempt_key": "missing-prerequisite", "status": "blocked"}]},
+         "artifact_paths": ["logs/train.log"],
+         "evaluations": [{"status": "not_executed"}]},
         {"run_key": "actual-b", "status": "executed", "checkpoint_paths": [], "evaluations": []},
-        {"run_key": "never-executed", "status": "cancelled"},
+        {"run_key": "never-executed", "status": "not_executed"},
     ]
     path.write_text(canonical_json(document))
     return path, document
@@ -40,8 +41,6 @@ def test_unassessed_runs_are_accepted_replayable_and_do_not_invent_assessments(t
     runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         path, document = _declare(workspace, evidence)
-        document["metrics"] = {}
-        path.write_text(canonical_json(document))
         finalizer = _finalizer(runtime, lifecycle, memory, evidence)
         completed = finalizer.finalize(handle=handle, evidence=evidence)
         assert completed.status == "completed"
@@ -90,7 +89,7 @@ def test_unassessed_run_query_rechecks_original_binding_and_rolls_back_invalid_i
     runtime, lifecycle, memory, _, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         path, document = _declare(workspace, evidence)
-        document["formal_runs"][1]["variant_ref"] = "missing-variant"
+        document["runs"][1]["variant_ref"] = "missing-variant"
         path.write_text(canonical_json(document))
         rejected = _finalizer(runtime, lifecycle, memory, evidence).finalize(handle=handle, evidence=evidence)
         assert rejected.status == "revision_required"
@@ -156,13 +155,13 @@ def test_reusing_a_run_rejects_changed_inputs_or_another_runs_valid_binding(tmp_
 
 
 def test_explicit_nonexecution_never_becomes_an_unassessed_run():
-    document = {"formal_runs": [{"run_key": "claimed-run", "status": "executed", "evaluations": []}],
+    document = {"runs": [{"run_key": "claimed-run", "status": "executed", "evaluations": []}],
         "execution_hierarchy": {"variant_run": {"status": "not_instantiated"},
                                 "evaluation_attempt": {"status": "not_started"}},
         "input_admission": {"variant_run_count": 0, "evaluation_attempt_count": 0,
                             "training_process_started": False, "evaluation_process_started": False}}
     assert _unassessed_inventory(document) is None
-    assert _unassessed_inventory({"formal_runs": [{"run_key": "cancelled", "status": "cancelled"}]}) is None
+    assert _unassessed_inventory({"runs": [{"run_key": "cancelled", "status": "not_executed"}]}) is None
 
 
 def test_exact_asset_version_can_be_selected_from_accepted_receipt():
@@ -180,7 +179,7 @@ def test_exact_asset_version_can_be_selected_from_accepted_receipt():
         manifest_ref="manifest", payload_hash="manifest-hash", receipt=receipt,
         schema_ref=SELECTION_MANIFEST_SCHEMA, selections=(implementation,),
         entries=(SimpleNamespace(as_dict=lambda: implementation),),
-        result_document=SimpleNamespace(as_dict=lambda: {'formal_runs': [{'run_key': 'actual'}]}))
+        result_document=SimpleNamespace(as_dict=lambda: {'runs': [{'run_key': 'actual'}]}))
     target = SimpleNamespace(target_ref="target", spec_hash="spec-hash")
     authority = SimpleNamespace(authority_ref="authority", authority_hash="authority-hash")
     source_owner = SimpleNamespace(

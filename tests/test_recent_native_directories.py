@@ -3,8 +3,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from meta_research.delivery_scope import (
+    WORK_DIRECTORIES_UPDATE_PREFIX,
+    build_delivered_scope_snapshot,
+    render_continuation_scope_prompt,
+)
 from meta_research.root_workspace import RootWorkspaces, WorkspaceBinding, WorkspaceLocation
-from meta_research.runtime_conditions import resume_runtime_conditions
 
 
 def test_native_paths_follow_the_foregrounds_three_cycle_window(tmp_path):
@@ -39,15 +43,18 @@ def test_native_paths_follow_the_foregrounds_three_cycle_window(tmp_path):
     assert all((Path(item['directory']) / 'observation').read_text() == item['cycle_ref'] for item in entries)
     assert not missing.directory.exists()
 
-    # A native session may still carry the full directory records from an earlier release.
-    previous = 'Work directories: ' + json.dumps(entries)
+    baseline = build_delivered_scope_snapshot(host.current_delivery_scope(current))
     ae.query_recent_workspace_cycles = lambda quest: ('newer', 'now', 'previous1')
-    current_prompt = host.native_directory_prompt(current)
-    update = resume_runtime_conditions(current_prompt, (previous,), ordered=True)
+    current_scope = host.current_delivery_scope(current)
+    update = render_continuation_scope_prompt(current_scope, baseline_scope=baseline, dirty=False)
+    assert update.startswith(WORK_DIRECTORIES_UPDATE_PREFIX)
     changed = json.loads(update.split('=', 1)[1])
-    assert changed['removed_workspace_refs'] == [cycles['previous2'][1].workspace_ref]
-    assert {row['workspace_ref'] for row in changed['directories']} == {
+    assert changed['mode'] == 'delta'
+    assert changed['removed'] == [cycles['previous2'][1].workspace_ref]
+    assert changed['added'] == []
+    assert {row['workspace_ref'] for row in current_scope['work_directories']} == {
         item.workspace_ref for cycle in ('now', 'previous1') for item in cycles[cycle]}
-    assert all(set(row) == {'workspace_ref', 'work_ref', 'root_kind', 'workspace_kind', 'quest_ref', 'cycle_ref',
-                            'directory', 'access', 'purpose'} for row in changed['directories'])
-    assert resume_runtime_conditions(current_prompt, (update, previous), ordered=True) == ''
+    assert all(set(row) == {'workspace_ref', 'root_kind', 'cycle_ref', 'directory', 'access'}
+               for row in current_scope['work_directories'])
+    next_baseline = build_delivered_scope_snapshot(current_scope)
+    assert render_continuation_scope_prompt(current_scope, baseline_scope=next_baseline, dirty=False) == ''

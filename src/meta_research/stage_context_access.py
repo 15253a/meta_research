@@ -230,7 +230,7 @@ def stage_context_operations(*, advancement_engine, agent_runtime, research_grap
     page_cache = ExactContextPages()
     return (SemanticOperation(semantic_operation_id=STAGE_CONTEXT_OPERATION_ID,
         owning_module='research_memory',
-        description='Unified UTF-8 byte reader for the 8 frozen stage handoff aspects: 5 shared (context_pack, question, literature_records, scientific_outcome, predecessor_closure) and 3 Bundle-only (bundle_initial_target_plan, bundle_target, bundle_target_commit). context_pack_ref is optional on authenticated stage channels. All sources use UTF-8 byte offsets (offset_unit="utf8_bytes", default 16384, max 65536).',
+        description='Unified UTF-8 byte reader for the 8 frozen stage handoff aspects: 5 shared (context_pack, question, literature_records, scientific_outcome [6-field outcome + next_cycle/complete_quest transition], predecessor_closure) and 3 Bundle-only (bundle_initial_target_plan, bundle_target, bundle_target_commit). context_pack_ref is optional on authenticated stage channels. All sources use UTF-8 byte offsets (offset_unit="utf8_bytes", default 16384, max 65536).',
         return_description='Returns exact frozen stage data in canonical 8-key BytePageEnvelope ({source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}) with content_hash; complete=true and next_offset=null on EOF/empty.',
         error_descriptions={
             'semantic_call_scope_stale': 'The current stage root, attempt or fence no longer matches the Owner; recover through the current authorized root.',

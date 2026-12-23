@@ -23,11 +23,10 @@ from meta_research.quest_drafting import (
 
 _QUESTION = {
     "title": "证据角色与资产保管分离",
-    "unknown_statement": "尚不明确精确资产版本能否安全进入 ContextPack。",
-    "answer_shape": "形成带可核验 Evidence 引用的结论。",
-    "applicability_scope": "当前本地 Quest。",
-    "background_context": "验证 RG 只拥有语义角色。",
-    "requirements_constraints": "不得把角色写回 RM。",
+    "objective": "尚不明确精确资产版本能否安全进入 ContextPack。",
+    "completion_criteria": "形成带可核验 Evidence 引用的结论。",
+    "background": "验证 RG 只拥有语义角色。",
+    "scope_and_constraints": "当前本地 Quest。 不得把角色写回 RM。",
 }
 
 

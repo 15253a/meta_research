@@ -33,9 +33,8 @@ OTHER_PATH = "outputs/data/ad/other-dataset"
 
 def _candidate(path: str = DATASET_PATH) -> dict[str, str]:
     return {
-        "artifact_path": path,
-        "name": "ds004504 release 1.0.9",
-        "purpose": "Reuse this exact released dataset, excluding other acquisitions.",
+        "path": path,
+        "summary": "ds004504 release 1.0.9: reuse this exact released dataset, excluding other acquisitions.",
     }
 
 
@@ -61,7 +60,11 @@ def test_automatic_discovery_preserves_nested_dataset_boundary_and_all_other_byt
         path = tmp_path / f"outputs/data/other-{index}/retained.txt"
         path.parent.mkdir(parents=True)
         path.write_text(str(index))
-    document = {"metrics": {"rows": 1}, "dataset_candidates": [_candidate()]}
+    document = {
+        "notes": "Acquired the selected dataset release and retained other work.",
+        "runs": [{"run_key": "acquire", "status": "executed", "evaluations": []}],
+        "candidates": {"datasets": [_candidate()]},
+    }
     (tmp_path / "outputs/result.json").write_text(canonical_json(document), encoding="utf-8")
     handle = SimpleNamespace(target_ref="target:dataset-boundary", target_run_ref="run:dataset-boundary")
     final_text = "Acquired the selected dataset release and retained other work."
@@ -101,10 +104,10 @@ def test_frozen_parent_dataset_mismatch_returns_feedback_and_can_be_corrected_in
         _data(workspace)
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_text())
-        document["formal_runs"][0]["artifact_paths"].extend([
+        document["runs"][0]["artifact_paths"].extend([
             DATASET_PATH, OTHER_PATH, PARENT_PATH + "/download-notes.txt",
         ])
-        document["dataset_candidates"] = [_candidate()]
+        document["candidates"] = {"datasets": [_candidate()]}
         result_path.write_text(canonical_json(document), encoding="utf-8")
         evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=(
             *_completion_handoff(workspace, evidence).artifacts,
@@ -177,7 +180,7 @@ def test_frozen_parent_dataset_mismatch_returns_feedback_and_can_be_corrected_in
                 exported_files = {entry.filename for entry in archive.infolist() if not entry.is_dir()}
                 assert archive.read("samples.csv") == b"subject,value\nA,1\n"
         assert exported_files == {"samples.csv"}
-        assert corrected.result_document.as_dict()["dataset_candidates"] == [_candidate()]
+        assert corrected.result_document.as_dict()["candidates"]["datasets"] == [_candidate()]
         assert memory.query(seeded.manifest_ref) == frozen
         current_completion = lifecycle.query_completion(handle.target_ref)
         assert current_completion.handle == original_completion.handle == handle
@@ -187,9 +190,12 @@ def test_frozen_parent_dataset_mismatch_returns_feedback_and_can_be_corrected_in
 
 
 def test_parent_directory_never_substitutes_for_the_declared_dataset_contents() -> None:
-    document = {"metrics": {}, "dataset_candidates": [_candidate()],
-                "formal_runs": [{"run_key": "acquisition", "artifact_paths": [PARENT_PATH],
-                                 "checkpoint_paths": [], "evaluations": []}]}
+    document = {
+        "notes": "Acquisition run.",
+        "candidates": {"datasets": [_candidate()]},
+        "runs": [{"run_key": "acquisition", "status": "executed", "artifact_paths": [PARENT_PATH],
+                  "checkpoint_paths": [], "evaluations": []}],
+    }
     before = deepcopy(document)
     entries = [{"role": "data", "declared_relative_path": PARENT_PATH}]
 
@@ -201,10 +207,10 @@ def test_parent_directory_never_substitutes_for_the_declared_dataset_contents() 
 
 def test_overlapping_dataset_declarations_request_correction_instead_of_unchanged_retry() -> None:
     document = {
-        "metrics": {},
-        "formal_runs": [{"run_key": "acquisition", "artifact_paths": [PARENT_PATH],
-                         "checkpoint_paths": [], "evaluations": []}],
-        "dataset_candidates": [_candidate(PARENT_PATH), _candidate(DATASET_PATH)],
+        "notes": "Acquisition run.",
+        "runs": [{"run_key": "acquisition", "status": "executed", "artifact_paths": [PARENT_PATH],
+                  "checkpoint_paths": [], "evaluations": []}],
+        "candidates": {"datasets": [_candidate(PARENT_PATH), _candidate(DATASET_PATH)]},
     }
     entries = [{"role": "data", "declared_relative_path": PARENT_PATH}]
 
@@ -219,9 +225,12 @@ def test_overlapping_dataset_declarations_request_correction_instead_of_unchange
 
 @pytest.mark.parametrize("path", ["outputs/data/ad/../missing", "/outputs/data/ad", "outputs\\data\\ad"])
 def test_invalid_dataset_paths_request_canonical_path_correction(path: str) -> None:
-    document = {"metrics": {}, "dataset_candidates": [_candidate(path)],
-                "formal_runs": [{"run_key": "acquisition", "artifact_paths": [PARENT_PATH],
-                                 "checkpoint_paths": [], "evaluations": []}]}
+    document = {
+        "notes": "Acquisition run.",
+        "candidates": {"datasets": [_candidate(path)]},
+        "runs": [{"run_key": "acquisition", "status": "executed", "artifact_paths": [PARENT_PATH],
+                  "checkpoint_paths": [], "evaluations": []}],
+    }
     entries = [{"role": "data", "declared_relative_path": PARENT_PATH}]
 
     with pytest.raises(OwnerConflict) as failure:

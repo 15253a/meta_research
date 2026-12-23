@@ -67,11 +67,23 @@ def _admit_independent_target_root(runtime, *, ready=None, key_prefix=""):
     launch_request = runtime.owners.research_graph.query_target_launch_request(
         target.target_ref
     )
-    runtime.owners.agent_runtime.admit_target_launch(
-        launch_request,
-        dispatch_decision_ref=dispatch.decision_ref,
-        idempotency_key=key_prefix + "formal-target-launch",
-    )
+    if len(dispatch.selected_target_refs) > 1:
+        for batch_ref in dispatch.selected_target_refs:
+            if runtime.owners.research_graph.query_target_candidate_projection(target_ref=batch_ref) is None:
+                runtime.owners.research_graph.accept_target_candidate_projection(
+                    target_ref=batch_ref,
+                    idempotency_key=f"{key_prefix}batch-proj-{batch_ref}",
+                )
+        runtime.owners.agent_runtime.settle_bundle_dispatch_launches(
+            dispatch.decision_ref,
+            authorizations={},
+        )
+    else:
+        runtime.owners.agent_runtime.admit_target_launch(
+            launch_request,
+            dispatch_decision_ref=dispatch.decision_ref,
+            idempotency_key=key_prefix + "formal-target-launch",
+        )
     with runtime._database.read() as connection:
         target_run_ref = connection.execute(
             text(
@@ -192,7 +204,11 @@ def _completion_handoff(workspace, evidence):
         handoff = target_run_finalizer_module._system_target_completion_handoff(
             handle=evidence, evidence=evidence, root_descriptor=pinned.descriptor)
         document = json.loads((workspace / "outputs/result.json").read_text(encoding="utf-8"))
-        declared = {item["relative_path"] for item in document.get("retained_artifacts", [])}
+        declared = {
+            item.get("path") or item.get("relative_path")
+            for item in document.get("retained_artifacts", [])
+            if isinstance(item, dict)
+        }
         # Tests alter explicit declarations. Newly discovered conventional files
         # remain for the real finalizer to discover, rather than being declared
         # a second time when a test appends its intended selection.
@@ -208,13 +224,13 @@ def _replace_completion_evidence(workspace, evidence, *, handoff=None, **changes
         document_path = workspace / "outputs/result.json"
         document = json.loads(document_path.read_text(encoding="utf-8"))
         document["retained_artifacts"] = [
-            {"role": artifact.role, "relative_path": artifact.relative_path}
+            {"role": artifact.role, "path": artifact.relative_path}
             for artifact in handoff.artifacts if artifact.role not in {"implementation", "result"}
         ]
         implementation = [artifact.relative_path for artifact in handoff.artifacts
                           if artifact.role == "implementation"]
         if implementation != ["implementation"]:
-            for run in document.get("formal_runs", []):
+            for run in document.get("runs", []):
                 if not run.get("variant_run_ref"):
                     run["implementation_paths"] = implementation
         document_path.write_text(canonical_json(document), encoding="utf-8")
@@ -281,22 +297,12 @@ def _root_finalizer_fixture(tmp_path: Path, *, runtime=None, ready=None):
         )
     }
     result_document = {
-        "metrics": metrics,
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-        "baseline_forward_contract": {
-            "method_key": "test/accepted-baseline-prediction",
-            "method_version": "1",
-            "method_contract": {
-                "schema_ref": "test/baseline-forward/v1",
-                "input_role": "accepted baseline",
-                "output_role": "frozen prediction",
-            },
+        "baseline": {
+            "key": "test/accepted-baseline-prediction",
+            "version": "1",
+            "description": "accepted baseline -> frozen prediction",
         },
-        "variant_recipe": {
-            "schema_ref": "test/variant-recipe/v1",
-            "semantic_delta": "fixture-primary-run",
-        },
+        "notes": "Root finished implementation and training.",
     }
     (workspace / "logs" / "train.log").write_text(
         "epoch 1 complete\n", encoding="utf-8"
@@ -312,15 +318,18 @@ def _root_finalizer_fixture(tmp_path: Path, *, runtime=None, ready=None):
             1,
             {"role": "checkpoint", "relative_path": "outputs/final.ckpt"},
         )
-    result_document["formal_runs"] = [{
+    result_document["runs"] = [{
         "run_key": "primary",
+        "status": "executed",
+        "summary": "fixture-primary-run",
         "artifact_paths": ["logs/train.log"],
         "checkpoint_paths": [artifact["relative_path"] for artifact in artifacts
                              if artifact["role"] == "checkpoint"],
-        "evaluations": [{"attempt_key": "primary", "metrics": metrics, "artifact_paths": []}],
+        "evaluations": [{"status": "executed", "metrics": metrics}],
     }]
     result_document["retained_artifacts"] = [
-        artifact for artifact in artifacts if artifact["role"] not in {"implementation", "result"}
+        {"role": artifact["role"], "path": artifact["relative_path"]}
+        for artifact in artifacts if artifact["role"] not in {"implementation", "result"}
     ]
     (workspace / "outputs/result.json").write_text(canonical_json(result_document), encoding="utf-8")
     final_text = "Root finished implementation and training."
@@ -424,7 +433,8 @@ def test_finalizer_freezes_once_and_replays_without_reopening_live_workspace(
         manifest = memory.query(first.manifest_ref)
         assert completion is not None and manifest is not None
         assert manifest.artifact_snapshot_hash == completion.artifact_snapshot_hash
-        assert manifest.result_document.metrics == {
+        assert manifest.result_document.metrics is None
+        assert manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"] == {
             key: float(index + 1)
             for index, key in enumerate(
                 authority.measurement_contract.protocol_version.required_metric_keys
@@ -488,8 +498,8 @@ def test_complete_result_without_total_classification_reaches_target_commit(
     )
     result_path = workspace / "outputs" / "result.json"
     document = json.loads(result_path.read_text(encoding="utf-8"))
-    document.pop("result_disposition")
-    document["observations"] = {"measured_effect": "The recorded metrics are the observations."}
+    assert "result_disposition" not in document
+    document["notes"] = "The recorded metrics are the observations."
     result_path.write_text(canonical_json(document), encoding="utf-8")
     finalizer = TargetRunFinalizer(
         lifecycle=lifecycle,
@@ -516,8 +526,8 @@ def test_complete_result_without_total_classification_reaches_target_commit(
         assert json.loads(runtime.owners.research_memory.materialize_asset(
             result_entry.binding.version_ref
         ).content) == document
-        assert downstream["metric_result"]["metrics"] == document["metrics"]
-        assert commit.result_disposition is None
+        assert downstream["metric_result"]["metrics"] == document["runs"][0]["evaluations"][0]["metrics"]
+        assert not hasattr(commit, "result_disposition")
         assert finalizer.finalize(handle=handle, evidence=evidence) == accepted
     finally:
         runtime.close()
@@ -531,8 +541,8 @@ def test_result_uses_owner_schema_without_recopying_it_into_source(
     )
     result_path = workspace / "outputs" / "result.json"
     document = json.loads(result_path.read_text(encoding="utf-8"))
-    document.pop("schema_ref")
-    document.pop("result_disposition")
+    assert "schema_ref" not in document
+    assert "result_disposition" not in document
     source_bytes = (json.dumps(document, indent=2) + "\n").encode("utf-8")
     result_path.write_bytes(source_bytes)
     finalizer = TargetRunFinalizer(
@@ -578,9 +588,9 @@ def test_unclassified_result_remains_readable_as_evidence_for_reasoning(
     )
     result_path = workspace / "outputs" / "result.json"
     document = json.loads(result_path.read_text(encoding="utf-8"))
-    document.pop("schema_ref")
-    document.pop("result_disposition")
-    document["summary"] = "The evaluation recorded the observations; their scientific scope remains limited."
+    assert "schema_ref" not in document
+    assert "result_disposition" not in document
+    document["notes"] = "The evaluation recorded the observations; their scientific scope remains limited."
     result_path.write_text(canonical_json(document), encoding="utf-8")
     finalizer = TargetRunFinalizer(
         lifecycle=lifecycle, memory=memory,
@@ -618,14 +628,14 @@ def test_unclassified_result_remains_readable_as_evidence_for_reasoning(
         projection = page["projections"][0]
         assert "result_disposition" not in projection
         assert "claim" not in projection["research_summary"]
-        assert projection["research_summary"]["result_summary"]["text"] == document["summary"]
+        assert projection["research_summary"]["notes"] == document["notes"]
         leaves = graph.resolve_reasoning_target_evidence_leaves(
             quest_ref=quest_ref, target_commit_refs=(commit.commit_ref,),
         )
         measurement = next(leaf for leaf in leaves if leaf.role == "MetricResult")
         assert measurement.source_evaluation_attempt_ref == commit.evaluation_attempt_ref
         assert measurement.target_commit_acceptance_receipt == commit.receipt
-        assert saved["metric_result"]["metrics"] == document["metrics"]
+        assert saved["metric_result"]["metrics"] == document["runs"][0]["evaluations"][0]["metrics"]
     finally:
         runtime.close()
 
@@ -794,16 +804,15 @@ def test_real_rg_semantic_rejection_returns_revision_required_after_rm_freeze(
         _root_finalizer_fixture(tmp_path)
     )
     required = authority.measurement_contract.protocol_version.required_metric_keys
-    invalid_result = {
-        "metrics": {
-            **{
-                key: float(index + 1)
-                for index, key in enumerate(required)
-            },
-            "metric:unregistered": 999.0,
+    invalid_result = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
+    invalid_result["runs"][0]["evaluations"][0]["metrics"] = {
+        **{
+            key: float(index + 1)
+            for index, key in enumerate(required)
         },
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
+        "metric:unregistered": 999.0,
     }
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(invalid_result), encoding="utf-8"
@@ -843,6 +852,9 @@ def test_invalid_result_candidate_is_rejected_before_rm_and_can_be_revised(
     runtime, lifecycle, memory, authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
+    valid_result = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
     (workspace / "outputs" / "result.json").write_text(
         "{not-json}", encoding="utf-8"
     )
@@ -877,16 +889,6 @@ def test_invalid_result_candidate_is_rejected_before_rm_and_can_be_revised(
         )
         assert finalizer.finalize(handle=handle, evidence=evidence) == rejected
 
-        valid_result = {
-            "metrics": {
-                key: float(index + 1)
-                for index, key in enumerate(
-                    authority.measurement_contract.protocol_version.required_metric_keys
-                )
-            },
-            "result_disposition": "positive",
-            "schema_ref": authority.measurement_contract.result_schema_ref,
-        }
         (workspace / "outputs" / "result.json").write_text(
             canonical_json(valid_result), encoding="utf-8"
         )
@@ -963,11 +965,11 @@ def test_rm_result_document_has_no_128_metric_count_limit(
     runtime, lifecycle, memory, authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
-    result_document = {
-        "metrics": {f"metric:{index:03d}": index for index in range(129)},
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-    }
+    expected_metrics = {f"metric:{index:03d}": index for index in range(129)}
+    result_document = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
+    result_document["runs"][0]["evaluations"][0]["metrics"] = expected_metrics
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(result_document), encoding="utf-8"
     )
@@ -981,8 +983,9 @@ def test_rm_result_document_has_no_128_metric_count_limit(
         accepted = finalizer.finalize(handle=handle, evidence=evidence)
         assert accepted.status == "rm_accepted"
         manifest = memory.query(accepted.manifest_ref)
-        assert manifest.result_document.metrics == result_document['metrics']
-        assert len(manifest.result_document.metrics) == 129
+        stored_metrics = manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"]
+        assert stored_metrics == expected_metrics
+        assert len(stored_metrics) == 129
     finally:
         runtime.close()
 
@@ -993,11 +996,10 @@ def test_result_document_preserves_large_scientific_integer_at_rm(
     runtime, lifecycle, memory, authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
-    result_document = {
-        "metrics": {"metric:unbounded": 10**309},
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-    }
+    result_document = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
+    result_document["runs"][0]["evaluations"][0]["metrics"] = {"metric:unbounded": 10**309}
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(result_document), encoding="utf-8"
     )
@@ -1011,8 +1013,9 @@ def test_result_document_preserves_large_scientific_integer_at_rm(
         accepted = finalizer.finalize(handle=handle, evidence=evidence)
         assert accepted.status == "rm_accepted"
         manifest = memory.query(accepted.manifest_ref)
-        assert manifest.result_document.metrics == {"metric:unbounded": 10**309}
-        assert type(manifest.result_document.metrics["metric:unbounded"]) is int
+        stored_metrics = manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"]
+        assert stored_metrics == {"metric:unbounded": 10**309}
+        assert type(stored_metrics["metric:unbounded"]) is int
     finally:
         runtime.close()
 
@@ -1023,11 +1026,10 @@ def test_result_document_preserves_scientific_integer_beyond_control_range(
     runtime, lifecycle, memory, authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
-    result_document = {
-        "metrics": {"metric:out-of-range": 2**63},
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-    }
+    result_document = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
+    result_document["runs"][0]["evaluations"][0]["metrics"] = {"metric:out-of-range": 2**63}
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(result_document), encoding="utf-8"
     )
@@ -1041,8 +1043,9 @@ def test_result_document_preserves_scientific_integer_beyond_control_range(
         accepted = finalizer.finalize(handle=handle, evidence=evidence)
         assert accepted.status == "rm_accepted"
         manifest = memory.query(accepted.manifest_ref)
-        assert manifest.result_document.metrics == {"metric:out-of-range": 2**63}
-        assert type(manifest.result_document.metrics["metric:out-of-range"]) is int
+        stored_metrics = manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"]
+        assert stored_metrics == {"metric:out-of-range": 2**63}
+        assert type(stored_metrics["metric:out-of-range"]) is int
     finally:
         runtime.close()
 
@@ -1053,11 +1056,10 @@ def test_result_document_accepts_bundle_canonical_integer_boundary(
     runtime, lifecycle, memory, authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
-    result_document = {
-        "metrics": {"metric:boundary": (2**63) - 1},
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-    }
+    result_document = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
+    result_document["runs"][0]["evaluations"][0]["metrics"] = {"metric:boundary": (2**63) - 1}
     (workspace / "outputs" / "result.json").write_text(
         canonical_json(result_document), encoding="utf-8"
     )
@@ -1073,7 +1075,7 @@ def test_result_document_accepts_bundle_canonical_integer_boundary(
         assert accepted.status == "rm_accepted"
         manifest = memory.query(accepted.manifest_ref)
         assert manifest is not None
-        assert manifest.result_document.metrics == {
+        assert manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"] == {
             "metric:boundary": (2**63) - 1
         }
         assert lifecycle.query(handle.target_ref).status == "finalizing"  # type: ignore[union-attr]
@@ -1116,11 +1118,10 @@ def test_result_document_maps_surrogate_schema_to_recoverable_invalid_document(
     runtime, lifecycle, memory, _authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
-    result_document = {
-        "metrics": {"metric:score": 1},
-        "result_disposition": "positive",
-        "schema_ref": "\ud800",
-    }
+    result_document = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
+    result_document["notes"] = "\ud800"
     (workspace / "outputs" / "result.json").write_text(
         json.dumps(
             result_document,
@@ -1140,7 +1141,7 @@ def test_result_document_maps_surrogate_schema_to_recoverable_invalid_document(
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
 
         assert rejected.status == "revision_required"
-        assert rejected.pending_code == "target_root_result_document_invalid"
+        assert rejected.pending_code == "input.invalid"
         assert rejected.rejection_issuer == "research_memory"
         assert rejected.manifest_ref is None
         assert lifecycle.query(handle.target_ref).status == "running"  # type: ignore[union-attr]
@@ -1155,11 +1156,10 @@ def test_result_document_maps_surrogate_metric_key_to_recoverable_invalid_metric
     runtime, lifecycle, memory, authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
     )
-    result_document = {
-        "metrics": {"\ud800": 1},
-        "result_disposition": "positive",
-        "schema_ref": authority.measurement_contract.result_schema_ref,
-    }
+    result_document = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
+    )
+    result_document["runs"][0]["evaluations"][0]["metrics"] = {"\ud800": 1}
     (workspace / "outputs" / "result.json").write_text(
         json.dumps(
             result_document,
@@ -1179,7 +1179,7 @@ def test_result_document_maps_surrogate_metric_key_to_recoverable_invalid_metric
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
 
         assert rejected.status == "revision_required"
-        assert rejected.pending_code == "target_root_result_metrics_invalid"
+        assert rejected.pending_code == "input.invalid"
         assert rejected.rejection_issuer == "research_memory"
         assert rejected.manifest_ref is None
         assert lifecycle.query(handle.target_ref).status == "running"  # type: ignore[union-attr]
@@ -1377,6 +1377,9 @@ def test_prefreeze_rejection_store_unavailability_replays_exact_feedback(
 ) -> None:
     runtime, lifecycle, memory, _authority, handle, workspace, evidence = (
         _root_finalizer_fixture(tmp_path)
+    )
+    valid_result = json.loads(
+        (workspace / "outputs" / "result.json").read_text(encoding="utf-8")
     )
     (workspace / "outputs" / "result.json").write_text(
         "{not-json}", encoding="utf-8"
@@ -1768,7 +1771,8 @@ def test_finalizer_diagnoses_nonstring_fulltext_status_and_casefold_workspace_co
 
     # R1-P1-4: unhashable fulltext_status returns field diagnostic instead of TypeError.
     bad_doc = {
-        "formal_runs": [
+        "notes": "Non-string fulltext_status diagnostic check.",
+        "runs": [
             {
                 "run_key": "r1",
                 "status": "executed",
@@ -1777,18 +1781,20 @@ def test_finalizer_diagnoses_nonstring_fulltext_status_and_casefold_workspace_co
                 "evaluations": [],
             }
         ],
-        "literature_candidates": [
-            {
-                "title": "Sample",
-                "source": "arXiv:2501.00001",
-                "fulltext_status": ["obtained"],
-                "reading_summary": "Summary",
-            }
-        ],
+        "candidates": {
+            "literature": [
+                {
+                    "title": "Sample",
+                    "source": "arXiv:2501.00001",
+                    "fulltext_status": ["obtained"],
+                    "summary": "Summary",
+                }
+            ]
+        },
     }
     draft_check = validate_target_result_draft_core(bad_doc)
     assert any(
-        issue.path == "$.literature_candidates[0].fulltext_status"
+        issue.path == "candidates.literature[0].fulltext_status"
         for issue in draft_check.issues
     )
 
@@ -1807,7 +1813,7 @@ def test_finalizer_diagnoses_nonstring_fulltext_status_and_casefold_workspace_co
         )
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
         assert rejected.status == "revision_required"
-        assert rejected.pending_code == "target_root_declaration_invalid"
+        assert rejected.pending_code == "input.invalid"
     finally:
         runtime.close()
 

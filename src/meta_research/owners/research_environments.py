@@ -583,6 +583,7 @@ class ResearchEnvironmentOwnerMixin:
             readers = {
                 "environment": self.query_environment,
                 "dataset": self.query_dataset,
+                "literature": lambda ref, *, quest_ref, include_lineage_views=False: self.query_literature(ref, quest_ref=quest_ref),
             }
             resolved: ContentSelection | None = None
             for match in matches:
@@ -724,9 +725,7 @@ class ResearchEnvironmentOwnerMixin:
                     searchable_payload = safe_json_dict(row.payload_json)
                     if operation == "register":
                         searchable_payload.pop("source_environment_refs", None)
-                    fields = extract_semantic_fields(
-                        searchable_payload, allow_hex64=parsed.allow_hex64
-                    )
+                    fields = extract_semantic_fields(searchable_payload)
                     fields.append((key, ref_id, 1))
                     if operation == "reference":
                         erow = env_map.get(str(row.environment_ref))
@@ -735,10 +734,7 @@ class ResearchEnvironmentOwnerMixin:
                             env_searchable = safe_json_dict(erow.payload_json)
                             env_searchable.pop("source_environment_refs", None)
                             fields.extend(
-                                extract_semantic_fields(
-                                    env_searchable,
-                                    allow_hex64=parsed.allow_hex64,
-                                )
+                                extract_semantic_fields(env_searchable)
                             )
                     match = score_semantic_fields(parsed, fields)
                     if match is not None:
@@ -763,13 +759,47 @@ class ResearchEnvironmentOwnerMixin:
                     self._environment_record(operation, entry[2])
                     for entry in scored[offset : offset + limit]
                 ]
-            if operation == "register":
-                for item in items:
-                    if quest_ref is not None:
+            if operation == "register" and items:
+                from meta_research.owners.resource_snapshots import batch_snapshot_topology_counts
+
+                derived_map, reference_map = batch_snapshot_topology_counts(
+                    connection,
+                    kind="environment",
+                    refs=[str(it["environment_ref"]) for it in items],
+                    quest_ref=quest_ref,
+                )
+                visible_parents: set[str] | None = None
+                if quest_ref is not None:
+                    for item in items:
                         self._verify_environment_visibility(item, quest_ref=quest_ref)
-                    self._attach_environment_lineage_views(
-                        connection, item, quest_ref=quest_ref, include_derived_and_counts=False
-                    )
+                    all_parent_refs = sorted({
+                        str(p)
+                        for it in items
+                        for p in (it.get("source_environment_refs") or ())
+                        if isinstance(p, str) and p
+                    })
+                    if all_parent_refs:
+                        visible_parents = {
+                            str(r[0])
+                            for r in connection.execute(
+                                text(
+                                    "SELECT environment_ref FROM rg_environments "
+                                    "WHERE environment_ref IN (SELECT value FROM json_each(:refs)) "
+                                    "AND " + self._environment_scope_clause("register")
+                                ),
+                                {"refs": canonical_json(all_parent_refs), "quest": quest_ref},
+                            ).all()
+                        }
+                    else:
+                        visible_parents = set()
+                for item in items:
+                    ref_id = str(item["environment_ref"])
+                    raw_sources = list(item.get("source_environment_refs") or ())
+                    item["source_count"] = len(raw_sources)
+                    if visible_parents is not None:
+                        item["source_environment_refs"] = [s for s in raw_sources if s in visible_parents]
+                    item["derived_count"] = derived_map.get(ref_id, 0)
+                    item["reference_count"] = reference_map.get(ref_id, 0)
         kind_name = "Environment" if operation == "register" else "EnvironmentReference"
         headed = []
         for item in items:

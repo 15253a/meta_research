@@ -54,10 +54,24 @@ def test_stop_with_damaged_transport_keeps_original_unknown_and_explains_failure
             path.write_text(json.dumps(envelope))
         runtime.harnesses._operation_canceller = DurableHarnessOperationCanceller(transport_root)
         runtime.target_root_lifecycle.request_cancel(handle.target_ref, reason="stop damaged transport")
-        assert runtime.target_run_runtime.process_once(handle.target_ref)
-        failed = runtime.target_root_lifecycle.query(handle.target_ref)
-        assert failed.status == "failed"
-        assert failed.cancelled_at is None
+        assert runtime.target_run_runtime.process_once(handle.target_ref) is False
+        still_running = runtime.target_root_lifecycle.query(handle.target_ref)
+        assert still_running.status == "running"
+        assert still_running.cancel_ref is not None
+        assert still_running.cancelled_at is None
+        status = runtime.target_run_runtime.query_status(handle.target_ref)
+        assert (status.phase, status.pending_code, status.operator_required) == (
+            "cancel_pending",
+            "provider_terminal_proof_missing",
+            True,
+        )
+        blocks = runtime.owners.agent_runtime.list_authoritative_blocks()
+        assert any(
+            b["target_ref"] == handle.target_ref
+            and b["block_reason"] == "provider_terminal_proof_missing"
+            and "confirm_process_closed_and_retry_cancel" in (b.get("allowed_actions") or [])
+            for b in blocks
+        )
         operation = owner.latest_operation(handle.target_run_ref)
         assert (operation.operation_ref, operation.status, operation.outcome_code) == (
             operation_ref, "unknown_outcome", "provider_terminal_proof_missing")
@@ -69,8 +83,8 @@ def test_stop_with_damaged_transport_keeps_original_unknown_and_explains_failure
         with runtime._database.read() as connection:
             assert connection.execute(text("SELECT count(*) FROM ar_harness_provider_operations "
                 "WHERE run_ref=:run"), {"run": handle.target_run_ref}).scalar_one() == 1
-            assert connection.execute(text("SELECT count(*) FROM ar_mcp_channel_grants "
-                "WHERE run_ref=:run AND status='current'"), {"run": handle.target_run_ref}).scalar_one() == 0
+            assert connection.execute(text("SELECT count(*) FROM ar_target_work_notices "
+                "WHERE target_ref=:target"), {"target": handle.target_ref}).scalar_one() == 0
         assert (directory / "native-launches").read_text().splitlines() == ["launched"]
         assert runtime.owners.agent_runtime.list_target_root_reconciliation_refs() == (handle.target_ref,)
     finally:

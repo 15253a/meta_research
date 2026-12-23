@@ -15,12 +15,15 @@ def test_independent_production_references_survive_one_role_correction(tmp_path:
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text())
-        document["formal_runs"] = [
-            {"run_key": "first", "artifact_paths": ["logs/train.log"],
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [
+            {"run_key": "first", "status": "executed", "summary": "first run",
+             "artifact_paths": ["logs/train.log"],
              "checkpoint_paths": [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                                   if artifact.role == "checkpoint"],
-             "evaluations": [{"attempt_key": "assessment", "metrics": document["metrics"]}]},
-            {"run_key": "second", "artifact_paths": ["logs/train.log"],
+             "evaluations": [{"status": "executed", "metrics": metrics}]},
+            {"run_key": "second", "status": "executed", "summary": "second run",
+             "artifact_paths": ["logs/train.log"],
              "checkpoint_paths": [], "evaluations": []},
         ]
         path.write_text(canonical_json(document))

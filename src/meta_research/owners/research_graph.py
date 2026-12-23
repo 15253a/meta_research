@@ -12,7 +12,6 @@ from meta_research.owners.candidate_promotion import (
     ResearchCandidatePromotionInterface,
     ResearchCandidatePromotionMixin,
 )
-from meta_research.question_relations import QuestionRelationOwnerMixin
 
 import hashlib
 import json
@@ -89,7 +88,6 @@ from meta_research.baseline_identity import (
 from meta_research.read_snapshot_cache import snapshot_cached
 from meta_research.experiment_contract import (
     EXPERIMENT_INPUT_BINDING_SCHEMA,
-    valid_optional_result_disposition,
     AcceptedExperimentInputBinding,
     AcceptedExperimentAssetRole,
     FormalMetricResult,
@@ -100,16 +98,17 @@ from meta_research.idea_contract import (
     MAX_IDEA_CONTEXT_EVIDENCE_REFS,
     material_text,
     validate_idea_content,
+    idea_used_evidence_ref_paths,
     idea_used_evidence_refs,
     IDEA_CONTEXT_PACK_SCHEMA_V4_REF,
     validate_idea_context_pack,
 )
 from meta_research.plan_contract import (
     MAX_PLAN_EVIDENCE_REFS,
-    _evidence_target_commit_ref,
-    selected_plan_evidence_catalog,
     PlanContractError,
-    validate_current_plan_evidence_accounting,
+    plan_cited_evidence_ref_paths,
+    plan_evidence_uses,
+    selected_plan_evidence_catalog,
     validate_plan_context_pack,
     validate_plan_document,
 )
@@ -123,12 +122,17 @@ from meta_research.bundle_contract import (
     validate_target_plan,
 )
 from meta_research.reasoning_contract import (
+    AUTONOMOUS_QUESTION_PROPOSAL_SCHEMA_REF,
     CANDIDATE_COMPLETION_BASE_FIELDS,
     CANDIDATE_COMPLETION_FIELDS,
+    CANDIDATE_COMPLETION_SCHEMA_REF,
+    NEW_QUESTION_ENTRY_STAGES,
+    NEW_QUESTION_PLACEHOLDER,
     REASONING_SUCCESSOR_ENTRY_STAGES,
     ReasoningContractError,
     VerifiedReasoningCompletionLineage,
     completion_milestone_basis_refs,
+    validate_autonomous_question_proposal,
     validate_candidate_completion_fields,
     validate_reasoning_autonomous_checkpoint,
     validate_reasoning_stage_output,
@@ -259,6 +263,19 @@ _REASONING_ROUTE_REJECTION_CODES = frozenset(
         "reasoning_next_cycle_source_invalid",
         "autonomous_successor_skip_basis_invalid",
         "autonomous_successor_asset_binding_invalid",
+        "accepted_idea_set_binding_invalid",
+        "plan_idea_set_binding_invalid",
+        "idea_outcome_receipt_invalid",
+        "reasoning_next_cycle_entry_stage_forbidden",
+        "next_cycle_proposal_invalid",
+        "next_cycle_proposal_skip_basis_invalid",
+        "autonomous_question_proposal_invalid",
+        "autonomous_question_six_fields_incomplete",
+        "autonomous_question_source_binding_invalid",
+        "complete_quest_invalid",
+        "complete_quest_deliverables_invalid",
+        "complete_quest_basis_invalid",
+        "complete_quest_current_binding_invalid",
     }
 )
 REASONING_SCIENTIFIC_ACCEPTED_RECEIPT_KIND = (
@@ -504,7 +521,7 @@ class AcceptedPlanContent(Protocol):
     content_ref: str
     payload_hash: str
     plan_document_hash: str
-    answer_contract_hash: str
+    answer_contract_hash: str | None
     reviewed_draft_hash: str
     review_hash: str
     plan_document: dict[str, object]
@@ -560,7 +577,6 @@ class AcceptedReasoningScientificCandidate(Protocol):
     content_ref: str
     scientific_outcome_ref: str
     outcome_hash: str
-    scientific_disposition: str
     autonomous_scope_hash: str
     reviewed_draft_hash: str
     review_hash: str
@@ -664,7 +680,7 @@ class FormalPlanDecision:
     decision: str
     formal_plan_ref: str | None
     plan_document_hash: str
-    answer_contract_hash: str
+    answer_contract_hash: str | None
     bundle_disposition: str
     reason_code: str | None
     feedback: tuple[str, ...]
@@ -683,7 +699,6 @@ class ReasoningOutcomeDecision:
     decision: str
     outcome_ref: str | None
     scientific_outcome_ref: str
-    scientific_disposition: str
     outcome_hash: str
     transition_kind: str
     transition_ref: str
@@ -706,7 +721,6 @@ class ReasoningScientificDecision:
     decision: str
     outcome_ref: str | None
     scientific_outcome_ref: str
-    scientific_disposition: str
     outcome_hash: str
     autonomous_scope_hash: str
     review_hash: str
@@ -749,9 +763,9 @@ class AcceptedQuestCompletion:
 
 @dataclass(frozen=True)
 class AcceptedAutonomousQuestion:
-    context_ref: str
-    reasoning_checkpoint_ref: str
-    reasoning_checkpoint_hash: str
+    context_ref: str | None
+    reasoning_checkpoint_ref: str | None
+    reasoning_checkpoint_hash: str | None
     source_scientific_outcome_ref: str
     graph_revision_ref: str
     accepted_question: AcceptedQuestion
@@ -759,9 +773,10 @@ class AcceptedAutonomousQuestion:
     question_anchor: dict[str, object]
     graph_presence_fact: dict[str, object]
     question_research_state_fact: dict[str, object]
-    entry_stage: str
+    entry_stage: str | None
     typed_skip_basis_refs_by_stage: dict[str, list[str]]
     receipt: AcceptanceReceipt
+    acquisition_mode: str = "deepfetch"
 
     def as_public_dict(self) -> dict[str, object]:
         return {
@@ -935,7 +950,6 @@ class TargetCommit:
     target_spec_hash: str
     closure: dict[str, object]
     closure_hash: str
-    result_disposition: str | None
     receipt: AcceptanceReceipt
 
 
@@ -1017,7 +1031,6 @@ class _NativeTargetCommitMaterial:
     canonical_terminal: AcceptedMeasurementClosure
     closure: dict[str, object]
     closure_hash: str
-    result_disposition: str | None
     execution_closure: AcceptedTargetNativeExecutionClosure
     execution_closure_payload: dict[str, object]
 
@@ -1029,7 +1042,6 @@ class _TargetRootCommitMaterial:
     canonical_terminal: AcceptedMeasurementClosure
     closure: dict[str, object]
     closure_hash: str
-    result_disposition: str | None
     measurement_ref: str
     metrics: dict[str, TargetMetricValue]
     checkpoint_refs: tuple[str, ...]
@@ -1121,97 +1133,15 @@ def _verify_bundle_high_risk_coordination(
     ):
         raise OwnerConflict("bundle_dispatch_frontier_invalid")
     command = item.get("human_request_command")
-    if not isinstance(command, dict) or set(command) != {
-        "semantic_operation_id",
-        "reconciliation_operation_id",
-        "arguments",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    arguments = command.get("arguments")
-    if not isinstance(arguments, dict) or set(arguments) != {
-        "effect_id",
-        "request_kind",
-        "obligation",
-        "condition",
-        "acceptance_conditions",
-        "required_authorization",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    wrapper = arguments.get("condition")
-    if not isinstance(wrapper, dict) or set(wrapper) - {"help_context"} != {
-        "schema_ref",
-        "root",
-        "condition",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    root = wrapper.get("root")
-    if not isinstance(root, dict) or set(root) != {
-        "run_kind",
-        "run_ref",
-        "attempt_ref",
-        "root_session_ref",
-        "fence_ref",
-        "waiter_generation",
-    }:
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    generation = root.get("waiter_generation")
-    if (
-        root.get("run_kind") != "bundle_stage"
-        or root.get("run_ref") != run_ref
-        or any(
-            not isinstance(root.get(key), str) or not root.get(key)
-            for key in ("attempt_ref", "root_session_ref", "fence_ref")
-        )
-        or not isinstance(generation, int)
-        or isinstance(generation, bool)
-        or generation < 1
-    ):
-        raise OwnerConflict("bundle_dispatch_frontier_invalid")
-    assertion = target_execution_assertion(
-        quest_ref=graph.quest_ref,
-        stage_request_ref=graph.request_ref,
-        graph_ref=graph.graph_ref,
-        target_ref=target.target_ref,
-        target_spec_hash=projection_digest,
-        risk_class="high",
-    )
-    requirement = target_execution_authorization_requirement(
-        quest_ref=graph.quest_ref,
-        stage_request_ref=graph.request_ref,
-        graph_ref=graph.graph_ref,
-        target_ref=target.target_ref,
-        target_spec_hash=projection_digest,
-    )
-    expected_wrapper = {
-        "schema_ref": "meta-research/root-agent-human-request-target/v1",
-        "root": root,
-        "condition": assertion,
-    }
-    if "help_context" in wrapper:
-        expected_wrapper["help_context"] = target_execution_help_context(target.spec)
     expected_command = {
         "semantic_operation_id": ROOT_AGENT_HUMAN_REQUEST_OPERATION_IDS[0],
         "reconciliation_operation_id": "effects.reconcile",
         "arguments": {
-            "effect_id": "target-authorization-"
-            + canonical_hash(
-                {
-                    "run_ref": run_ref,
-                    "attempt_ref": root["attempt_ref"],
-                    "target_ref": target.target_ref,
-                    "condition": assertion,
-                }
-            )[:64],
             "request_kind": "capability_authorization",
-            "obligation": _TARGET_AUTHORIZATION_OBLIGATION,
-            "condition": expected_wrapper,
-            "acceptance_conditions": list(
-                _TARGET_AUTHORIZATION_ACCEPTANCE_CONDITIONS
-            ),
-            "required_authorization": requirement,
+            "target_ref": target.target_ref,
         },
     }
-    if wrapper != expected_wrapper or command != expected_command or item != {
+    if command != expected_command or item != {
         **base,
         "dispatch_allowed": False,
         "human_request_ref": request_ref,
@@ -1300,7 +1230,7 @@ class TargetRootCommitTransitionReader(Protocol):
 
 class AssetQuestScopeVerifier(Protocol):
     def verify_asset_quest_scope(
-        self, version_ref: str, *, quest_ref: str
+        self, version_ref: str, *, quest_ref: str, allow_terminal_diagnostics: bool = False
     ) -> AcceptedAssetBinding: ...
 
 
@@ -1415,13 +1345,18 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
         self, target_ref: str, *, quest_ref: str
     ) -> dict[str, object]: ...
 
-    def query_baseline(self, baseline_ref: str) -> dict[str, object] | None: ...
+    def query_baseline(self, baseline_ref: str, *, quest_ref: str | None = None) -> dict[str, object] | None: ...
 
-    def query_baselines(self, *, query: str = "", method_contract_hash: str | None = None,
-                        limit: int = 20, offset: int = 0) -> dict[str, object]: ...
+    def query_baselines(self, *, query: str = "", key: str | None = None,
+                        limit: int = 20, offset: int = 0, quest_ref: str | None = None,
+                        query_revision: str | None = None) -> dict[str, object]: ...
 
-    def query_baseline_variants(self, baseline_ref: str, *, variant_ref: str | None = None,
-                               limit: int = 20, offset: int = 0) -> dict[str, object]: ...
+    def query_baseline_relations(self, baseline_ref: str, *, section: str = "variants",
+                                 relation: str | None = None, quest_ref: str | None = None,
+                                 variant_ref: str | None = None, variant_run_ref: str | None = None,
+                                 evaluation_ref: str | None = None, evaluation_attempt_ref: str | None = None,
+                                 query: str = "", offset: int = 0, limit: int = 20,
+                                 query_revision: str | None = None) -> dict[str, object] | None: ...
 
     """Whole public Interface for authoritative research semantics."""
 
@@ -1642,7 +1577,7 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
     def verify_question_receipt(
         self,
         *,
-        context_ref: str,
+        context_ref: str | None,
         quest_ref: str,
         question_ref: str,
         parent_question_ref: str | None,
@@ -1654,7 +1589,7 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
     ) -> None: ...
 
     def verify_accepted_idea_set_binding(
-        self, binding: AcceptedIdeaSetBinding
+        self, binding: AcceptedIdeaSetBinding, *, quest_ref: str | None = None
     ) -> None: ...
 
     def verify_accepted_formal_plan_binding(
@@ -1768,6 +1703,8 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
         question_content: dict[str, object],
         content: AcceptedIdeaContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> IdeaOutcomeDecision: ...
 
     def query_stage_decision_display(
@@ -1877,6 +1814,8 @@ class ResearchGraphInterface(ResearchCandidatePromotionInterface, ResearchLitera
         question_content: dict[str, object],
         content: AcceptedPlanContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> FormalPlanDecision: ...
 
     def query_formal_plan_decision(
@@ -2417,7 +2356,6 @@ class SQLiteResearchGraphReceiptVerifier:
             or commit.target_spec_hash != target.spec_hash
             or commit.closure != material.closure
             or commit.closure_hash != material.closure_hash
-            or commit.result_disposition != material.result_disposition
             or execution_document
             != projection_plain_value(material.execution_closure)
             or commit.receipt.issuer != RG_OWNER
@@ -2734,7 +2672,7 @@ class SQLiteResearchGraphReceiptVerifier:
     def verify_question_receipt(
         self,
         *,
-        context_ref: str,
+        context_ref: str | None,
         quest_ref: str,
         question_ref: str,
         parent_question_ref: str | None,
@@ -2752,7 +2690,7 @@ class SQLiteResearchGraphReceiptVerifier:
     def _verify_question_receipt(
         self,
         *,
-        context_ref: str,
+        context_ref: str | None,
         quest_ref: str,
         question_ref: str,
         parent_question_ref: str | None,
@@ -2886,7 +2824,7 @@ class SQLiteResearchGraphReceiptVerifier:
     def _verify_autonomous_question_receipt(
         self,
         *,
-        context_ref: str,
+        context_ref: str | None,
         quest_ref: str,
         question_ref: str,
         parent_question_ref: str | None,
@@ -2899,17 +2837,26 @@ class SQLiteResearchGraphReceiptVerifier:
         ):
             raise OwnerConflict("autonomous_question_receipt_issuer_invalid")
         with self._database.read() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT * FROM rg_autonomous_questions WHERE "
-                    "context_ref = :context_ref AND question_ref = "
-                    ":question_ref"
-                ),
-                {
-                    "context_ref": context_ref,
-                    "question_ref": question_ref,
-                },
-            ).first()
+            if context_ref is None:
+                row = connection.execute(
+                    text(
+                        "SELECT * FROM rg_autonomous_questions WHERE "
+                        "question_ref = :question_ref"
+                    ),
+                    {"question_ref": question_ref},
+                ).first()
+            else:
+                row = connection.execute(
+                    text(
+                        "SELECT * FROM rg_autonomous_questions WHERE "
+                        "context_ref = :context_ref AND question_ref = "
+                        ":question_ref"
+                    ),
+                    {
+                        "context_ref": context_ref,
+                        "question_ref": question_ref,
+                    },
+                ).first()
             quest_row = connection.execute(
                 text("SELECT * FROM rg_quests WHERE quest_ref = :quest_ref"),
                 {"quest_ref": quest_ref},
@@ -2950,6 +2897,24 @@ class SQLiteResearchGraphReceiptVerifier:
                 receipt=parent_receipt,
                 visited=visited,
             )
+        if getattr(row, "acquisition_mode", "deepfetch") == "direct":
+            self._content_verifier.verify_autonomous_question_content_receipt(
+                context_ref=None,
+                reasoning_checkpoint_ref=None,
+                reasoning_checkpoint_hash=None,
+                source_scientific_outcome_ref=row.source_scientific_outcome_ref,
+                content_ref=row.content_ref,
+                content_hash=row.content_hash,
+                literature_snapshot_ref=None,
+                receipt=AcceptanceReceipt(
+                    issuer="research_memory",
+                    kind="autonomous_question_content_acceptance",
+                    receipt_ref=row.content_receipt_ref,
+                    subject_ref=row.content_ref,
+                    payload_hash=row.content_receipt_hash,
+                ),
+            )
+            return
         self._content_verifier.verify_autonomous_question_content_receipt(
             context_ref=row.context_ref,
             reasoning_checkpoint_ref=row.reasoning_checkpoint_ref,
@@ -2992,8 +2957,8 @@ class SQLiteResearchGraphReceiptVerifier:
     def verify_autonomous_question_acceptance(
         self,
         *,
-        context_ref: str,
-        reasoning_checkpoint_ref: str,
+        context_ref: str | None = None,
+        reasoning_checkpoint_ref: str | None = None,
         question_ref: str,
         graph_revision_ref: str,
         receipt: AcceptanceReceipt,
@@ -3397,8 +3362,7 @@ class SQLiteResearchGraphReceiptVerifier:
         quest_ref: str,
         accepted_formal_plan: AcceptedFormalPlanBinding,
     ) -> tuple[EvidenceReuseLeaf, ...]:
-        """Rebuild an accepted Plan's evidence leaves from its frozen request."""
-
+        """Rebuild an accepted Plan's unified evidence leaves from its accepted bindings."""
         if self._stage_request_verifier is None:
             raise OwnerConflict("stage_request_verifier_unavailable")
         self.verify_accepted_formal_plan_binding(accepted_formal_plan)
@@ -3413,100 +3377,59 @@ class SQLiteResearchGraphReceiptVerifier:
             ).first()
         if decision is None or decision.quest_ref != quest_ref:
             raise OwnerConflict("plan_evidence_reuse_lineage_invalid")
-        verified_request = (
-            self._stage_request_verifier.query_verified_plan_stage_request(
-                request_ref=str(decision.request_ref),
-                context_pack_ref=str(decision.context_pack_ref),
-            )
-        )
-        context_pack = verified_request.context_pack
-        evidence_catalog = context_pack.get("evidence_catalog")
-        reference_revision = context_pack.get("evidence_reference_revision")
-        evidence_reuse_set = accepted_formal_plan.plan_document.get(
-            "evidence_reuse_set"
-        )
-        if (
-            verified_request.accepted_question.quest_ref != quest_ref
-            or not isinstance(evidence_catalog, list)
-            or not isinstance(reference_revision, int)
-            or isinstance(reference_revision, bool)
-            or not isinstance(evidence_reuse_set, list)
-            or not all(isinstance(item, dict) for item in evidence_reuse_set)
-        ):
-            raise OwnerConflict("plan_evidence_reuse_lineage_invalid")
-        authority = self._target_commit_evidence_authority
-        if authority is None:
-            if evidence_reuse_set:
-                raise OwnerConflict(
-                    "target_commit_evidence_authority_unavailable"
-                )
-            return ()
-        resolver = getattr(
-            authority, "resolve_plan_evidence_reuse_leaves", None
-        )
-        if not callable(resolver):
-            if evidence_reuse_set:
-                raise OwnerConflict(
-                    "target_commit_evidence_reuse_resolver_unavailable"
-                )
+        evidence_uses = plan_evidence_uses(accepted_formal_plan.plan_document)
+        if not evidence_uses:
             return ()
         try:
-            evidence_catalog = selected_plan_evidence_catalog(
-                accepted_formal_plan.plan_document, evidence_catalog
+            selected_catalog = selected_plan_evidence_catalog(
+                accepted_formal_plan.plan_document
             )
         except PlanContractError as error:
             raise OwnerConflict(str(error)) from error
-        reference_revision = len(evidence_catalog)
-        leaves = resolver(
-            quest_ref=quest_ref,
-            evidence_catalog=evidence_catalog,
-            expected_reference_revision=reference_revision,
-            evidence_reuse_set=evidence_reuse_set,
-        )
-        if (
-            not isinstance(leaves, tuple)
-            or not all(type(leaf) is EvidenceReuseLeaf for leaf in leaves)
-            or len({leaf.evidence_item_ref for leaf in leaves}) != len(leaves)
-            or {leaf.evidence_ref for leaf in leaves}
-            != {
-                cast(str, item["evidence_ref"])
-                for item in evidence_reuse_set
-            }
-            or any(
-                sum(
-                    leaf.evidence_ref == evidence_ref
-                    and leaf.role in {"MetricResult", "WorkProduct", "HumanInput", "ScientificOutcome", "AssetVersion", "LiteratureSnapshot"}
-                    for leaf in leaves
-                )
-                != 1
-                for evidence_ref in {
-                    cast(str, item["evidence_ref"])
-                    for item in evidence_reuse_set
-                }
-            )
-        ):
-            raise OwnerConflict("plan_evidence_reuse_closure_invalid")
-        role_order = {
-            "MetricResult": 0,
-            "WorkProduct": 1,
-            "HumanInput": 2,
-            "ScientificOutcome": 6,
-            "AssetVersion": 7,
-            "LiteratureSnapshot": 8,
-            "CheckpointArtifact": 3,
-            "LogAsset": 4,
-            "AnalysisAsset": 5,
+        uses_by_ref: dict[str, list[dict[str, object]]] = {}
+        for use in evidence_uses:
+            ref = use.get("evidence_ref")
+            if isinstance(ref, str) and ref:
+                uses_by_ref.setdefault(ref, []).append(use)
+        catalog_by_ref = {
+            cast(str, entry["canonical_ref"]): entry for entry in selected_catalog
         }
-        return tuple(
-            sorted(
-                leaves,
-                key=lambda leaf: (
-                    leaf.evidence_ref,
-                    role_order[leaf.role],
-                    leaf.evidence_item_ref,
-                ),
+        leaves: list[EvidenceReuseLeaf] = []
+        for evidence_ref in sorted(uses_by_ref):
+            entry = catalog_by_ref.get(evidence_ref)
+            if entry is None:
+                raise OwnerConflict("plan_evidence_reuse_closure_invalid")
+            entity_kind = cast(str, entry["entity_kind"])
+            leaves.append(
+                EvidenceReuseLeaf(
+                    evidence_ref=evidence_ref,
+                    role=entity_kind,
+                    evidence_item_ref=evidence_ref,
+                    source_role_ref=None,
+                    source_variant_run_ref=None,
+                    source_evaluation_attempt_ref=None,
+                    source_subject_kind=entity_kind,
+                    source_subject_ref=evidence_ref,
+                    target_commit_ref=None,
+                    asset_version_ref=evidence_ref if entity_kind == "asset_version" else None,
+                    evidence_catalog_entry_hash=canonical_hash(entry),
+                    evidence_use_hashes=tuple(
+                        canonical_hash(use) for use in uses_by_ref[evidence_ref]
+                    ),
+                    evidence_asset_receipt=None,
+                    evidence_role_receipt=None,
+                    formal_measurement_acceptance_receipt=None,
+                    target_commit_acceptance_receipt=None,
+                    source_binding={
+                        "kind": entity_kind,
+                        "ref": evidence_ref,
+                        "source_subject_ref": evidence_ref,
+                        "reader": entry["reader"],
+                        "metadata": entry["metadata"],
+                    },
+                )
             )
-        )
+        return tuple(leaves)
 
     def resolve_reasoning_target_evidence_leaves(
         self,
@@ -3931,7 +3854,7 @@ class SQLiteResearchGraphReceiptVerifier:
             raise OwnerConflict("reasoning_transition_binding_invalid") from error
         if (
             canonical_json(transition) != row.transition_json
-            or canonical_hash(transition) != row.transition_hash
+            or not _transition_hash_matches(transition, row.transition_hash)
         ):
             raise OwnerConflict("reasoning_transition_binding_invalid")
         content = self._reasoning_content_verifier.query_reasoning_content(row.submission_ref)
@@ -3944,7 +3867,6 @@ class SQLiteResearchGraphReceiptVerifier:
             **({"notes": notes} if notes is not None else {}),
             "scientific_summary": {key: value for key, value in content.scientific_outcome.items()
                                    if key != "notes"},
-            "scientific_disposition": row.scientific_disposition,
             "scientific_outcome_hash": row.outcome_hash,
             "transition_kind": row.transition_kind,
             "transition_ref": row.transition_ref,
@@ -3958,9 +3880,9 @@ class SQLiteResearchGraphReceiptVerifier:
         transition_binding = self.query_reasoning_transition_binding(
             outcome_ref, receipt
         )
-        if transition_binding["transition_kind"] == "candidate_completion":
+        if transition_binding["transition_kind"] == "complete_quest":
             return None
-        if transition_binding["transition_kind"] != "next_cycle_proposal":
+        if transition_binding["transition_kind"] != "next_cycle":
             raise OwnerConflict("reasoning_next_cycle_target_invalid")
         transition = transition_binding["transition"]
         if not isinstance(transition, dict):
@@ -4294,7 +4216,10 @@ class SQLiteResearchGraphReceiptVerifier:
         )
         if accepted_idea_set is None:
             raise OwnerConflict("reasoning_next_cycle_plan_basis_unavailable")
-        self.verify_accepted_idea_set_binding(accepted_idea_set)
+        self.verify_accepted_idea_set_binding(
+            accepted_idea_set,
+            quest_ref=cast(str | None, transition.get("source_quest_ref")),
+        )
         if accepted_formal_plan is not None:
             raise OwnerConflict("reasoning_next_cycle_route_invalid")
         return accepted_idea_set, None
@@ -4313,7 +4238,7 @@ class SQLiteResearchGraphReceiptVerifier:
                     "SELECT * FROM rg_reasoning_outcome_decisions WHERE "
                     "outcome_ref = :outcome_ref AND transition_ref = "
                     ":transition_ref AND decision = 'accepted' AND "
-                    "transition_kind = 'candidate_completion'"
+                    "transition_kind = 'complete_quest'"
                 ),
                 {
                     "outcome_ref": source_outcome_ref,
@@ -4630,7 +4555,6 @@ class SQLiteResearchGraphReceiptVerifier:
             if accepted != {
                 "cycle_ref": source["cycle_ref"], "request_ref": source["request_ref"],
                 "outcome_ref": row.scientific_outcome_ref,
-                "disposition": row.scientific_disposition,
                 "outcome_receipt_ref": row.receipt_ref,
             } or source["scientific_outcome"].get("quest_ref") != quest_ref or source["scientific_outcome"].get("question_ref") != question_ref:
                 raise OwnerConflict("reasoning_research_context_invalid")
@@ -4748,7 +4672,6 @@ class SQLiteResearchGraphReceiptVerifier:
                         "cycle_ref": source["cycle_ref"],
                         "request_ref": source["request_ref"],
                         "outcome_ref": row.scientific_outcome_ref,
-                        "disposition": row.scientific_disposition,
                         "outcome_receipt_ref": decision.receipt.receipt_ref,
                     }
                 )
@@ -4877,13 +4800,14 @@ class SQLiteResearchGraphReceiptVerifier:
                 quest_ref=accepted_question.quest_ref,
                 version_refs=tuple(sorted(verified_evidence_refs)),
                 context_schema_ref=verified_request.context_pack.get("schema_ref"),
+                require_visible_materials=(row.decision != "accepted"),
             )
         except OwnerConflict as error:
             # Read the signed rejection without requiring its rejected source
             # to become valid. Content, execution and receipt checks still apply.
             if not (
                 row.decision == "rejected"
-                and row.reason_code == "asset_quest_scope_invalid"
+                and row.reason_code in {"reference.invalid", "asset_quest_scope_invalid"}
                 and error.code == row.reason_code
             ):
                 raise
@@ -4921,45 +4845,32 @@ class SQLiteResearchGraphReceiptVerifier:
                 ),
             )
 
-    def verify_accepted_idea_set_binding(self, binding: AcceptedIdeaSetBinding) -> None:
-        if (
-            binding.outcome_kind != "idea_set"
-            or binding.outcome_receipt.issuer != RG_OWNER
-            or binding.outcome_receipt.kind != IDEA_ACCEPTED_RECEIPT_KIND
-            or binding.outcome_receipt.subject_ref != binding.outcome_ref
-            or binding.content_receipt.issuer != "research_memory"
-            or binding.content_receipt.kind != "idea_outcome_content_acceptance"
-            or binding.content_receipt.subject_ref != binding.content_ref
-            or canonical_hash(binding.idea_set) != binding.outcome_hash
-        ):
+    def verify_accepted_idea_set_binding(
+        self, binding: AcceptedIdeaSetBinding, *, quest_ref: str | None = None
+    ) -> None:
+        if binding.outcome_kind != "idea_set":
+            raise OwnerConflict("accepted_idea_set_binding_invalid")
+        expected_quest_ref = quest_ref or (
+            binding.idea_set.get("quest_ref")
+            if isinstance(binding.idea_set, dict)
+            else None
+        )
+        if not isinstance(expected_quest_ref, str) or not expected_quest_ref:
             raise OwnerConflict("accepted_idea_set_binding_invalid")
         with self._database.read() as connection:
             row = connection.execute(
                 text(
-                    "SELECT * FROM rg_idea_outcome_decisions WHERE outcome_ref = "
-                    ":outcome_ref AND decision = 'accepted'"
+                    "SELECT 1 FROM rg_idea_outcome_decisions "
+                    "WHERE outcome_ref = :outcome_ref "
+                    "AND outcome_kind = 'idea_set' "
+                    "AND decision = 'accepted' "
+                    "AND quest_ref = :quest_ref "
+                    "LIMIT 1"
                 ),
-                {"outcome_ref": binding.outcome_ref},
+                {"outcome_ref": binding.outcome_ref, "quest_ref": expected_quest_ref},
             ).first()
-        if row is None or (
-            row.outcome_kind != "idea_set"
-            or row.idea_content_ref != binding.content_ref
-            or row.payload_hash != binding.payload_hash
-            or row.outcome_hash != binding.outcome_hash
-            or row.idea_content_receipt_ref != binding.content_receipt.receipt_ref
-            or row.idea_content_receipt_hash != binding.content_receipt.payload_hash
-            or row.receipt_ref != binding.outcome_receipt.receipt_ref
-            or row.receipt_hash != binding.outcome_receipt.payload_hash
-        ):
+        if row is None:
             raise OwnerConflict("accepted_idea_set_binding_invalid")
-        self.verify_idea_outcome_decision(
-            request_ref=row.request_ref,
-            submission_ref=row.submission_ref,
-            decision="accepted",
-            outcome_ref=binding.outcome_ref,
-            outcome_kind="idea_set",
-            receipt=binding.outcome_receipt,
-        )
 
     @snapshot_cached
     def verify_formal_plan_decision(
@@ -6299,26 +6210,41 @@ class SQLiteResearchGraphReceiptVerifier:
         if source_input_refs and proof_reader is None:
             raise OwnerConflict("target_launch_asset_proof_verifier_unavailable")
         resolved_input_refs: tuple[str, ...] = ()
+        extra_commit_refs: tuple[str, ...] = ()
+        used_launch_resolver = False
         if source_input_refs and proof_reader is not None:
-            batch_resolver = getattr(proof_reader, "resolve_input_asset_refs", None)
-            if callable(batch_resolver):
-                # Resolve the shared dependency/Plan context once for this set.
-                resolved_input_refs = batch_resolver(
+            launch_resolver = getattr(proof_reader, "resolve_launch_inputs", None)
+            if callable(launch_resolver):
+                used_launch_resolver = True
+                resolved_input_refs, extra_commit_refs = launch_resolver(
                     target_ref=target_ref, input_refs=source_input_refs
                 )
             else:
-                resolved_input_refs = tuple(
-                    proof_reader.resolve_input_asset_ref(
-                        target_ref=target_ref, input_ref=input_ref
+                batch_resolver = getattr(proof_reader, "resolve_input_asset_refs", None)
+                if callable(batch_resolver):
+                    # Resolve the shared dependency/Plan context once for this set.
+                    resolved_input_refs = batch_resolver(
+                        target_ref=target_ref, input_refs=source_input_refs
                     )
-                    for input_ref in source_input_refs
-                )
+                else:
+                    resolved_input_refs = tuple(
+                        proof_reader.resolve_input_asset_ref(
+                            target_ref=target_ref, input_ref=input_ref
+                        )
+                        for input_ref in source_input_refs
+                    )
         if (
             not isinstance(resolved_input_refs, tuple)
-            or len(resolved_input_refs) != len(source_input_refs)
+            or not isinstance(extra_commit_refs, tuple)
+            or (not used_launch_resolver and len(resolved_input_refs) != len(source_input_refs))
             or any(not isinstance(ref, str) or not ref for ref in resolved_input_refs)
+            or any(not isinstance(ref, str) or not ref for ref in extra_commit_refs)
         ):
             raise OwnerConflict("target_launch_asset_refs_invalid")
+        if extra_commit_refs:
+            upstream_commit_refs = tuple(
+                sorted(set(upstream_commit_refs) | set(extra_commit_refs))
+            )
         # All original references are verified above. An evidence reference
         # and its exact asset share one physical input, with both source names
         # retained by the input manifest.
@@ -6585,7 +6511,10 @@ class SQLiteResearchGraphReceiptVerifier:
                         "SELECT target_ref FROM ar_target_launches WHERE "
                         "graph_ref = :graph_ref UNION SELECT f.target_ref FROM "
                         "ar_target_frontier_entries f JOIN rg_targets t ON "
-                        "t.target_ref = f.target_ref WHERE t.graph_ref = :graph_ref"
+                        "t.target_ref = f.target_ref WHERE t.graph_ref = :graph_ref "
+                        "UNION SELECT n.target_ref FROM ar_target_work_notices n "
+                        "JOIN rg_targets t ON t.target_ref = n.target_ref "
+                        "WHERE t.graph_ref = :graph_ref"
                     ),
                     {"graph_ref": graph_ref},
                 ).all()
@@ -6599,7 +6528,10 @@ class SQLiteResearchGraphReceiptVerifier:
                         "WHERE t.graph_ref = :graph_ref AND f.state = 'terminal' "
                         "UNION SELECT b.target_ref FROM ar_target_goal_admission_blocks b "
                         "JOIN rg_targets t ON t.target_ref = b.target_ref "
-                        "WHERE t.graph_ref = :graph_ref AND b.state_revision = 0"
+                        "WHERE t.graph_ref = :graph_ref AND b.state_revision = 0 "
+                        "UNION SELECT n.target_ref FROM ar_target_work_notices n "
+                        "JOIN rg_targets t ON t.target_ref = n.target_ref "
+                        "WHERE t.graph_ref = :graph_ref"
                     ),
                     {"graph_ref": graph_ref},
                 ).all()
@@ -6676,6 +6608,7 @@ class SQLiteResearchGraphReceiptVerifier:
             target
             for target in (_accepted_target(row) for row in target_rows)
             if target.target_ref not in committed
+            and target.target_ref not in terminal_targets
             and set(target.dependency_refs) <= committed
         )
         passed_refs = tuple(item.get("target_ref") for item in frontier)
@@ -6872,7 +6805,7 @@ class SQLiteResearchGraphReceiptVerifier:
         if (
             stage == "bundle"
             and disposition == "skipped"
-            and basis_kind == "formal_plan_no_new_experiment_required"
+            and basis_kind == "formal_plan_no_new_work_required"
         ):
             with self._database.read() as connection:
                 row = connection.execute(
@@ -6886,7 +6819,7 @@ class SQLiteResearchGraphReceiptVerifier:
                 row.quest_ref != quest_ref
                 or row.question_ref != question_ref
                 or row.decision != "accepted"
-                or row.bundle_disposition != "no_new_experiment_required"
+                or row.bundle_disposition != "no_new_work_required"
             ):
                 raise OwnerConflict("stage_commit_basis_invalid")
             self.verify_formal_plan_decision(
@@ -6902,10 +6835,17 @@ class SQLiteResearchGraphReceiptVerifier:
         # evidence that both Idea outcome forms are exhausted.
         raise OwnerConflict("stage_commit_basis_invalid")
 
-    def verify_idea_outcome_evidence_refs(self, *, quest_ref, version_refs, context_schema_ref):
-        # V4's discovery page is not an allowlist. Existing Quest material and
-        # committed Target artifacts retain their exact source without needing
-        # an additional evidence role. Older frozen contracts stay unchanged.
+    def verify_idea_outcome_evidence_refs(
+        self,
+        *,
+        quest_ref,
+        version_refs,
+        context_schema_ref,
+        require_visible_materials: bool = True,
+    ):
+        # V4 uses the unified Quest-scoped evidence resolver (empirical outcomes,
+        # literature, human inputs & mounted materials) instead of assuming every
+        # reference is an asset_version_*. Older frozen contracts stay unchanged.
         if context_schema_ref != IDEA_CONTEXT_PACK_SCHEMA_V4_REF:
             return self.verify_evidence_refs(quest_ref=quest_ref, version_refs=version_refs)
         if tuple(sorted(set(version_refs))) != version_refs or len(version_refs) > 100:
@@ -6915,13 +6855,31 @@ class SQLiteResearchGraphReceiptVerifier:
         verifier = self._asset_quest_scope_verifier
         if verifier is None:
             raise OwnerConflict("asset_quest_scope_verifier_unavailable")
+        from meta_research.errors import ContractViolation
+        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+
+        rm = getattr(verifier, "_quest_goal_research_memory", None)
         with self._database.read_snapshot():
-            for version_ref in version_refs:
-                binding = verifier.verify_asset_quest_scope(version_ref, quest_ref=quest_ref)
-                self._asset_verifier.verify_asset_receipt(
-                    asset_ref=binding.asset_ref, version_ref=version_ref,
-                    content_hash=binding.content_hash, manifest_hash=binding.manifest_hash,
-                    receipt=binding.receipt)
+            for ref in version_refs:
+                try:
+                    resolved = resolve_quest_evidence_ref(
+                        quest_ref,
+                        ref,
+                        research_graph=verifier,
+                        research_memory=rm,
+                        require_visible_materials=require_visible_materials,
+                    )
+                except ContractViolation as error:
+                    raise OwnerConflict("reference.invalid") from error
+                if resolved.entity_kind == "asset_version":
+                    binding = verifier.verify_asset_quest_scope(ref, quest_ref=quest_ref)
+                    self._asset_verifier.verify_asset_receipt(
+                        asset_ref=binding.asset_ref,
+                        version_ref=ref,
+                        content_hash=binding.content_hash,
+                        manifest_hash=binding.manifest_hash,
+                        receipt=binding.receipt,
+                    )
 
     def _verify_selected_evidence_refs(self, *, quest_ref, version_refs):
         if not version_refs:
@@ -7110,21 +7068,16 @@ class SQLiteResearchGraphReceiptVerifier:
                 latest_row = latest_outcomes.get(q_ref)
                 if latest_row is not None:
                     latest_outcome_ref = latest_row.outcome_ref
-                    latest_outcome_disposition = getattr(latest_row, "scientific_disposition", None)
                     if self._reasoning_content_verifier is not None:
                         try:
                             source = self._verified_reasoning_history_source(latest_row)
                             scientific = source.get("scientific_outcome") if isinstance(source, dict) else None
                             if isinstance(scientific, dict):
-                                latest_outcome_disposition = scientific.get("disposition", latest_outcome_disposition)
                                 latest_outcome_one_line = _scientific_outcome_one_line(
-                                    scientific, fallback_disposition=latest_outcome_disposition
+                                    scientific
                                 )
                         except OwnerConflict:
-                            if latest_outcome_disposition:
-                                latest_outcome_one_line = f"[{latest_outcome_disposition}]"
-                    elif latest_outcome_disposition:
-                        latest_outcome_one_line = f"[{latest_outcome_disposition}]"
+                            pass
                 questions.append(
                     {
                         "question_ref": q_ref,
@@ -7182,38 +7135,34 @@ def _latest_accepted_outcomes_by_question(
 
 
 def _scientific_outcome_one_line(
-    scientific: dict[str, object], *, fallback_disposition: object = None, max_chars: int = 200
+    outcome: dict[str, object], *, max_chars: int = 160
 ) -> str | None:
     import re
-    disposition = scientific.get("disposition") or fallback_disposition
-    raw = (
-        scientific.get("claim")
-        or scientific.get("summary")
-        or scientific.get("statement")
-        or scientific.get("sufficiency_rationale")
-        or ""
-    )
+    raw = outcome.get("essence") or outcome.get("big_picture") or ""
     if not isinstance(raw, str) or not raw.strip():
-        for list_field in ("missing_evidence", "uncertainty_basis", "limitations"):
-            candidate = scientific.get(list_field)
-            if isinstance(candidate, list):
-                raw = next((item for item in candidate if isinstance(item, str) and item.strip()), "")
-            elif isinstance(candidate, str) and candidate.strip():
-                raw = candidate
-            if isinstance(raw, str) and raw.strip():
-                break
+        findings = outcome.get("key_findings")
+        if isinstance(findings, list):
+            for item in findings:
+                if isinstance(item, dict) and isinstance(item.get("statement"), str) and item["statement"].strip():
+                    raw = item["statement"]
+                    break
+    if not isinstance(raw, str) or not raw.strip():
+        cruxes = outcome.get("cruxes")
+        if isinstance(cruxes, list):
+            for item in cruxes:
+                if isinstance(item, dict) and isinstance(item.get("problem"), str) and item["problem"].strip():
+                    raw = item["problem"]
+                    break
     text_body = " ".join(str(raw).split())
-    first = re.split(r"(?:\.(?=\s|$)|[。；]|;\s)", text_body, maxsplit=1)[0].strip() if text_body else ""
-    prefix = f"[{disposition}] " if isinstance(disposition, str) and disposition.strip() else ""
-    combined = (prefix + first).strip() if first else (f"[{disposition}]" if prefix else "")
-    if not combined:
+    if not text_body:
         return None
-    if len(combined) <= max_chars:
-        return combined
-    return combined[: max_chars - 1].rstrip() + "…"
+    first = re.split(r"(?:\.(?=\s|$)|[。；]|;\s)", text_body, maxsplit=1)[0].strip() or text_body
+    if len(first) <= max_chars:
+        return first
+    return first[: max_chars - 1].rstrip() + "…"
 
 
-class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, BaselineIdentityQueries, ResearchEnvironmentOwnerMixin, ResearchDatasetOwnerMixin, QuestionRelationOwnerMixin, HumanRequestOwnerMixin):
+class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwnerMixin, QuestGoalOwnerMixin, BaselineIdentityQueries, ResearchEnvironmentOwnerMixin, ResearchDatasetOwnerMixin, HumanRequestOwnerMixin):
     def __init__(
         self,
         database: Database,
@@ -7568,8 +7517,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             "execution_fence_ref": completion.handle.execution_fence_ref,
             "execution_input_binding_ref": completion.handle.execution_input_binding_ref,
         }
-        if result_document.schema_ref is not None:
-            authoritative_fields["schema_ref"] = authority.measurement_contract.result_schema_ref
         if "target_spec_binding" in result_content:
             authoritative_fields["target_spec_binding"] = projection_plain_value(
                 ContentBindingProof(subject_ref=target.target_ref,
@@ -7644,22 +7591,15 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             layer1_issues.append(conflict)
             if layer1_flags is not None:
                 layer1_flags["primary_metric_failed"] = True
-        if (
-            (result_document.schema_ref is not None and result_document.schema_ref
-                != authority.measurement_contract.result_schema_ref)
-            or any(
-                not valid_target_metric_value(value)
-                for value in actual_metrics.values()
-            )
-            or not valid_optional_result_disposition(result_document.result_disposition)
+        if any(
+            not valid_target_metric_value(value)
+            for value in actual_metrics.values()
         ):
             layer1_issues.append(
                 target_content_issue(
                     "target_root_commit_domain_invalid",
-                    "outputs/result.json failed domain validation: ensure optional schema_ref matches "
-                    f"{authority.measurement_contract.result_schema_ref!r}, all metric values are valid bounded JSON "
-                    "values (null, boolean, finite number, trimmed string, or bounded nested array/object), "
-                    "and optional result_disposition is omitted/null or a nonempty trimmed UTF-8 string of at most 256 bytes.",
+                    "outputs/result.json failed domain validation: ensure all metric values are valid bounded JSON "
+                    "values (null, boolean, finite number, trimmed string, or bounded nested array/object).",
                 )
             )
             if layer1_flags is not None:
@@ -7676,6 +7616,42 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         verify_retained_products(
             result_content, selected_entries, work=work, issues=layer1_issues
         )
+        # Online anti-Oracle validation for candidates.{datasets, environments}.source_*_refs
+        raw_cands = result_content.get("candidates") if isinstance(result_content, dict) else None
+        if isinstance(raw_cands, dict):
+            quest_ref = target.quest_ref if hasattr(target, "quest_ref") else None
+            if not isinstance(quest_ref, str) or not quest_ref:
+                with self._database.read() as _qconn:
+                    quest_ref = _qconn.execute(
+                        text("SELECT g.quest_ref FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref WHERE t.target_ref = :ref"),
+                        {"ref": target.target_ref},
+                    ).scalar_one_or_none()
+            for group, src_key, reader_fn, label in (
+                ("datasets", "source_dataset_refs", self.query_dataset, "Dataset"),
+                ("environments", "source_environment_refs", self.query_environment, "Environment"),
+            ):
+                cand_list = raw_cands.get(group)
+                if not isinstance(cand_list, list):
+                    continue
+                for c_idx, cand in enumerate(cand_list):
+                    if not isinstance(cand, dict):
+                        continue
+                    srefs = cand.get(src_key)
+                    if not isinstance(srefs, list):
+                        continue
+                    for r_idx, sref in enumerate(srefs):
+                        found = None
+                        if isinstance(sref, str) and sref.strip() and isinstance(quest_ref, str):
+                            try:
+                                found = reader_fn(sref, quest_ref=quest_ref)
+                            except OwnerConflict:
+                                found = None
+                        if found is None:
+                            err = target_content_issue(
+                                "reference.invalid",
+                                f"candidates.{group}[{c_idx}].{src_key}[{r_idx}]: referenced {label} is not available in this Quest.",
+                            )
+                            layer1_issues.append(err)
         if layer1_issues:
             if collect_issues is not None:
                 collect_issues.extend(layer1_issues)
@@ -7896,7 +7872,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 or source.get('target_ref') != manifest.target_ref
                 or source.get('target_run_ref') != manifest.target_run_ref):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
-        declarations = manifest.result_document.as_dict().get('formal_runs')
+        declarations = manifest.result_document.as_dict().get('runs')
         if declarations is None:
             declarations = [{'run_key': 'primary'}]
         selected = [
@@ -7911,15 +7887,22 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         entries = manifest_selection_entries(manifest)
         revision, tree_hash = implementation_binding(
             entries, paths,
-            selected[0].get('implementation_revision_ref'))
+            selected[0].get('implementation_revision_ref'),
+            declared_runs=declarations,
+            run_key=source.get('run_key'),
+            fallback_revision_ref=manifest.implementation_revision_ref,
+            fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None))
         if (source.get('implementation_revision_ref') != revision
                 or source.get('implementation_tree_hash') != tree_hash
                 or run['implementation_revision_ref'] != revision):
             raise OwnerConflict('target_formal_entity_integrity_invalid')
+        if paths == []:
+            return []
         return [{**entry['binding'], 'role': 'implementation',
                  'declared_relative_path': entry['declared_relative_path'],
                  'artifact_kind': entry['artifact_kind'], 'media_type': entry['media_type'],
                  'byte_count': entry['byte_count'], 'tree_hash': entry['tree_hash'],
+                 'selection_path': entry['path'],
                  'selection': {'asset_binding': entry['binding'], 'path': entry['path']},
                  'implementation_revision_ref': revision}
                 for entry in entries if entry['role'] == 'implementation'
@@ -7966,13 +7949,21 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 target_commit_ref=transition.target_commit_ref,
                 manifest_ref=manifest.manifest_ref,
                 manifest_receipt=manifest.receipt.as_public_dict())
+            raw_candidates = document.get("candidates") if isinstance(document.get("candidates"), dict) else {}
             with self._database.read() as connection:
-                for field in ("dataset_candidates", "environment_candidates", "literature_candidates"):
+                for group, out_field, id_prefix in (
+                    ("datasets", "dataset_candidates", "D"),
+                    ("environments", "environment_candidates", "E"),
+                    ("literature", "literature_candidates", "L"),
+                ):
                     candidates = []
-                    for declaration in document.get(field, []):
-                        path = declaration.get("artifact_path")
-                        if field == "literature_candidates" and path is None:
-                            candidates.append({**declaration, "asset_binding": None, "producers": []})
+                    for c_ord, declaration in enumerate(raw_candidates.get(group, []) or (), start=1):
+                        if not isinstance(declaration, dict):
+                            continue
+                        candidate_id = f"{id_prefix}{c_ord}"
+                        path = declaration.get("path")
+                        if group == "literature" and path is None:
+                            candidates.append({**declaration, "candidate_id": candidate_id, "asset_binding": None, "producers": []})
                             continue
                         entry = resolve_artifact_selection(entries, path)
                         if entry is None:
@@ -8036,7 +8027,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                             from meta_research.formal_run_bindings import implementation_binding
                             declarations = {
                                 run["run_key"]: run
-                                for run in (document.get("formal_runs") or [])
+                                for run in (document.get("runs") or [])
                                 if isinstance(run, dict)
                                 and run.get("status", "executed") not in {"blocked", "cancelled", "not_executed"}
                                 and run.get("run_key")
@@ -8060,7 +8051,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                             for selected_path in scope_paths)):
                                     continue
                                 revision, tree_hash = implementation_binding(
-                                    entries, paths)
+                                    entries, paths,
+                                    declared_runs=document.get("runs") or (),
+                                    run_key=fact["run_key"],
+                                    fallback_revision_ref=manifest.implementation_revision_ref,
+                                    fallback_tree_hash=getattr(manifest, 'implementation_tree_hash', None))
                                 if (source.get("implementation_revision_ref") != revision
                                         or source.get("implementation_tree_hash") != tree_hash):
                                     raise OwnerConflict("target_formal_entity_integrity_invalid")
@@ -8071,10 +8066,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                     "implementation_revision_ref": revision})
                         if not producers:
                             raise OwnerConflict("target_resource_candidate_producer_missing")
-                        candidates.append({**declaration, "asset_binding": binding.as_dict(),
+                        candidates.append({**declaration, "candidate_id": candidate_id,
+                            "asset_binding": binding.as_dict(),
                             "selection": {"asset_binding": binding.as_dict(), "path": entry["path"]},
                             "producers": producers})
-                    result[field] = candidates
+                    result[out_field] = candidates
             return result
 
     def query_target_result_handoff(
@@ -8108,38 +8104,57 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                             "notes": notes,
                         }
             return {"items": list(facts),
+                    "target_commit_artifacts": [
+                        dict(row) for row in (
+                            self._database_read_target_commit_artifacts(target_commit_ref)
+                            if isinstance(target_commit_ref, str) and target_commit_ref else ()
+                        )
+                    ],
                     "execution_registration": execution_registration,
                     "resource_candidates": candidates,
                     "target_commit_ref": target_commit_ref,
                     "research_notes_summary": research_notes_summary}
 
+    def _database_read_target_commit_artifacts(self, target_commit_ref: str) -> list[dict[str, object]]:
+        with self._database.read() as connection:
+            return [
+                dict(row) for row in connection.execute(text(
+                    "SELECT role_ref, role, ordinal, accepted_at, asset_ref, version_ref, "
+                    "selection_path, content_hash, manifest_hash "
+                    "FROM rg_experiment_asset_roles "
+                    "WHERE subject_kind = 'target_commit' AND subject_ref = :ref "
+                    "ORDER BY role, ordinal, accepted_at, role_ref"
+                ), {"ref": target_commit_ref}).mappings().all()
+            ]
+
     def query_formal_result_by_ref(
-        self, ref: str, *, quest_ref: str
+        self, ref: str, *, quest_ref: str, offset: int = 0, limit: int = 20
     ) -> dict[str, object] | None:
         """Read one exact formal entity and its verified lineage by bare ref.
 
-        Accepts a VariantRun, EvaluationAttempt or MetricResult ref, resolved
-        only within ``quest_ref``'s research.  The lineage reuses the same
-        verified reads as ``research_graph.target_formal_results.read``:
-        root-formal entities re-read through the accepted TargetCommit
-        transition, native measurement attempts through their receipt-verified
-        runtime facts.  Unknown or foreign-quest refs return ``None``.
+        Includes Run-only rows via UNION with rg_target_root_unassessed_runs.
         """
-
         if not isinstance(ref, str) or not ref or not isinstance(quest_ref, str) or not quest_ref:
             return None
         with self._database.read() as connection:
             owner_rows = connection.execute(
                 text(
-                    "SELECT m.target_ref AS target_ref FROM "
-                    "rg_target_root_formal_entities l JOIN "
-                    "rg_target_root_measurements m USING (measurement_ref) "
+                    "SELECT m.target_ref AS target_ref, m.accepted_at AS accepted_at, l.ordinal AS ordinal "
+                    "FROM rg_target_root_formal_entities l "
+                    "JOIN rg_target_root_measurements m USING (measurement_ref) "
                     "JOIN rg_targets t ON t.target_ref = m.target_ref "
                     "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
                     "WHERE g.quest_ref = :quest AND ("
                     "l.variant_run_ref = :ref OR "
-                    "l.evaluation_attempt_ref = :ref OR l.metric_result_ref = "
-                    ":ref) ORDER BY m.accepted_at, m.target_ref, l.ordinal"
+                    "l.evaluation_attempt_ref = :ref OR l.metric_result_ref = :ref) "
+                    "UNION "
+                    "SELECT u.target_ref AS target_ref, COALESCE(c.committed_at, 0.0) AS accepted_at, 0 AS ordinal "
+                    "FROM rg_target_root_unassessed_runs u "
+                    "JOIN rg_targets t ON t.target_ref = u.target_ref "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "LEFT JOIN rg_target_commits c ON c.target_ref = u.target_ref "
+                    "WHERE g.quest_ref = :quest AND u.variant_run_ref = :ref "
+                    "ORDER BY accepted_at, target_ref, ordinal"
                 ),
                 {"ref": ref, "quest": quest_ref},
             ).all()
@@ -8149,6 +8164,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             )
             matching_items: list[dict[str, object]] = []
             commit_refs: list[str] = []
+            commit_artifacts_cache: dict[str, list[dict[str, object]]] = {}
             for target_ref in seen_targets:
                 for value in self.query_target_formal_results(target_ref):
                     if ref in (
@@ -8157,8 +8173,13 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                         value.get("metric_result_ref"),
                     ):
                         commit_ref = value.get("target_commit_ref")
-                        if isinstance(commit_ref, str) and commit_ref and commit_ref not in commit_refs:
-                            commit_refs.append(commit_ref)
+                        tc_artifacts: list[dict[str, object]] = []
+                        if isinstance(commit_ref, str) and commit_ref:
+                            if commit_ref not in commit_refs:
+                                commit_refs.append(commit_ref)
+                            if commit_ref not in commit_artifacts_cache:
+                                commit_artifacts_cache[commit_ref] = self._database_read_target_commit_artifacts(commit_ref)
+                            tc_artifacts = commit_artifacts_cache[commit_ref]
                         matching_items.append(
                             {
                                 "target_ref": target_ref,
@@ -8169,16 +8190,24 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                 "implementation_artifacts": value.get("implementation_artifacts", []),
                                 "run_artifacts": value.get("run_artifacts", []),
                                 "evaluation_artifacts": value.get("evaluation_artifacts", []),
+                                "target_commit_artifacts": tc_artifacts,
                             }
                         )
             if matching_items:
+                total = len(matching_items)
+                page_items = matching_items[offset : offset + limit]
+                next_offset = offset + len(page_items) if page_items and offset + len(page_items) < total else None
                 primary = matching_items[0]
                 return {
                     "schema_ref": "meta-research/formal-result-lineage/v1",
                     "target_ref": primary["target_ref"],
                     "target_commit_ref": commit_refs[0] if commit_refs else None,
                     "target_commit_refs": commit_refs,
-                    "items": matching_items,
+                    "items": page_items,
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "next_offset": next_offset,
                 }
         with self._database.read() as connection:
             native = connection.execute(
@@ -8651,7 +8680,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             or commit.target_run_ref != completion.handle.target_run_ref
             or commit.evaluation_attempt_ref != terminal.evaluation_attempt_ref
             or commit.target_spec_hash != target.spec_hash
-            or commit.result_disposition != manifest.result_document.result_disposition
             or terminal.target_ref != target_ref
             or terminal.target_run_ref != completion.handle.target_run_ref
             or terminal.target_commit_ref != commit.commit_ref
@@ -9923,7 +9951,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 else _accepted_autonomous_question_record(row)
             )
         )
-        assert accepted.context_ref is not None
         self._receipt_verifier.verify_question_receipt(
             context_ref=accepted.context_ref,
             quest_ref=accepted.quest_ref,
@@ -10107,7 +10134,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             raise OwnerConflict("manual_question_confirmation_verifier_unavailable")
         if (
             not context_ref
-            or parent_question.context_ref is None
             or parent_question.question_ref == ""
             or canonical_hash(quest.draft) != quest.draft_hash
         ):
@@ -10325,13 +10351,16 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             != content.source_foreground_epoch
         ):
             raise OwnerConflict("autonomous_question_scope_invalid")
-        mode = scope.get("mode")
-        parent_question_ref = scope.get("parent_question_ref")
+        acquisition_mode = scope.get("acquisition_mode")
+        why_separate = scope.get("why_separate")
+        parent_question_ref = None
         entry_stage = scope.get("entry_stage")
         typed_skip = scope.get("typed_skip_basis_refs_by_stage")
         if (
-            mode not in {"new", "decompose"}
-            or entry_stage not in REASONING_SUCCESSOR_ENTRY_STAGES
+            acquisition_mode != "deepfetch"
+            or not isinstance(why_separate, str)
+            or not why_separate.strip()
+            or entry_stage not in NEW_QUESTION_ENTRY_STAGES
             or not isinstance(typed_skip, dict)
             or any(
                 not isinstance(stage, str)
@@ -10339,14 +10368,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 or not all(isinstance(ref, str) and ref for ref in refs)
                 or len(refs) != len(set(refs))
                 for stage, refs in typed_skip.items()
-            )
-            or (mode == "new" and parent_question_ref is not None)
-            or (
-                mode == "decompose"
-                and (
-                    not isinstance(parent_question_ref, str)
-                    or not parent_question_ref
-                )
             )
         ):
             raise OwnerConflict("autonomous_question_scope_invalid")
@@ -10591,6 +10612,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             connection.execute(
                 text(
                     "INSERT INTO rg_autonomous_questions (question_ref, "
+                    "acquisition_mode, "
                     "initialization_id, quest_ref, parent_question_ref, "
                     "context_ref, reasoning_checkpoint_ref, "
                     "reasoning_checkpoint_hash, source_scientific_outcome_ref, "
@@ -10604,7 +10626,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     "idempotency_key, request_hash, receipt_ref, receipt_hash, "
                     "aggregate_ref, aggregate_receipt_ref, "
                     "aggregate_receipt_hash, accepted_at) VALUES "
-                    "(:question_ref, :initialization_id, :quest_ref, "
+                    "(:question_ref, 'deepfetch', :initialization_id, :quest_ref, "
                     ":parent_question_ref, :context_ref, "
                     ":reasoning_checkpoint_ref, :reasoning_checkpoint_hash, "
                     ":source_scientific_outcome_ref, "
@@ -10801,9 +10823,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         self._receipt_verifier.verify_accepted_question_binding(binding)
 
     def verify_accepted_idea_set_binding(
-        self, binding: AcceptedIdeaSetBinding
+        self, binding: AcceptedIdeaSetBinding, *, quest_ref: str | None = None
     ) -> None:
-        self._receipt_verifier.verify_accepted_idea_set_binding(binding)
+        self._receipt_verifier.verify_accepted_idea_set_binding(
+            binding, quest_ref=quest_ref
+        )
 
     def verify_accepted_formal_plan_binding(
         self, binding: AcceptedFormalPlanBinding
@@ -11554,6 +11578,10 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             review_hash=content.review_hash,
             receipt=content.receipt,
         )
+        from meta_research.errors import ContractViolation, ValidationIssueCollector
+
+        reject_collector = ValidationIssueCollector()
+        reject_reason_code: str | None = None
         try:
             validate_reasoning_autonomous_checkpoint(
                 content.checkpoint,
@@ -11565,22 +11593,47 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     content.scientific_outcome.get("quest_ref")
                 ),
             )
+        except ContractViolation as error:
+            reject_reason_code = "reasoning_scientific_content_invalid"
+            if error.issues:
+                for issue in error.issues:
+                    reject_collector.add(
+                        issue.code,
+                        issue.path,
+                        expected=issue.expected,
+                        message=issue.message,
+                    )
+            else:
+                reject_collector.add(
+                    error.code,
+                    error.path or "outcome",
+                    expected=error.expected,
+                    message=error.message or str(error),
+                )
         except (KeyError, ReasoningContractError) as error:
-            raise OwnerConflict(str(error)) from error
-        if (
+            reject_reason_code = "reasoning_scientific_content_invalid"
+            reject_collector.add(
+                "input.invalid",
+                "outcome",
+                message=str(error),
+            )
+        if reject_reason_code is None and (
             content.scientific_outcome.get("outcome_ref")
             != content.scientific_outcome_ref
-            or content.scientific_outcome.get("disposition")
-            != content.scientific_disposition
             or canonical_hash(content.scientific_outcome) != content.outcome_hash
             or canonical_hash(content.autonomous_scope)
             != content.autonomous_scope_hash
             or canonical_hash(content.review) != content.review_hash
-            or content.scientific_disposition
-            not in {"affirmed", "denied", "uncertain", "insufficient_evidence"}
         ):
             raise OwnerConflict("reasoning_scientific_content_invalid")
-        decision, reason_code, feedback = "accepted", None, ()
+        if reject_reason_code is not None:
+            decision = "rejected"
+            reason_code: str | None = reject_reason_code
+            feedback: tuple[str, ...] = (
+                canonical_json(reject_collector.as_stage_rejection(max_items=8)),
+            )
+        else:
+            decision, reason_code, feedback = "accepted", None, ()
         feedback_json = canonical_json(list(feedback))
         feedback_hash = canonical_hash(list(feedback))
         bindings = {
@@ -11596,7 +11649,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             "checkpoint_hash": content.checkpoint_hash,
             "scientific_outcome_ref": content.scientific_outcome_ref,
             "outcome_hash": content.outcome_hash,
-            "scientific_disposition": content.scientific_disposition,
             "autonomous_scope_hash": content.autonomous_scope_hash,
             "review_hash": content.review_hash,
             "decision": decision,
@@ -11619,8 +11671,12 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     raise OwnerConflict("reasoning_scientific_decision_conflict")
                 return _reasoning_scientific_decision(existing)
             decision_ref = new_ref("reasoning_scientific_decision")
-            outcome_ref = content.scientific_outcome_ref
-            receipt_kind = REASONING_SCIENTIFIC_ACCEPTED_RECEIPT_KIND
+            outcome_ref = content.scientific_outcome_ref if decision == "accepted" else None
+            receipt_kind = (
+                REASONING_SCIENTIFIC_ACCEPTED_RECEIPT_KIND
+                if decision == "accepted"
+                else REASONING_SCIENTIFIC_REJECTED_RECEIPT_KIND
+            )
             subject_ref = outcome_ref or decision_ref
             receipt_ref = new_ref("rg_reasoning_scientific_decision_receipt")
             receipt_hash = _receipt_hash(
@@ -11636,7 +11692,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     "attempt_ref, fence_ref, checkpoint_ref, reasoning_content_ref, "
                     "reasoning_content_receipt_ref, reasoning_content_receipt_hash, "
                     "checkpoint_hash, scientific_outcome_ref, outcome_hash, "
-                    "scientific_disposition, autonomous_scope_hash, review_hash, "
+                    "autonomous_scope_hash, review_hash, "
                     "decision, outcome_ref, reason_code, feedback_json, "
                     "feedback_hash, receipt_ref, receipt_hash, decided_at) VALUES "
                     "(:decision_ref, :request_ref, :submission_ref, :run_ref, "
@@ -11644,7 +11700,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     ":reasoning_content_ref, :reasoning_content_receipt_ref, "
                     ":reasoning_content_receipt_hash, :checkpoint_hash, "
                     ":scientific_outcome_ref, :outcome_hash, "
-                    ":scientific_disposition, :autonomous_scope_hash, "
+                    ":autonomous_scope_hash, "
                     ":review_hash, :decision, :outcome_ref, :reason_code, "
                     ":feedback_json, :feedback_hash, :receipt_ref, :receipt_hash, "
                     ":decided_at)"
@@ -12056,6 +12112,353 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         }
         return inserted, target
 
+    def _publish_direct_autonomous_question_in_transaction(
+        self,
+        connection,
+        *,
+        quest_row,
+        graph_head,
+        question_ref: str,
+        content_result: dict[str, object],
+        source_scientific_outcome_ref: str,
+        source_stage_request_ref: str,
+        source_cycle_ref: str,
+        source_foreground_epoch: int,
+        idempotency_key: str,
+        now: float,
+    ) -> tuple[AcceptedAutonomousQuestion, dict[str, object], dict[str, object], dict[str, object]]:
+        """Insert a direct autonomous question and its graph facts on the active connection."""
+        graph_revision_number = int(graph_head.graph_version) + 1
+        graph_revision_ref = deterministic_short_ref(
+            "graph_revision",
+            {
+                "quest_ref": quest_row.quest_ref,
+                "graph_version": graph_revision_number,
+            },
+        )
+        content_ref = str(content_result["content_ref"])
+        content_hash = str(content_result["content_hash"])
+        schema_ref = str(content_result["schema_ref"])
+        content_receipt_ref = str(content_result["receipt_ref"])
+        content_receipt_hash = str(content_result["receipt_hash"])
+        bindings: dict[str, object] = {
+            "acquisition_mode": "direct",
+            "initialization_id": quest_row.initialization_id,
+            "quest_ref": quest_row.quest_ref,
+            "parent_question_ref": None,
+            "source_scientific_outcome_ref": source_scientific_outcome_ref,
+            "source_stage_request_ref": source_stage_request_ref,
+            "source_cycle_ref": source_cycle_ref,
+            "source_foreground_epoch": source_foreground_epoch,
+            "content_ref": content_ref,
+            "content_hash": content_hash,
+            "schema_ref": schema_ref,
+            "content_receipt_ref": content_receipt_ref,
+            "content_receipt_hash": content_receipt_hash,
+            "graph_revision_ref": graph_revision_ref,
+            "graph_revision_number": graph_revision_number,
+        }
+        request_hash = canonical_hash(
+            {
+                **bindings,
+                "idempotency_key": idempotency_key,
+            }
+        )
+        receipt_ref = new_ref("rg_autonomous_question_receipt")
+        receipt_hash = _receipt_hash(
+            AUTONOMOUS_QUESTION_RECEIPT_KIND,
+            question_ref,
+            bindings,
+        )
+        anchor_ref = new_ref("question_anchor")
+        anchor_receipt_ref = new_ref("rg_question_anchor_receipt")
+        anchor_bindings = {
+            "question_ref": question_ref,
+            "quest_ref": quest_row.quest_ref,
+            "content_ref": content_ref,
+            "content_hash": content_hash,
+            "graph_revision_ref": graph_revision_ref,
+        }
+        anchor_receipt_hash = _receipt_hash(
+            QUESTION_ANCHOR_RECEIPT_KIND,
+            anchor_ref,
+            anchor_bindings,
+        )
+        presence_ref = new_ref("graph_presence_fact")
+        presence_receipt_ref = new_ref("rg_graph_presence_receipt")
+        presence_bindings = {
+            "question_ref": question_ref,
+            "quest_ref": quest_row.quest_ref,
+            "fact_kind": "GraphPresenceFact",
+            "fact_value": "present",
+            "is_current": True,
+            "graph_revision_ref": graph_revision_ref,
+        }
+        presence_receipt_hash = _receipt_hash(
+            GRAPH_PRESENCE_FACT_RECEIPT_KIND,
+            presence_ref,
+            presence_bindings,
+        )
+        research_ref = new_ref("question_research_state_fact")
+        research_receipt_ref = new_ref("rg_question_research_state_receipt")
+        research_bindings = {
+            "question_ref": question_ref,
+            "quest_ref": quest_row.quest_ref,
+            "fact_kind": "QuestionResearchStateFact",
+            "fact_value": "open",
+            "is_current": True,
+            "graph_revision_ref": graph_revision_ref,
+        }
+        research_receipt_hash = _receipt_hash(
+            QUESTION_RESEARCH_STATE_FACT_RECEIPT_KIND,
+            research_ref,
+            research_bindings,
+        )
+        aggregate_ref = new_ref("autonomous_question_facts")
+        aggregate_receipt_ref = new_ref("rg_autonomous_question_facts_receipt")
+        aggregate_bindings = {
+            "context_ref": None,
+            "question_ref": question_ref,
+            "question_receipt_ref": receipt_ref,
+            "question_receipt_hash": receipt_hash,
+            "anchor_ref": anchor_ref,
+            "anchor_receipt_ref": anchor_receipt_ref,
+            "anchor_receipt_hash": anchor_receipt_hash,
+            "graph_presence_fact_ref": presence_ref,
+            "graph_presence_fact_receipt_ref": presence_receipt_ref,
+            "graph_presence_fact_receipt_hash": presence_receipt_hash,
+            "question_research_state_fact_ref": research_ref,
+            "question_research_state_fact_receipt_ref": research_receipt_ref,
+            "question_research_state_fact_receipt_hash": research_receipt_hash,
+            "graph_revision_ref": graph_revision_ref,
+        }
+        aggregate_receipt_hash = _receipt_hash(
+            AUTONOMOUS_QUESTION_AGGREGATE_RECEIPT_KIND,
+            aggregate_ref,
+            aggregate_bindings,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO rg_autonomous_questions (question_ref, "
+                "acquisition_mode, initialization_id, quest_ref, "
+                "parent_question_ref, context_ref, reasoning_checkpoint_ref, "
+                "reasoning_checkpoint_hash, source_scientific_outcome_ref, "
+                "source_stage_request_ref, source_cycle_ref, "
+                "source_foreground_epoch, literature_snapshot_ref, "
+                "content_ref, content_hash, schema_ref, content_receipt_ref, "
+                "content_receipt_hash, dispatch_ref, dispatch_receipt_ref, "
+                "dispatch_receipt_hash, graph_revision_ref, "
+                "graph_revision_number, entry_stage, "
+                "typed_skip_basis_refs_json, typed_skip_basis_refs_hash, "
+                "idempotency_key, request_hash, receipt_ref, receipt_hash, "
+                "aggregate_ref, aggregate_receipt_ref, "
+                "aggregate_receipt_hash, accepted_at) VALUES "
+                "(:question_ref, 'direct', :initialization_id, :quest_ref, "
+                "NULL, NULL, NULL, NULL, :source_scientific_outcome_ref, "
+                ":source_stage_request_ref, :source_cycle_ref, "
+                ":source_foreground_epoch, NULL, :content_ref, :content_hash, "
+                ":schema_ref, :content_receipt_ref, :content_receipt_hash, "
+                "NULL, NULL, NULL, :graph_revision_ref, :graph_revision_number, "
+                "NULL, NULL, NULL, :idempotency_key, :request_hash, "
+                ":receipt_ref, :receipt_hash, :aggregate_ref, "
+                ":aggregate_receipt_ref, :aggregate_receipt_hash, :accepted_at)"
+            ),
+            {
+                **bindings,
+                "question_ref": question_ref,
+                "idempotency_key": idempotency_key,
+                "request_hash": request_hash,
+                "receipt_ref": receipt_ref,
+                "receipt_hash": receipt_hash,
+                "aggregate_ref": aggregate_ref,
+                "aggregate_receipt_ref": aggregate_receipt_ref,
+                "aggregate_receipt_hash": aggregate_receipt_hash,
+                "accepted_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO rg_question_anchors (anchor_ref, question_ref, "
+                "quest_ref, content_ref, content_hash, graph_revision_ref, "
+                "receipt_ref, receipt_hash, accepted_at) VALUES "
+                "(:anchor_ref, :question_ref, :quest_ref, :content_ref, "
+                ":content_hash, :graph_revision_ref, :receipt_ref, "
+                ":receipt_hash, :accepted_at)"
+            ),
+            {
+                **anchor_bindings,
+                "anchor_ref": anchor_ref,
+                "receipt_ref": anchor_receipt_ref,
+                "receipt_hash": anchor_receipt_hash,
+                "accepted_at": now,
+            },
+        )
+        for fact_ref, fact_bindings, fact_receipt_ref, fact_receipt_hash in (
+            (presence_ref, presence_bindings, presence_receipt_ref, presence_receipt_hash),
+            (research_ref, research_bindings, research_receipt_ref, research_receipt_hash),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO rg_question_selection_facts (fact_ref, "
+                    "question_ref, quest_ref, fact_kind, fact_value, "
+                    "is_current, graph_revision_ref, receipt_ref, "
+                    "receipt_hash, accepted_at) VALUES (:fact_ref, "
+                    ":question_ref, :quest_ref, :fact_kind, :fact_value, "
+                    ":is_current, :graph_revision_ref, :receipt_ref, "
+                    ":receipt_hash, :accepted_at)"
+                ),
+                {
+                    **fact_bindings,
+                    "fact_ref": fact_ref,
+                    "receipt_ref": fact_receipt_ref,
+                    "receipt_hash": fact_receipt_hash,
+                    "accepted_at": now,
+                },
+            )
+        connection.execute(
+            text(
+                "INSERT INTO rg_question_lifecycle (question_ref, "
+                "quest_ref, status, revision, updated_at) VALUES "
+                "(:question_ref, :quest_ref, 'active', 1, :updated_at)"
+            ),
+            {
+                "question_ref": question_ref,
+                "quest_ref": quest_row.quest_ref,
+                "updated_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                "UPDATE rg_graph_heads SET graph_version = :graph_version, "
+                "updated_at = :updated_at WHERE quest_ref = :quest_ref "
+                "AND graph_version = :previous_version"
+            ),
+            {
+                "graph_version": graph_revision_number,
+                "updated_at": now,
+                "quest_ref": quest_row.quest_ref,
+                "previous_version": int(graph_head.graph_version),
+            },
+        )
+        connection.execute(
+            text(
+                "UPDATE research_graph_state SET revision = revision + 1, "
+                "question_count = question_count + 1, "
+                "autonomous_question_count = autonomous_question_count + 1, "
+                "question_anchor_count = question_anchor_count + 1, "
+                "graph_presence_fact_count = graph_presence_fact_count + 1, "
+                "question_research_state_fact_count = "
+                "question_research_state_fact_count + 1 WHERE singleton = 'owner'"
+            )
+        )
+        self._feed.record(
+            connection,
+            "research_graph.autonomous_question_accepted",
+            {
+                "acquisition_mode": "direct",
+                "question_ref": question_ref,
+                "graph_revision_ref": graph_revision_ref,
+                "receipt_ref": aggregate_receipt_ref,
+            },
+        )
+        accepted_q = AcceptedQuestion(
+            initialization_id=quest_row.initialization_id,
+            question_ref=question_ref,
+            quest_ref=quest_row.quest_ref,
+            content_ref=content_ref,
+            content_hash=content_hash,
+            schema_ref=schema_ref,
+            content_receipt=AcceptanceReceipt(
+                issuer="research_memory",
+                kind="autonomous_question_content_acceptance",
+                receipt_ref=content_receipt_ref,
+                subject_ref=content_ref,
+                payload_hash=content_receipt_hash,
+            ),
+            confirmation_ref=None,
+            receipt=AcceptanceReceipt(
+                issuer=RG_OWNER,
+                kind=AUTONOMOUS_QUESTION_RECEIPT_KIND,
+                receipt_ref=receipt_ref,
+                subject_ref=question_ref,
+                payload_hash=receipt_hash,
+            ),
+            context_ref=None,
+            parent_question_ref=None,
+            confirmation_hash=None,
+        )
+        anchor_public: dict[str, object] = {
+            "kind": "QuestionAnchor",
+            "ref": anchor_ref,
+            "question_ref": question_ref,
+            "quest_ref": quest_row.quest_ref,
+            "content_ref": content_ref,
+            "content_hash": content_hash,
+            "graph_revision_ref": graph_revision_ref,
+            "receipt": AcceptanceReceipt(
+                issuer=RG_OWNER,
+                kind=QUESTION_ANCHOR_RECEIPT_KIND,
+                receipt_ref=anchor_receipt_ref,
+                subject_ref=anchor_ref,
+                payload_hash=anchor_receipt_hash,
+            ).as_public_dict(),
+        }
+        presence_public: dict[str, object] = {
+            "kind": "GraphPresenceFact",
+            "ref": presence_ref,
+            "question_ref": question_ref,
+            "quest_ref": quest_row.quest_ref,
+            "value": "present",
+            "is_current": True,
+            "graph_revision_ref": graph_revision_ref,
+            "receipt": AcceptanceReceipt(
+                issuer=RG_OWNER,
+                kind=GRAPH_PRESENCE_FACT_RECEIPT_KIND,
+                receipt_ref=presence_receipt_ref,
+                subject_ref=presence_ref,
+                payload_hash=presence_receipt_hash,
+            ).as_public_dict(),
+        }
+        research_public: dict[str, object] = {
+            "kind": "QuestionResearchStateFact",
+            "ref": research_ref,
+            "question_ref": question_ref,
+            "quest_ref": quest_row.quest_ref,
+            "value": "open",
+            "is_current": True,
+            "graph_revision_ref": graph_revision_ref,
+            "receipt": AcceptanceReceipt(
+                issuer=RG_OWNER,
+                kind=QUESTION_RESEARCH_STATE_FACT_RECEIPT_KIND,
+                receipt_ref=research_receipt_ref,
+                subject_ref=research_ref,
+                payload_hash=research_receipt_hash,
+            ).as_public_dict(),
+        }
+        accepted_auto = AcceptedAutonomousQuestion(
+            context_ref=None,
+            reasoning_checkpoint_ref=None,
+            reasoning_checkpoint_hash=None,
+            source_scientific_outcome_ref=source_scientific_outcome_ref,
+            graph_revision_ref=graph_revision_ref,
+            accepted_question=accepted_q,
+            accepted_question_binding=accepted_q.as_binding(),
+            question_anchor=anchor_public,
+            graph_presence_fact=presence_public,
+            question_research_state_fact=research_public,
+            entry_stage=None,
+            typed_skip_basis_refs_by_stage={},
+            receipt=AcceptanceReceipt(
+                issuer=RG_OWNER,
+                kind=AUTONOMOUS_QUESTION_AGGREGATE_RECEIPT_KIND,
+                receipt_ref=aggregate_receipt_ref,
+                subject_ref=aggregate_ref,
+                payload_hash=aggregate_receipt_hash,
+            ),
+            acquisition_mode="direct",
+        )
+        return accepted_auto, anchor_public, presence_public, research_public
+
     def decide_reasoning_outcome(
         self, *, content: AcceptedReasoningContent
     ) -> ReasoningOutcomeDecision:
@@ -12132,8 +12535,34 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             scientific_candidate_domain_receipt_hash = (
                 staged_domain_receipt.payload_hash
             )
+        from meta_research.errors import ContractViolation, ValidationIssueCollector
+        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+
         scientific_outcome = content.outcome.get("scientific_outcome")
-        expected_transition = content.outcome.get(content.transition_kind)
+        expected_transition_key = (
+            "next_cycle_proposal"
+            if content.transition_kind == "next_cycle"
+            else "candidate_completion"
+        )
+        expected_transition = content.outcome.get(expected_transition_key)
+        if (
+            not isinstance(scientific_outcome, dict)
+            or scientific_outcome != content.scientific_outcome
+            or canonical_hash(scientific_outcome) != content.outcome_hash
+            or expected_transition != content.transition
+            or canonical_hash(content.transition) != content.transition_hash
+            or canonical_hash(content.reviewed_draft)
+            != content.reviewed_draft_hash
+            or canonical_hash(content.review) != content.review_hash
+            or content.transition_kind not in {"next_cycle", "complete_quest"}
+        ):
+            raise OwnerConflict("reasoning_outcome_content_invalid")
+        scientific_outcome_ref = scientific_outcome.get("outcome_ref")
+        if not isinstance(scientific_outcome_ref, str) or not scientific_outcome_ref:
+            raise OwnerConflict("reasoning_outcome_content_invalid")
+
+        collector = ValidationIssueCollector()
+        reject_reason_code: str | None = None
         try:
             validate_reasoning_stage_output(
                 content.outcome,
@@ -12144,38 +12573,112 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 ),
                 expected_completion_milestone_basis_refs=(
                     completion_milestone_basis_refs(content.context_pack)
-                    if content.transition_kind == "candidate_completion"
+                    if content.transition_kind == "complete_quest"
                     else None
                 ),
                 historical_resolver=self._historical_evidence_resolver(
                     scientific_outcome.get("quest_ref")
                 ),
             )
+        except ContractViolation as error:
+            reject_reason_code = "reasoning_outcome_validation_invalid"
+            if error.issues:
+                for issue in error.issues:
+                    collector.add(issue.code, issue.path, expected=issue.expected, message=issue.message)
+            else:
+                collector.add(error.code, error.path or "outcome", expected=error.expected, message=error.message or str(error))
         except (KeyError, ReasoningContractError) as error:
-            raise OwnerConflict(str(error)) from error
-        if (
-            not isinstance(scientific_outcome, dict)
-            or scientific_outcome != content.scientific_outcome
-            or canonical_hash(scientific_outcome) != content.outcome_hash
-            or expected_transition != content.transition
-            or canonical_hash(content.transition) != content.transition_hash
-            or canonical_hash(content.reviewed_draft)
-            != content.reviewed_draft_hash
-            or canonical_hash(content.review) != content.review_hash
-            or content.transition_kind
-            not in {"next_cycle_proposal", "candidate_completion"}
-        ):
-            raise OwnerConflict("reasoning_outcome_content_invalid")
-        scientific_outcome_ref = scientific_outcome.get("outcome_ref")
-        scientific_disposition = scientific_outcome.get("disposition")
-        if (
-            not isinstance(scientific_outcome_ref, str)
-            or not scientific_outcome_ref
-            or scientific_disposition
-            not in {"affirmed", "denied", "uncertain", "insufficient_evidence"}
-        ):
-            raise OwnerConflict("reasoning_outcome_content_invalid")
-        transition_json = canonical_json(content.transition)
+            reject_reason_code = "reasoning_outcome_validation_invalid"
+            collector.add("input.invalid", "outcome", message=str(error))
+
+        quest_ref = scientific_outcome.get("quest_ref")
+        source_question_ref = scientific_outcome.get("question_ref")
+        rm_helper = (
+            getattr(self, "_quest_goal_research_memory", None)
+            or getattr(self, "_literature_source_reader", None)
+        )
+        # Validate evidence_refs outside fenced_write() since resolve_quest_evidence_ref opens a read_snapshot().
+        if isinstance(quest_ref, str) and quest_ref and isinstance(scientific_outcome.get("key_findings"), list):
+            for f_idx, finding in enumerate(cast(list[object], scientific_outcome["key_findings"])):
+                if not isinstance(finding, dict):
+                    continue
+                refs = finding.get("evidence_refs")
+                if not isinstance(refs, list):
+                    continue
+                for r_idx, ref in enumerate(refs):
+                    if not isinstance(ref, str) or not ref.strip():
+                        continue
+                    ref_path = f"outcome.key_findings[{f_idx}].evidence_refs[{r_idx}]"
+                    try:
+                        resolve_quest_evidence_ref(
+                            quest_ref,
+                            ref,
+                            research_graph=self,
+                            research_memory=rm_helper,
+                            path=ref_path,
+                        )
+                    except ContractViolation as error:
+                        reject_reason_code = reject_reason_code or "reasoning_evidence_ref_invalid"
+                        collector.add(
+                            "reference.invalid",
+                            ref_path,
+                            message=error.message or "evidence reference is invalid or inaccessible",
+                        )
+
+        new_question_wire = content.outcome.get("new_question")
+        is_direct_new_question = (
+            isinstance(new_question_wire, dict)
+            and new_question_wire.get("acquisition_mode") == "direct"
+        )
+        direct_proposal: dict[str, object] | None = None
+        direct_scope_hash: str | None = None
+        prepared_direct: dict[str, object] | None = None
+        if is_direct_new_question:
+            if content.transition_kind != "next_cycle":
+                reject_reason_code = reject_reason_code or "reasoning_transition_route_invalid"
+                collector.add(
+                    "input.invalid",
+                    "new_question",
+                    expected="null",
+                    message="complete_quest requires new_question to be null",
+                )
+            elif reject_reason_code is None:
+                direct_proposal = {
+                    "schema_ref": AUTONOMOUS_QUESTION_PROPOSAL_SCHEMA_REF,
+                    "kind": "QuestionProposal",
+                    "creation_mode": "AutonomousCreation",
+                    "source_quest_ref": quest_ref,
+                    "source_cycle_ref": content.cycle_ref,
+                    "source_reasoning_stage_run_request_ref": content.request_ref,
+                    "source_scientific_outcome_ref": scientific_outcome_ref,
+                    "source_question_ref": source_question_ref,
+                    "source_foreground_epoch": content.foreground_epoch,
+                    "question": dict(cast(dict[str, object], new_question_wire["question"])),
+                    "why_separate": new_question_wire["why_separate"],
+                    "acquisition_mode": "direct",
+                    "is_authoritative": False,
+                }
+                try:
+                    direct_scope_hash = validate_autonomous_question_proposal(
+                        direct_proposal, source_outcome=scientific_outcome
+                    )
+                except (ContractViolation, ReasoningContractError) as error:
+                    reject_reason_code = reject_reason_code or "autonomous_question_proposal_invalid"
+                    collector.add("input.invalid", "new_question", message=str(error))
+                if (
+                    direct_scope_hash is not None
+                    and rm_helper is not None
+                    and callable(getattr(rm_helper, "prepare_direct_autonomous_question_object", None))
+                ):
+                    prepared_direct = rm_helper.prepare_direct_autonomous_question_object(
+                        question=cast(dict[str, object], new_question_wire["question"]),
+                        proposal=direct_proposal,
+                    )
+
+        base_transition = dict(content.transition)
+        base_transition.setdefault("source_quest_ref", quest_ref)
+        base_transition.setdefault("source_question_ref", source_question_ref)
+        effective_transition = dict(base_transition)
         content_bindings = {
             "request_ref": content.request_ref,
             "submission_ref": content.submission_ref,
@@ -12188,7 +12691,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             "payload_hash": content.payload_hash,
             "scientific_outcome_ref": scientific_outcome_ref,
             "outcome_hash": content.outcome_hash,
-            "scientific_disposition": scientific_disposition,
             "transition_kind": content.transition_kind,
             "transition_ref": content.transition_ref,
             "transition_hash": content.transition_hash,
@@ -12210,8 +12712,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 scientific_candidate_domain_receipt_hash
             ),
         }
-        if content.transition_kind == "next_cycle_proposal":
-            source_question_ref = scientific_outcome.get("question_ref")
+        if content.transition_kind == "next_cycle":
             if not isinstance(source_question_ref, str) or not source_question_ref:
                 raise OwnerConflict("reasoning_next_cycle_selection_facts_unavailable")
             with self._database.read() as connection:
@@ -12220,11 +12721,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 )
             if (
                 source_row is None
-                or source_row.quest_ref != scientific_outcome.get("quest_ref")
+                or source_row.quest_ref != quest_ref
             ):
                 raise OwnerConflict("reasoning_next_cycle_selection_facts_unavailable")
 
-        with self._database.write() as connection:
+        with self._database.fenced_write() as connection:
             existing = connection.execute(
                 text(
                     "SELECT * FROM rg_reasoning_outcome_decisions WHERE "
@@ -12249,59 +12750,139 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             ).first()
             if accepted is not None:
                 raise OwnerConflict("reasoning_outcome_already_accepted")
-            decision, reason_code, feedback = "accepted", None, ()
+
+            # Validate question_impacts against same Quest (before any direct question insert).
+            if isinstance(scientific_outcome.get("question_impacts"), list):
+                seen_impacts: set[str] = set()
+                for idx, impact in enumerate(cast(list[object], scientific_outcome["question_impacts"])):
+                    if not isinstance(impact, dict):
+                        continue
+                    qref = impact.get("question_ref")
+                    if not isinstance(qref, str) or not qref.strip():
+                        continue
+                    if qref == source_question_ref:
+                        reject_reason_code = reject_reason_code or "reasoning_question_impacts_invalid"
+                        collector.add(
+                            "input.invalid",
+                            f"outcome.question_impacts[{idx}].question_ref",
+                            message="question_impacts must exclude the current question",
+                        )
+                    elif qref in seen_impacts:
+                        reject_reason_code = reject_reason_code or "reasoning_question_impacts_invalid"
+                        collector.add(
+                            "input.invalid",
+                            f"outcome.question_impacts[{idx}].question_ref",
+                            message="duplicate question_ref in question_impacts",
+                        )
+                    else:
+                        seen_impacts.add(qref)
+                        _imp_kind, imp_row = _query_question_record(connection, qref)
+                        if imp_row is None or imp_row.quest_ref != quest_ref:
+                            reject_reason_code = reject_reason_code or "reasoning_question_impacts_invalid"
+                            collector.add(
+                                "reference.invalid",
+                                f"outcome.question_impacts[{idx}].question_ref",
+                                message="question_ref does not belong to the current Quest",
+                            )
+
+            decision = "accepted" if reject_reason_code is None else "rejected"
+            reason_code: str | None = reject_reason_code
+            feedback: tuple[str, ...] = ()
             selection_facts_inserted = False
             target_aggregate: dict[str, object] | None = None
-            if content.transition_kind == "next_cycle_proposal":
+            targets_new_question = (
+                content.transition_kind == "next_cycle"
+                and content.transition.get("target_question_ref") == NEW_QUESTION_PLACEHOLDER
+            )
+            validated_entry_stage: str | None = None
+            validated_skip: dict[str, list[str]] | None = None
+            validated_idea_set: AcceptedIdeaSetBinding | None = None
+
+            deferred_source_current_kind: str | None = None
+            if decision == "accepted" and content.transition_kind == "next_cycle":
                 try:
                     with connection.begin_nested():
-                        self._receipt_verifier.validate_reasoning_transition_route(
-                            outcome_ref=scientific_outcome_ref,
-                            transition=content.transition,
-                        )
-                        source_current_question_kind = (
-                            self._source_current_reasoning_question_kind(
-                                scientific_outcome=scientific_outcome,
-                                transition=content.transition,
-                            )
-                        )
-                        if source_current_question_kind is not None:
-                            selection_facts_inserted, target_aggregate = (
-                                self._ensure_source_current_reasoning_selection(
-                                    connection,
-                                    content=content,
-                                    question_kind=source_current_question_kind,
-                                )
-                            )
-                        else:
-                            target_aggregate = (
-                                self._receipt_verifier._reasoning_next_cycle_target_document(
-                                    outcome_ref=scientific_outcome_ref,
-                                    transition=content.transition,
-                                )
-                            )
-                            if target_aggregate is None:
+                        if targets_new_question:
+                            if not is_direct_new_question:
                                 raise OwnerConflict("reasoning_next_cycle_target_invalid")
+                            raw_entry = content.transition.get("entry_stage")
+                            if raw_entry not in NEW_QUESTION_ENTRY_STAGES:
+                                raise OwnerConflict("reasoning_next_cycle_entry_stage_forbidden")
+                            validated_entry_stage, validated_skip = (
+                                self._receipt_verifier.validate_reasoning_transition_route(
+                                    outcome_ref=scientific_outcome_ref,
+                                    transition=effective_transition,
+                                )
+                            )
+                            if validated_entry_stage == "plan":
+                                validated_idea_set, _ = (
+                                    self._receipt_verifier._reasoning_transition_assets(
+                                        transition=effective_transition,
+                                        entry_stage=validated_entry_stage,
+                                        normalized_skip=validated_skip,
+                                    )
+                                )
+                        else:
+                            self._receipt_verifier.validate_reasoning_transition_route(
+                                outcome_ref=scientific_outcome_ref,
+                                transition=effective_transition,
+                            )
+                            source_current_question_kind = (
+                                self._source_current_reasoning_question_kind(
+                                    scientific_outcome=scientific_outcome,
+                                    transition=effective_transition,
+                                )
+                            )
+                            if source_current_question_kind is not None:
+                                if is_direct_new_question:
+                                    # Defer until after direct question publish so the recorded
+                                    # graph_revision_ref matches the final post-publish head.
+                                    deferred_source_current_kind = source_current_question_kind
+                                else:
+                                    selection_facts_inserted, target_aggregate = (
+                                        self._ensure_source_current_reasoning_selection(
+                                            connection,
+                                            content=content,
+                                            question_kind=source_current_question_kind,
+                                        )
+                                    )
+                            else:
+                                target_aggregate = (
+                                    self._receipt_verifier._reasoning_next_cycle_target_document(
+                                        outcome_ref=scientific_outcome_ref,
+                                        transition=effective_transition,
+                                    )
+                                )
+                                if target_aggregate is None:
+                                    raise OwnerConflict("reasoning_next_cycle_target_invalid")
+                except (ContractViolation, ReasoningContractError) as error:
+                    decision = "rejected"
+                    reason_code = "reasoning_transition_route_invalid"
+                    collector.add("input.invalid", "transition", message=str(error))
+                    selection_facts_inserted = False
+                    target_aggregate = None
                 except OwnerConflict as error:
                     route_code = str(error)
                     if route_code not in _REASONING_ROUTE_REJECTION_CODES:
                         raise
                     decision = "rejected"
                     reason_code = "reasoning_transition_route_invalid"
-                    feedback = (
-                        "请检查下一 Cycle 的 entry_stage（idea / plan / reasoning）以及对应的前置复用引用"
-                        "（例如 entry_stage='plan' 时需提供有效 reuse_idea_set_ref）或目标问题后重新提交。"
-                        f" Owner route check: {route_code}",
+                    collector.add(
+                        "input.invalid",
+                        "transition",
+                        message=(
+                            "Invalid next_cycle route or reuse_idea_set_ref. "
+                            f"Owner route check: {route_code}"
+                        ),
                     )
                     selection_facts_inserted = False
                     target_aggregate = None
-            elif content.transition_kind == "candidate_completion":
+            elif decision == "accepted" and content.transition_kind == "complete_quest":
                 deliverables = content.transition.get("deliverables")
                 if deliverables:
-                    quest_ref = scientific_outcome.get("quest_ref")
                     try:
                         if not isinstance(quest_ref, str) or not quest_ref:
-                            raise OwnerConflict("candidate_completion_deliverable_invalid")
+                            raise OwnerConflict("complete_quest_deliverables_invalid")
                         describe = getattr(
                             getattr(self, "_literature_source_reader", None),
                             "describe_asset_export",
@@ -12323,21 +12904,108 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                             or PurePosixPath(entries[0].path).name == path
                                         )
                                     ):
-                                        raise OwnerConflict("candidate_completion_deliverable_path_invalid")
+                                        raise OwnerConflict("complete_quest_deliverables_invalid")
                                 if kind == "directory":
                                     valid_paths = set(getattr(description, "directories", ())) | {
                                         entry.path for entry in getattr(description, "entries", ())
                                     }
                                     if path not in valid_paths:
-                                        raise OwnerConflict("candidate_completion_deliverable_path_invalid")
-                    except OwnerConflict as error:
+                                        raise OwnerConflict("complete_quest_deliverables_invalid")
+                    except (ContractViolation, ReasoningContractError, OwnerConflict) as error:
                         decision = "rejected"
-                        reason_code = "candidate_completion_deliverables_invalid"
-                        feedback = (
-                            "请检查 CandidateCompletion deliverables 中的 version_ref 与可选 path，"
-                            "确认所有交付物属于当前 Quest 且子路径存在于对应目录资产内后重新提交。"
-                            f" Owner check: {error.code}",
+                        reason_code = "complete_quest_deliverables_invalid"
+                        collector.add(
+                            "reference.invalid",
+                            "transition.deliverables",
+                            message=(
+                                "Invalid complete_quest deliverable or path. "
+                                f"Owner check: {getattr(error, 'code', str(error))}"
+                            ),
                         )
+
+            now = time.time()
+            # Publish direct new_question ONLY AFTER ALL validations succeeded (zero orphan rows on rejection).
+            if (
+                decision == "accepted"
+                and is_direct_new_question
+                and prepared_direct is not None
+                and direct_scope_hash is not None
+            ):
+                if rm_helper is None or not callable(
+                    getattr(rm_helper, "insert_direct_autonomous_question_content_in_transaction", None)
+                ):
+                    raise OwnerConflict("research_memory_direct_question_helper_unavailable")
+                quest_row = connection.execute(
+                    text("SELECT * FROM rg_quests WHERE quest_ref = :quest_ref"),
+                    {"quest_ref": quest_ref},
+                ).first()
+                graph_head = connection.execute(
+                    text("SELECT * FROM rg_graph_heads WHERE quest_ref = :quest_ref"),
+                    {"quest_ref": quest_ref},
+                ).first()
+                if quest_row is None or graph_head is None:
+                    raise OwnerConflict("reasoning_next_cycle_selection_facts_unavailable")
+                new_question_ref = new_ref("question")
+                direct_idem_key = f"direct_aq:{content.submission_ref}"
+                content_result = rm_helper.insert_direct_autonomous_question_content_in_transaction(
+                    connection,
+                    prepared=prepared_direct,
+                    source_scientific_outcome_ref=scientific_outcome_ref,
+                    source_stage_request_ref=content.request_ref,
+                    source_cycle_ref=content.cycle_ref,
+                    source_foreground_epoch=content.foreground_epoch,
+                    source_quest_ref=cast(str, quest_ref),
+                    source_question_ref=cast(str, source_question_ref),
+                    autonomous_scope_hash=direct_scope_hash,
+                    idempotency_key=direct_idem_key,
+                    now=now,
+                )
+                accepted_auto, anchor_public, presence_public, research_public = (
+                    self._publish_direct_autonomous_question_in_transaction(
+                        connection,
+                        quest_row=quest_row,
+                        graph_head=graph_head,
+                        question_ref=new_question_ref,
+                        content_result=content_result,
+                        source_scientific_outcome_ref=scientific_outcome_ref,
+                        source_stage_request_ref=content.request_ref,
+                        source_cycle_ref=content.cycle_ref,
+                        source_foreground_epoch=content.foreground_epoch,
+                        idempotency_key=direct_idem_key,
+                        now=now,
+                    )
+                )
+                effective_transition["created_question_ref"] = new_question_ref
+                if targets_new_question:
+                    effective_transition["target_question_ref"] = new_question_ref
+                    target_aggregate = {
+                        "accepted_question_binding": accepted_auto.accepted_question_binding.as_dict(),
+                        "question_anchor": anchor_public,
+                        "graph_presence_fact": presence_public,
+                        "question_research_state_fact": research_public,
+                        "entry_stage": validated_entry_stage,
+                        "typed_skip_basis_refs_by_stage": validated_skip or {},
+                        **(
+                            {}
+                            if validated_idea_set is None
+                            else {"accepted_idea_set_binding": validated_idea_set.as_dict()}
+                        ),
+                    }
+                    selection_facts_inserted = True
+                elif deferred_source_current_kind is not None:
+                    selection_facts_inserted, target_aggregate = (
+                        self._ensure_source_current_reasoning_selection(
+                            connection,
+                            content=content,
+                            question_kind=deferred_source_current_kind,
+                        )
+                    )
+
+            if decision == "rejected":
+                if not collector.issues:
+                    collector.add("input.invalid", "outcome", message=reason_code or "reasoning_rejected")
+                feedback = (canonical_json(collector.as_stage_rejection(max_items=8)),)
+            transition_json = canonical_json(effective_transition)
             feedback_json = canonical_json(list(feedback))
             feedback_hash = canonical_hash(list(feedback))
             bindings = {
@@ -12381,7 +13049,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 subject_ref,
                 receipt_bindings,
             )
-            now = time.time()
             connection.execute(
                 text(
                     "INSERT INTO rg_reasoning_outcome_decisions "
@@ -12390,7 +13057,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     "reasoning_content_receipt_ref, "
                     "reasoning_content_receipt_hash, payload_hash, "
                     "scientific_outcome_ref, outcome_hash, "
-                    "scientific_disposition, transition_kind, transition_ref, "
+                    "transition_kind, transition_ref, "
                     "transition_json, transition_hash, reviewed_draft_hash, "
                     "review_hash, scientific_candidate_content_ref, "
                     "scientific_candidate_content_receipt_ref, "
@@ -12405,7 +13072,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     ":reasoning_content_ref, :reasoning_content_receipt_ref, "
                     ":reasoning_content_receipt_hash, :payload_hash, "
                     ":scientific_outcome_ref, :outcome_hash, "
-                    ":scientific_disposition, :transition_kind, "
+                    ":transition_kind, "
                     ":transition_ref, :transition_json, :transition_hash, "
                     ":reviewed_draft_hash, :review_hash, "
                     ":scientific_candidate_content_ref, "
@@ -12460,7 +13127,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     "decision_ref": decision_ref,
                     "decision": decision,
                     "outcome_ref": outcome_ref,
-                    "scientific_disposition": scientific_disposition,
                     "transition_ref": content.transition_ref,
                     "reason_code": reason_code,
                     "receipt_ref": receipt_ref,
@@ -12922,6 +13588,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         question_content: dict[str, object],
         content: AcceptedIdeaContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> IdeaOutcomeDecision:
         if (
             self._idea_content_verifier is None
@@ -12994,27 +13662,35 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             or validated_review_hash != content.review_hash
         ):
             raise OwnerConflict("idea_outcome_content_hash_invalid")
-        try:
-            self._receipt_verifier.verify_idea_outcome_evidence_refs(
-                quest_ref=accepted_question.quest_ref,
-                version_refs=tuple(sorted(verified_evidence_refs)),
-                context_schema_ref=verified_request.context_pack.get("schema_ref"),
-            )
-        except OwnerConflict as error:
-            # A candidate's unresolved/foreign source is correctable by the
-            # existing Idea rejection path, not by retrying its sealed content.
-            if error.code != "asset_quest_scope_invalid":
-                raise
+        from meta_research.errors import ContractViolation, ValidationIssueCollector
+        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+
+        ref_collector = ValidationIssueCollector()
+        rm = research_memory if research_memory is not None else self._quest_goal_research_memory
+        for ref, ref_path in idea_used_evidence_ref_paths(content.outcome):
+            try:
+                resolve_quest_evidence_ref(
+                    accepted_question.quest_ref,
+                    ref,
+                    research_graph=self,
+                    research_memory=rm,
+                    human_collaboration=human_collaboration,
+                    path=ref_path,
+                )
+            except ContractViolation as error:
+                if error.issues:
+                    ref_collector.extend(error.issues)
+                else:
+                    ref_collector.add(
+                        error.code,
+                        path=error.path or ref_path,
+                        expected=error.expected,
+                        message=error.message or "Evidence reference is not valid or not accessible in this Quest.",
+                    )
+        if ref_collector.issues:
             decision = "rejected"
-            reason_code = error.code
-            feedback = (
-                "One or more Idea evidence references do not resolve to an "
-                "exact accepted asset version in this Quest. Discover and read "
-                "the cited sources, then copy the exact asset version reference "
-                "returned by the tools into accepted_evidence_refs or "
-                "candidate_families_considered[].evidence_refs. Do not guess "
-                "or reconstruct identifiers, or use another Quest's assets.",
-            )
+            reason_code = "reference.invalid"
+            feedback = (canonical_json(ref_collector.as_stage_rejection(max_items=8)),)
         else:
             decision, reason_code, feedback = _evaluate_idea_outcome(
                 question_content, content.outcome
@@ -13232,6 +13908,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         question_content: dict[str, object],
         content: AcceptedPlanContent,
         execution_receipt: AcceptanceReceipt,
+        research_memory: object | None = None,
+        human_collaboration: object | None = None,
     ) -> FormalPlanDecision:
         if (
             self._plan_content_verifier is None
@@ -13240,7 +13918,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         ):
             raise OwnerConflict("formal_plan_verifier_unavailable")
         self._receipt_verifier.verify_accepted_question_binding(accepted_question)
-        self._receipt_verifier.verify_accepted_idea_set_binding(accepted_idea_set)
+        self._receipt_verifier.verify_accepted_idea_set_binding(
+            accepted_idea_set, quest_ref=accepted_question.quest_ref
+        )
         if canonical_hash(question_content) != accepted_question.content_hash:
             raise OwnerConflict("accepted_question_content_mismatch")
         if (
@@ -13299,27 +13979,18 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             != verified_request.context_pack_hash
         ):
             raise OwnerConflict("formal_plan_request_lineage_invalid")
-        accounting_rejection: str | None = None
-        accounting_diagnostic: str | None = None
         try:
             evidence_by_ref = validate_plan_context_pack(
                 verified_request.context_pack,
                 cycle_ref=verified_request.cycle_ref,
                 accepted_question_binding=accepted_question.as_dict(),
             )
-            evidence_catalog = verified_request.context_pack.get("evidence_catalog")
             evidence_revision = verified_request.context_pack.get(
                 "evidence_reference_revision"
             )
-            if (
-                not isinstance(evidence_catalog, list)
-                or not isinstance(evidence_revision, int)
-                or isinstance(evidence_revision, bool)
-            ):
+            if not isinstance(evidence_revision, int) or isinstance(evidence_revision, bool):
                 raise PlanContractError("plan_evidence_catalog_invalid")
-            selected_catalog = selected_plan_evidence_catalog(
-                content.plan_document, evidence_catalog
-            )
+            selected_catalog = selected_plan_evidence_catalog(content.plan_document)
             validated_plan_hash = validate_plan_document(
                 content.plan_document,
                 question_ref=accepted_question.question_ref,
@@ -13330,117 +14001,68 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 evidence_by_ref=evidence_by_ref,
                 evidence_reference_revision=evidence_revision,
             )
-            if "evidence_accounting" in content.plan_document:
-                known_refs = {
-                    tc
-                    for item in selected_catalog
-                    if isinstance(item, dict)
-                    and (tc := _evidence_target_commit_ref(item)) is not None
-                }
-                raw_accounting = content.plan_document.get("evidence_accounting")
-                extra_refs = (
-                    tuple(
-                        dict.fromkeys(
-                            entry["target_commit_ref"]
-                            for entry in raw_accounting[:MAX_PLAN_EVIDENCE_REFS]
-                            if isinstance(entry, dict)
-                            and isinstance(entry.get("target_commit_ref"), str)
-                            and entry["target_commit_ref"].strip()
-                            and entry["target_commit_ref"] not in known_refs
-                        )
-                    )
-                    if isinstance(raw_accounting, list)
-                    else ()
-                )
-                additional_catalog = (
-                    self._query_quest_plan_evidence_catalog_for_refs(
-                        quest_ref=accepted_question.quest_ref,
-                        target_commit_refs=extra_refs,
-                    )
-                    if extra_refs
-                    else []
-                )
-                try:
-                    validate_current_plan_evidence_accounting(
-                        content.plan_document,
-                        current_catalog=[],
-                        selected_catalog=selected_catalog,
-                        additional_known_catalog=additional_catalog,
-                    )
-                except PlanContractError as error:
-                    accounting_rejection = str(error)
-                    accounting_diagnostic = error.diagnostic
         except PlanContractError as error:
             raise OwnerConflict(str(error)) from error
-        answer_contract = content.plan_document.get("answer_contract")
-        if (
-            validated_plan_hash != content.plan_document_hash
-            or not isinstance(answer_contract, dict)
-            or answer_contract.get("answer_contract_hash")
-            != content.answer_contract_hash
-        ):
+        if validated_plan_hash != content.plan_document_hash:
             raise OwnerConflict("formal_plan_content_hash_invalid")
-        try:
-            self._receipt_verifier.verify_plan_evidence_catalog(
-                quest_ref=accepted_question.quest_ref,
-                evidence_catalog=selected_catalog,
-                expected_reference_revision=len(selected_catalog),
-                require_current=True,
-                require_complete=False,
-                selected_evidence_refs=_selected_plan_evidence_refs(content.plan_document),
-            )
-        except OwnerConflict as error:
-            # An unresolvable candidate reference needs correction by the Plan
-            # Session, not repeated acceptance of the same sealed document.
-            # Receipt, lineage and infrastructure failures still fail closed.
-            if error.code not in {"plan_evidence_source_invalid", "plan_evidence_catalog_invalid"}:
-                raise
-            decision = "rejected"
-            reason_code = error.code
-            feedback = (
-                "Selected evidence does not resolve to an exact accepted source "
-                "of the declared kind in this Quest. Discover and read the source, "
-                "then correct its evidence_ref in selected_evidence_bindings. For "
-                "LiteratureSnapshot, use the actual literature_snapshot_ref "
-                "returned by the literature tools as evidence_ref; a DOI or "
-                "citation_key locates a paper within that snapshot and belongs "
-                "in the supported claim or notes, not in evidence_ref. "
-                "Papers from the same snapshot share one source binding.",
-            )
-        else:
-            if accounting_rejection is not None:
-                decision = "rejected"
-                reason_code = accounting_rejection
-                if accounting_rejection == "plan_evidence_accounting_incomplete":
-                    feedback_items = [
-                        "evidence_accounting has an incomplete TargetCommit entry. "
-                        "Adopted TargetCommits belong in selected_evidence_bindings; "
-                        "for un-adopted TargetCommits you choose to record in "
-                        "evidence_accounting, supply {evidence_ref, status "
-                        "(considered|deferred|not_used), reason}."
-                    ]
-                else:
-                    feedback_items = [
-                        "evidence_accounting contains an invalid, unknown, duplicate, "
-                        "or non-TargetCommit entry. Adopted TargetCommits belong in "
-                        "selected_evidence_bindings; optional evidence_accounting "
-                        "entries only accept TargetCommit evidence_ref values with "
-                        "status in (considered, deferred, not_used) and reason."
-                    ]
-                if accounting_diagnostic:
-                    feedback_items.append(accounting_diagnostic)
-                feedback = tuple(feedback_items)
-            else:
-                decision, reason_code, feedback = _evaluate_formal_plan(
-                    question_content,
-                    content.plan_document,
+
+        from meta_research.errors import ContractViolation, ValidationIssueCollector
+        from meta_research.evidence_resolution import resolve_quest_evidence_ref
+        from meta_research.plan_evidence_assembly import sanitize_resolved_evidence_binding
+
+        ref_collector = ValidationIssueCollector()
+        resolved_bindings: list[dict[str, object]] = []
+        seen_canonical: set[str] = set()
+        rm = research_memory if research_memory is not None else self._quest_goal_research_memory
+        for ref, ref_path in plan_cited_evidence_ref_paths(content.plan_document):
+            try:
+                resolved = resolve_quest_evidence_ref(
+                    accepted_question.quest_ref,
+                    ref,
+                    research_graph=self,
+                    research_memory=rm,
+                    human_collaboration=human_collaboration,
+                    path=ref_path,
                 )
+            except ContractViolation as error:
+                if error.issues:
+                    ref_collector.extend(error.issues)
+                else:
+                    ref_collector.add(
+                        error.code,
+                        path=error.path or ref_path,
+                        expected=error.expected,
+                        message=error.message or "Evidence reference is not valid or not accessible in this Quest.",
+                    )
+                continue
+            if resolved.canonical_ref not in seen_canonical:
+                seen_canonical.add(resolved.canonical_ref)
+                resolved_bindings.append(sanitize_resolved_evidence_binding(resolved))
+
+        if ref_collector.issues:
+            decision = "rejected"
+            reason_code = "reference.invalid"
+            feedback = (canonical_json(ref_collector.as_stage_rejection(max_items=8)),)
+        elif resolved_bindings != selected_catalog:
+            ref_collector.add(
+                "reference.invalid",
+                path="$.selected_evidence_bindings",
+                message="selected_evidence_bindings does not match the Quest-verified cited evidence references.",
+            )
+            decision = "rejected"
+            reason_code = "reference.invalid"
+            feedback = (canonical_json(ref_collector.as_stage_rejection(max_items=8)),)
+        else:
+            decision, reason_code, feedback = _evaluate_formal_plan(
+                question_content,
+                content.plan_document,
+            )
         feedback_json = canonical_json(list(feedback))
         feedback_hash = canonical_hash(list(feedback))
         bundle_disposition = content.plan_document.get("bundle_disposition")
         if bundle_disposition not in {
-            "experiments_required",
-            "no_new_experiment_required",
+            "work_required",
+            "no_new_work_required",
         }:
             raise OwnerConflict("formal_plan_bundle_disposition_invalid")
         bindings = {
@@ -14105,13 +14727,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 "Research Graph rejected the exact TargetPlan because its candidate "
                 "Owner proofs were not accepted.",
             )
-        # rg_target_graph_rejections CHECK constraint ck_rg_target_graph_rejection_reason
-        # permits "target_candidate_owner_proof_unverified" plus baseline-method codes.
-        stored_reason_code = (
-            "target_candidate_owner_proof_unverified"
-            if reason_code == "target_candidate_implementation_revision_unverified"
-            else reason_code
-        )
+        # r9 Ticket #09 (0101): ck_rg_target_graph_rejection_reason is relaxed to length(trim(reason_code)) > 0.
+        stored_reason_code = reason_code
         feedback_hash = canonical_hash(list(feedback))
         rejection_ref = new_ref("target_graph_rejection")
         receipt_ref = new_ref("rg_target_graph_rejection_receipt")
@@ -14900,7 +15517,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             "stage_request_ref": graph.request_ref,
             "plan_content_ref": plan_binding.content_ref,
             "plan_document_hash": plan_binding.plan_document_hash,
-            "answer_contract_hash": plan_binding.answer_contract_hash,
+            "answer_contract_hash": plan_binding.answer_contract_hash or plan_binding.plan_document_hash,
             "accepted_formal_plan_binding_hash": canonical_hash(
                 plan_binding.as_dict()
             ),
@@ -16215,11 +16832,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 "Preserve the actual work and result bytes that do not need correction."
             )
             raise conflict
-        result_disposition = result_content.get("result_disposition")
-        if (
-            not valid_optional_result_disposition(result_disposition)
-        ):
-            raise OwnerConflict("target_measurement_result_disposition_invalid")
         schema = authority.measurement_contract.result_schema.as_dict()
         _validate_target_result_schema(
             schema=schema,
@@ -16241,7 +16853,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_role,
             result_content,
             metrics,
-            result_disposition,
         )
 
     def accept_target_formal_measurement(
@@ -16266,7 +16877,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_role,
             _result_content,
             metrics,
-            result_disposition,
         ) = self._target_formal_measurement_facts(evaluation_attempt_ref)
         if accepted_attempt.target_ref != target_ref:
             raise OwnerConflict("target_formal_measurement_target_invalid")
@@ -16283,7 +16893,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_schema_hash=canonical_hash(
                 authority.measurement_contract.result_schema.as_dict()
             ),
-            result_disposition=result_disposition,
             metrics_hash=metrics_hash,
         )
         try:
@@ -16512,7 +17121,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_role,
             _result_content,
             expected_metrics,
-            result_disposition,
         ) = self._target_formal_measurement_facts(evaluation_attempt_ref)
         try:
             stored_metrics = decoded_object(row.metrics_json)
@@ -16540,7 +17148,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             result_schema_hash=canonical_hash(
                 authority.measurement_contract.result_schema.as_dict()
             ),
-            result_disposition=result_disposition,
             metrics_hash=metrics_hash,
         )
         expected_receipt_hash = _receipt_hash(
@@ -17545,9 +18152,9 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     },
                     identities=identities,
                     work=work,
-                    declared_runs=result_content.get("formal_runs"),
-                    default_forward=result_content.get("baseline_forward_contract"),
-                    default_recipe=result_content.get("variant_recipe"),
+                    declared_runs=result_content.get("runs"),
+                    default_forward=result_content.get("baseline"),
+                    default_recipe=None,
                     issues=all_issues,
                 )
                 invalid_ordinals = _hydrate_reused_work_items(
@@ -17655,7 +18262,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                                 f"Run {items[0]['run_key']!r}: variant_ref={items[0]['variant_ref']!r} or "
                                 f"evaluation_ref={actual_primary_evaluation_ref!r} does not resolve to a "
                                 "matching accepted RG definition. Use a registered Variant/Evaluation ref for "
-                                "this Quest or declare baseline_forward_contract/variant_recipe.",
+                                "this Quest or declare baseline/variant.",
                             )
                         )
                     else:
@@ -17756,7 +18363,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     "evaluation_attempt_ref": evaluation_attempt_ref,
                     "target_spec_hash": target.spec_hash,
                     "closure_hash": material.closure_hash,
-                    "result_disposition": material.result_disposition,
                 }
                 commit_receipt_hash = _receipt_hash(
                     TARGET_COMMIT_RECEIPT_KIND,
@@ -17866,11 +18472,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     text(
                         "INSERT INTO rg_target_commits (commit_ref, target_ref, "
                         "target_run_ref, evaluation_attempt_ref, target_spec_hash, "
-                        "closure_json, closure_hash, result_disposition, "
+                        "closure_json, closure_hash, "
                         "receipt_ref, receipt_hash, committed_at) VALUES "
                         "(:commit_ref, :target_ref, :target_run_ref, "
                         ":evaluation_attempt_ref, :target_spec_hash, "
-                        ":closure_json, :closure_hash, :result_disposition, "
+                        ":closure_json, :closure_hash, "
                         ":receipt_ref, :receipt_hash, :committed_at)"
                     ),
                     {
@@ -18072,7 +18678,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             ),
             "target_spec_hash": target.spec_hash,
             "closure_hash": material.closure_hash,
-            "result_disposition": material.result_disposition,
         }
         receipt_hash = _receipt_hash(
             TARGET_COMMIT_RECEIPT_KIND,
@@ -18089,8 +18694,6 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 or existing.target_spec_hash != target.spec_hash
                 or existing.closure != material.closure
                 or existing.closure_hash != material.closure_hash
-                or existing.result_disposition
-                != material.result_disposition
                 or existing.receipt.receipt_ref != commit_receipt_ref
                 or existing.receipt.payload_hash != receipt_hash
             ):
@@ -18204,11 +18807,11 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                         "INSERT INTO rg_target_commits (commit_ref, target_ref, "
                         "target_run_ref, evaluation_attempt_ref, "
                         "target_spec_hash, closure_json, closure_hash, "
-                        "result_disposition, receipt_ref, receipt_hash, "
+                        "receipt_ref, receipt_hash, "
                         "committed_at) VALUES (:commit_ref, :target_ref, "
                         ":target_run_ref, :evaluation_attempt_ref, "
                         ":target_spec_hash, :closure_json, :closure_hash, "
-                        ":result_disposition, :receipt_ref, :receipt_hash, "
+                        ":receipt_ref, :receipt_hash, "
                         ":committed_at)"
                     ),
                     {
@@ -18491,6 +19094,14 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                 {"ref": role_ref}).mappings().first()
             if role is None:
                 raise OwnerConflict("artifact_role_not_found")
+            # Unconditionally forbid re-attributing implementation_asset or target_commit;
+            # keep checkpoint_artifact cross-Run move intact.
+            if (
+                role["role"] == "implementation_asset"
+                or role["subject_kind"] == "target_commit"
+                or to_subject_kind == "target_commit"
+            ):
+                raise OwnerConflict("artifact_role_adjustment_role_subject_invalid")
             table, key = (
                 ("rg_variant_runs", "variant_run_ref")
                 if to_subject_kind == "variant_run"
@@ -18682,12 +19293,15 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
                     AND p.plan_document_hash = d.plan_document_hash
                 JOIN rg_question_lifecycle shared ON shared.question_ref = d.question_ref
                     AND shared.quest_ref = d.quest_ref
-                JOIN json_each(p.plan_document_json, '$.source_bindings.selected_evidence_bindings') adopted
+                JOIN json_each(p.plan_document_json, '$.selected_evidence_bindings') adopted
                 WHERE d.quest_ref = g.quest_ref AND d.decision = 'accepted'
                     AND shared.status = 'active'
-                    AND json_extract(adopted.value, '$.source_kind') = 'TargetCommit'
-                    AND json_extract(adopted.value, '$.source_binding.asset_version_ref') = r.version_ref
-                    AND json_extract(adopted.value, '$.source_binding.target_commit_root_ref') = c.commit_ref
+                    AND (
+                        (json_extract(adopted.value, '$.entity_kind') = 'target_commit'
+                         AND json_extract(adopted.value, '$.canonical_ref') = c.commit_ref)
+                        OR (json_extract(adopted.value, '$.entity_kind') = 'asset_version'
+                            AND json_extract(adopted.value, '$.canonical_ref') = r.version_ref)
+                    )
             ))""")
         base = """ FROM rg_target_commits c
             JOIN rg_targets t ON t.target_ref = c.target_ref
@@ -18932,7 +19546,6 @@ def _target_formal_measurement_receipt_bindings(
     manifest: AcceptedTargetGenericResultManifest,
     result_role: AcceptedExperimentAssetRole,
     result_schema_hash: str,
-    result_disposition: str | None,
     metrics_hash: str,
 ) -> dict[str, object]:
     protocol = authority.measurement_contract.protocol_version
@@ -18960,7 +19573,6 @@ def _target_formal_measurement_receipt_bindings(
         "result_asset": result_role.binding.as_dict(),
         "result_schema_ref": authority.measurement_contract.result_schema_ref,
         "result_schema_hash": result_schema_hash,
-        "result_disposition": result_disposition,
         "experiment_keys": list(authority.experiment_keys),
         "measurement_unit_key": authority.measurement_unit_key,
         "protocol_version_ref": authority.identities.protocol_version_ref,
@@ -19059,10 +19671,10 @@ def _insert_target_measurement_asset_role(
     connection.execute(
         text(
             "INSERT INTO rg_experiment_asset_roles (role_ref, subject_kind, "
-            "subject_ref, role, ordinal, asset_ref, version_ref, content_hash, "
+            "subject_ref, role, ordinal, selection_path, asset_ref, version_ref, content_hash, "
             "manifest_hash, asset_receipt_ref, asset_receipt_hash, receipt_ref, "
             "receipt_hash, accepted_at) VALUES (:role_ref, :subject_kind, "
-            ":subject_ref, :role, :ordinal, :asset_ref, :version_ref, "
+            ":subject_ref, :role, :ordinal, :selection_path, :asset_ref, :version_ref, "
             ":content_hash, :manifest_hash, :asset_receipt_ref, "
             ":asset_receipt_hash, :receipt_ref, :receipt_hash, :accepted_at)"
         ),
@@ -19072,6 +19684,7 @@ def _insert_target_measurement_asset_role(
             "subject_ref": role["subject_ref"],
             "role": role["role"],
             "ordinal": role["ordinal"],
+            "selection_path": role.get("selection_path"),
             "asset_ref": binding.asset_ref,
             "version_ref": binding.version_ref,
             "content_hash": binding.content_hash,
@@ -19169,6 +19782,7 @@ def _accepted_experiment_asset_role(row) -> AcceptedExperimentAssetRole:
     # The immutable receipt was issued under the subject at acceptance
     # time; current attribution after an Owner adjustment is corrected by the
     # adjustment record itself, never by rewriting the receipt.
+    selection_path = getattr(row, "selection_path", None)
     receipt_bindings = {
         "subject_kind": getattr(row, "_adjusted_from_kind", None) or row.subject_kind,
         "subject_ref": getattr(row, "_adjusted_from_ref", None) or row.subject_ref,
@@ -19176,9 +19790,12 @@ def _accepted_experiment_asset_role(row) -> AcceptedExperimentAssetRole:
         "ordinal": int(row.ordinal),
         "asset": binding.as_dict(),
     }
+    if selection_path is not None:
+        receipt_bindings["selection_path"] = selection_path
     if (
         row.role
         not in {
+            "implementation_asset",
             "checkpoint_artifact",
             "log_asset",
             "analysis_asset",
@@ -19187,7 +19804,8 @@ def _accepted_experiment_asset_role(row) -> AcceptedExperimentAssetRole:
             "literature_asset",
             "result_content",
         }
-        or row.subject_kind not in {"variant_run", "evaluation_attempt"}
+        or row.subject_kind not in {"variant_run", "evaluation_attempt", "target_commit"}
+        or (row.role == "implementation_asset" and row.subject_kind not in {"variant_run", "target_commit"})
         or (row.role == "checkpoint_artifact" and row.subject_kind != "variant_run")
         or (row.role == "result_content" and row.subject_kind != "evaluation_attempt")
         or row.receipt_hash
@@ -19488,7 +20106,7 @@ def _target_measurement_authority_payload(
             "formal_plan_ref": plan_binding.formal_plan_ref,
             "plan_content_ref": plan_binding.content_ref,
             "plan_document_hash": plan_binding.plan_document_hash,
-            "answer_contract_hash": plan_binding.answer_contract_hash,
+            "answer_contract_hash": plan_binding.answer_contract_hash or plan_binding.plan_document_hash,
             "content_receipt": plan_binding.content_receipt.as_public_dict(),
             "formal_plan_receipt": (
                 plan_binding.formal_plan_receipt.as_public_dict()
@@ -19951,7 +20569,7 @@ def _insert_target_with_measurement_authority(
             "stage_request_ref": stage_request_ref,
             "plan_content_ref": plan_binding.content_ref,
             "plan_document_hash": plan_binding.plan_document_hash,
-            "answer_contract_hash": plan_binding.answer_contract_hash,
+            "answer_contract_hash": plan_binding.answer_contract_hash or plan_binding.plan_document_hash,
             "accepted_formal_plan_binding_hash": canonical_hash(
                 plan_binding.as_dict()
             ),
@@ -20307,6 +20925,29 @@ def _manual_question_receipt_hash(row) -> str:
 
 
 def _autonomous_question_receipt_bindings(row) -> dict[str, object]:
+    if getattr(row, "acquisition_mode", "deepfetch") == "direct":
+        return {
+            "acquisition_mode": "direct",
+            **{
+                name: getattr(row, name)
+                for name in (
+                    "initialization_id",
+                    "quest_ref",
+                    "parent_question_ref",
+                    "source_scientific_outcome_ref",
+                    "source_stage_request_ref",
+                    "source_cycle_ref",
+                    "source_foreground_epoch",
+                    "content_ref",
+                    "content_hash",
+                    "schema_ref",
+                    "content_receipt_ref",
+                    "content_receipt_hash",
+                    "graph_revision_ref",
+                    "graph_revision_number",
+                )
+            },
+        }
     return {
         name: getattr(row, name)
         for name in (
@@ -20484,7 +21125,6 @@ def _reasoning_scientific_decision_bindings(row) -> dict[str, object]:
         "checkpoint_hash": row.checkpoint_hash,
         "scientific_outcome_ref": row.scientific_outcome_ref,
         "outcome_hash": row.outcome_hash,
-        "scientific_disposition": row.scientific_disposition,
         "autonomous_scope_hash": row.autonomous_scope_hash,
         "review_hash": row.review_hash,
         "decision": row.decision,
@@ -20526,8 +21166,6 @@ def _reasoning_scientific_decision(row) -> ReasoningScientificDecision:
         canonical_json(list(feedback)) != row.feedback_json
         or canonical_hash(list(feedback)) != row.feedback_hash
         or row.receipt_hash != _reasoning_scientific_decision_receipt_hash(row)
-        or row.scientific_disposition
-        not in {"affirmed", "denied", "uncertain", "insufficient_evidence"}
         or (
             row.decision == "accepted"
             and (
@@ -20563,7 +21201,6 @@ def _reasoning_scientific_decision(row) -> ReasoningScientificDecision:
         decision=row.decision,
         outcome_ref=row.outcome_ref,
         scientific_outcome_ref=row.scientific_outcome_ref,
-        scientific_disposition=row.scientific_disposition,
         outcome_hash=row.outcome_hash,
         autonomous_scope_hash=row.autonomous_scope_hash,
         review_hash=row.review_hash,
@@ -20597,7 +21234,6 @@ def _reasoning_decision_bindings(row) -> dict[str, object]:
         "payload_hash": row.payload_hash,
         "scientific_outcome_ref": row.scientific_outcome_ref,
         "outcome_hash": row.outcome_hash,
-        "scientific_disposition": row.scientific_disposition,
         "transition_kind": row.transition_kind,
         "transition_ref": row.transition_ref,
         "transition_hash": row.transition_hash,
@@ -20645,6 +21281,21 @@ def _reasoning_decision_receipt_hash(row) -> str:
     )
 
 
+def _transition_hash_matches(transition: dict[str, object], expected_hash: str) -> bool:
+    if canonical_hash(transition) == expected_hash:
+        return True
+    created = transition.get("created_question_ref")
+    if isinstance(created, str) and created:
+        raw_same_target = {k: v for k, v in transition.items() if k != "created_question_ref"}
+        if canonical_hash(raw_same_target) == expected_hash:
+            return True
+        if transition.get("target_question_ref") == created:
+            raw_placeholder = {**raw_same_target, "target_question_ref": NEW_QUESTION_PLACEHOLDER}
+            if canonical_hash(raw_placeholder) == expected_hash:
+                return True
+    return False
+
+
 def _reasoning_decision(row) -> ReasoningOutcomeDecision:
     try:
         feedback_value = json.loads(row.feedback_json)
@@ -20660,12 +21311,9 @@ def _reasoning_decision(row) -> ReasoningOutcomeDecision:
         canonical_json(list(feedback)) != row.feedback_json
         or canonical_hash(list(feedback)) != row.feedback_hash
         or canonical_json(transition) != row.transition_json
-        or canonical_hash(transition) != row.transition_hash
+        or not _transition_hash_matches(transition, row.transition_hash)
         or row.receipt_hash != _reasoning_decision_receipt_hash(row)
-        or row.scientific_disposition
-        not in {"affirmed", "denied", "uncertain", "insufficient_evidence"}
-        or row.transition_kind
-        not in {"next_cycle_proposal", "candidate_completion"}
+        or row.transition_kind not in {"next_cycle", "complete_quest"}
         or (
             row.decision == "accepted"
             and (
@@ -20700,7 +21348,6 @@ def _reasoning_decision(row) -> ReasoningOutcomeDecision:
         decision=row.decision,
         outcome_ref=row.outcome_ref,
         scientific_outcome_ref=row.scientific_outcome_ref,
-        scientific_disposition=row.scientific_disposition,
         outcome_hash=row.outcome_hash,
         transition_kind=row.transition_kind,
         transition_ref=row.transition_ref,
@@ -20761,12 +21408,12 @@ def _candidate_completion_public_binding(
         raise OwnerConflict("candidate_completion_binding_invalid") from error
     if (
         candidate.get("schema_ref")
-        != "meta-research/candidate-completion/v1"
-        or candidate.get("kind") != "CandidateCompletion"
+        != CANDIDATE_COMPLETION_SCHEMA_REF
+        or candidate.get("kind") != "complete_quest"
         or candidate.get("is_authoritative") is not False
         or canonical_json(candidate) != row.transition_json
         or canonical_hash(candidate) != row.transition_hash
-        or row.transition_kind != "candidate_completion"
+        or row.transition_kind != "complete_quest"
         or row.transition_ref
         != short_ref_from_hash("reasoning_transition", row.transition_hash)
         or row.outcome_ref != row.scientific_outcome_ref
@@ -21497,8 +22144,8 @@ def _target_graph_rejection(row) -> TargetGraphRejection:
         or canonical_hash(target_plan) != row.target_plan_hash
         or canonical_json(list(feedback)) != row.feedback_json
         or canonical_hash(list(feedback)) != row.feedback_hash
-        or (row.reason_code != "target_candidate_owner_proof_unverified"
-            and row.reason_code not in BASELINE_METHOD_REJECTION_FEEDBACK)
+        or not isinstance(row.reason_code, str)
+        or not row.reason_code.strip()
         or row.receipt_hash
         != _receipt_hash(
             TARGET_GRAPH_REJECTED_RECEIPT_KIND,
@@ -21794,12 +22441,10 @@ def _target_commit(row) -> TargetCommit:
         "evaluation_attempt_ref": row.evaluation_attempt_ref,
         "target_spec_hash": row.target_spec_hash,
         "closure_hash": row.closure_hash,
-        "result_disposition": row.result_disposition,
     }
     if (
         canonical_json(closure) != row.closure_json
         or canonical_hash(closure) != row.closure_hash
-        or not valid_optional_result_disposition(row.result_disposition)
         or row.receipt_hash
         != _receipt_hash(TARGET_COMMIT_RECEIPT_KIND, row.commit_ref, bindings)
     ):
@@ -21812,7 +22457,6 @@ def _target_commit(row) -> TargetCommit:
         target_spec_hash=row.target_spec_hash,
         closure=closure,
         closure_hash=row.closure_hash,
-        result_disposition=row.result_disposition,
         receipt=AcceptanceReceipt(
             issuer=RG_OWNER,
             kind=TARGET_COMMIT_RECEIPT_KIND,
@@ -22051,11 +22695,7 @@ def _native_target_commit_material(
     result_entries = tuple(
         entry for entry in manifest.entries if entry.role == "result_content"
     )
-    result_disposition = result_content.get("result_disposition")
-    if (
-        len(result_entries) != 1
-        or not valid_optional_result_disposition(result_disposition)
-    ):
+    if len(result_entries) != 1:
         raise OwnerConflict("formal_v3_result_content_invalid")
 
     resolved_evaluation_ref = evaluation_ref or facts.get("evaluation_ref")
@@ -22186,7 +22826,6 @@ def _native_target_commit_material(
         canonical_terminal=measurement_closure,
         closure=closure,
         closure_hash=canonical_hash(closure),
-        result_disposition=cast(str | None, result_disposition),
         execution_closure=execution_closure,
         execution_closure_payload=execution_closure_payload,
     )
@@ -22432,9 +23071,9 @@ def _target_root_commit_material(
                 payload=measurement_payload,
                 identities=authority.identities.as_public_dict(),
                 work=work,
-                declared_runs=result_content.get("formal_runs"),
-                default_forward=result_content.get("baseline_forward_contract"),
-                default_recipe=result_content.get("variant_recipe"),
+                declared_runs=result_content.get("runs"),
+                default_forward=result_content.get("baseline"),
+                default_recipe=None,
             )
         )
         metrics = items[0]["metrics"] or {}
@@ -22598,7 +23237,6 @@ def _target_root_commit_material(
             "root_measurement": {**measurement_payload, "receipt": measurement_receipt.as_public_dict()},
             "result_content": {"asset": measurement_payload["result_asset"],
                                "schema_ref": authority.measurement_contract.result_schema_ref,
-                               "result_disposition": result_document.result_disposition,
                                "metrics": metrics,
                                "summary": str(result_document.domain_fields.get("summary", ""))[:2048]},
             "research_notes": manifest_research_notes(manifest),
@@ -22614,7 +23252,6 @@ def _target_root_commit_material(
         canonical_terminal=terminal,
         closure=closure,
         closure_hash=canonical_hash(closure),
-        result_disposition=result_document.result_disposition,
         measurement_ref=measurement_ref,
         metrics=metrics,
         checkpoint_refs=checkpoint_refs,
@@ -22846,19 +23483,29 @@ def _accepted_autonomous_question(
     anchor_row,
     fact_rows,
 ) -> AcceptedAutonomousQuestion:
-    try:
-        typed_skip = decoded_object(row.typed_skip_basis_refs_json)
-    except (TypeError, ValueError) as error:
-        raise OwnerConflict("autonomous_question_acceptance_invalid") from error
-    if (
-        not isinstance(typed_skip, dict)
-        or canonical_json(typed_skip) != row.typed_skip_basis_refs_json
-        or canonical_hash(typed_skip) != row.typed_skip_basis_refs_hash
-        or row.receipt_hash != _autonomous_question_receipt_hash(row)
-        or anchor_row is None
-        or len(fact_rows) != 2
-    ):
-        raise OwnerConflict("autonomous_question_acceptance_invalid")
+    acq_mode = getattr(row, "acquisition_mode", "deepfetch")
+    if acq_mode == "direct":
+        typed_skip: dict[str, object] = {}
+        if (
+            row.receipt_hash != _autonomous_question_receipt_hash(row)
+            or anchor_row is None
+            or len(fact_rows) != 2
+        ):
+            raise OwnerConflict("autonomous_question_acceptance_invalid")
+    else:
+        try:
+            typed_skip = decoded_object(row.typed_skip_basis_refs_json)
+        except (TypeError, ValueError) as error:
+            raise OwnerConflict("autonomous_question_acceptance_invalid") from error
+        if (
+            not isinstance(typed_skip, dict)
+            or canonical_json(typed_skip) != row.typed_skip_basis_refs_json
+            or canonical_hash(typed_skip) != row.typed_skip_basis_refs_hash
+            or row.receipt_hash != _autonomous_question_receipt_hash(row)
+            or anchor_row is None
+            or len(fact_rows) != 2
+        ):
+            raise OwnerConflict("autonomous_question_acceptance_invalid")
     anchor = _question_anchor_public(anchor_row)
     public_facts = {
         fact.fact_kind: _question_selection_fact_public(fact)
@@ -22961,6 +23608,7 @@ def _accepted_autonomous_question(
             subject_ref=row.aggregate_ref,
             payload_hash=row.aggregate_receipt_hash,
         ),
+        acquisition_mode=acq_mode,
     )
 
 

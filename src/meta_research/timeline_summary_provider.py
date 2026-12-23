@@ -156,7 +156,6 @@ def _shrink_target_fact(target: dict, *, max_rows: int, max_metrics: int, includ
     out: dict = {
         "target_key": target.get("target_key"),
         "status": target.get("status"),
-        "result_disposition": target.get("result_disposition"),
         "metrics_rows_total": target.get("metrics_rows_total", len(rows)),
     }
     if trimmed_rows:
@@ -205,7 +204,7 @@ def _shrink_node_facts(facts: dict, level: int) -> dict:
         elif isinstance(facts.get("reasoning"), dict):
             minimal["reasoning"] = {
                 k: facts["reasoning"].get(k)
-                for k in ("disposition", "disposition_label", "transition_label")
+                for k in ("essence", "big_picture", "transition_label")
                 if facts["reasoning"].get(k) is not None
             }
         return minimal

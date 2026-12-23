@@ -95,7 +95,7 @@ def test_bundle_admits_two_independent_targets_from_one_dispatch(tmp_path):
         assert len({launch.receipt.receipt_ref for launch in launches}) == 2
         assert len({launch.target_run_ref for launch in launches}) == 2
         assert agent_runtime.query_bundle_dispatch_decisions(decision.run_ref) == (decision,)
-        assert len(provider.dispatch_requests) == 1
+        assert len(provider.dispatch_requests) == 0
 
         runtime.configure_resident_mcp_endpoint("http://127.0.0.1:8999")
         for ref in refs:
@@ -132,7 +132,7 @@ def test_bundle_admits_two_independent_targets_from_one_dispatch(tmp_path):
                 break
         request, = provider.batch_requests
         assert {entry["commit_ref"] for entry in request.target_commits} == {first_commit, second_commit}
-        assert len(provider.dispatch_requests) == 1
+        assert len(provider.dispatch_requests) == 0
     finally:
         runtime.close()
 
@@ -175,7 +175,7 @@ def test_admission_interruption_rolls_back_launches_and_reuses_decision(tmp_path
         assert replay == ()
         assert tuple(owner.query_admitted_target_launch(ref) for ref in refs) == launches
         assert runtime.owners.research_graph.query_target_commits(graph.graph_ref) == ()
-        assert len(provider.dispatch_requests) == 1
+        assert len(provider.dispatch_requests) == 0
     finally:
         runtime.close()
 
@@ -195,7 +195,7 @@ def test_one_high_risk_member_blocks_every_launch_until_all_are_authorized(tmp_p
         graph, decision = _record_batch(runtime)
         owner = runtime.owners.agent_runtime
         run = owner.query_bundle_stage_run(graph.request_ref)
-        normal, high = decision.selected_target_refs
+        high, normal = decision.selected_target_refs
         assert graph.targets[0].target_ref == high
         assert graph.targets[0].spec["risk_class"] == "high"
         waiter = owner.query_human_request(authorization_request["request_ref"])["direct_waiters"][0]

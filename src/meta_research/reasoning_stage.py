@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import logging
 
-from meta_research.reasoning_skill import (
-    RESEARCH_TIME_BUDGET_UNKNOWN,
-    persisted_research_time_budget_revision,
-)
+from copy import deepcopy
+from meta_research.errors import ContractViolation
+from meta_research.reasoning_skill import RESEARCH_TIME_BUDGET_UNKNOWN
 
 from functools import partial
 
@@ -31,7 +30,7 @@ from meta_research.owners.agent_runtime import (
     ReasoningStageRun,
     REASONING_ATTEMPT_EXECUTION_SCHEMA,
 )
-from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash
+from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, new_ref
 from meta_research.owners.research_graph import (
     AcceptedQuestion,
     ResearchGraphInterface,
@@ -40,14 +39,20 @@ from meta_research.owners.research_memory import (
     AcceptedReasoningContent,
     ResearchMemoryInterface,
 )
+from meta_research.evidence_resolution import resolve_quest_evidence_ref
 from meta_research.reasoning_contract import (
-    SCIENTIFIC_OUTCOMES,
+    NEW_QUESTION_ENTRY_STAGES,
+    NEW_QUESTION_PLACEHOLDER,
+    REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF,
+    REASONING_STAGE_OUTPUT_SCHEMA_REF,
+    SCIENTIFIC_OUTCOME_CONTENT_FIELDS,
     ReasoningContractError,
     assemble_reasoning_authoritative_metadata,
     bind_autonomous_checkpoint_outcome_ref,
     completion_milestone_basis_refs,
     current_target_evidence_leaves,
     plan_evidence_reuse_leaves,
+    validate_deepfetch_decision_wire,
 )
 from meta_research.reasoning_skill import (
     ReasoningAutonomousCheckpointResult,
@@ -60,7 +65,6 @@ from meta_research.reasoning_skill import (
     RecoverableReasoningSkillCandidateError,
     validate_reasoning_autonomous_checkpoint_result,
     validate_reasoning_deepfetch_decision,
-    validate_reasoning_autonomous_resume_result,
     validate_reasoning_skill_draft,
     validate_reasoning_skill_result,
 )
@@ -245,7 +249,17 @@ class ReasoningStageWorker:
         if execution is None:
             if run.autonomous_checkpoint is not None:
                 return self._process_autonomous_checkpoint(request, run)
-            return self._execute_attempt(request, run)
+            try:
+                return self._execute_attempt(request, run)
+            except (ContractViolation, ReasoningContractError) as error:
+                LOGGER.warning(
+                    "reasoning_stage recoverable contract error quest_ref=%s cycle_ref=%s error=%s",
+                    current.question.quest_ref,
+                    current.cycle_ref,
+                    error,
+                )
+                self._clear_transient_error()
+                return _CycleStep(False)
 
         content = self._research_memory.query_reasoning_content(
             execution.submission_ref
@@ -396,6 +410,8 @@ class ReasoningStageWorker:
             self._agent_runtime.record_reasoning_attempt_execution(run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, submission_ref=deterministic_short_ref("reasoning_submission", output), native_session_ref=run.native_session_ref, runtime_binding=run.runtime_binding, outcome=output, reviewed_draft=checkpoint.checkpoint, review=review, idempotency_key=_operation_key("reasoning-declined-creation", run.run_ref, run.attempt_ref, checkpoint.checkpoint_ref))
             return _CycleStep(True)
         revised_checkpoint = continuation["decision"]["final_output"]
+        decision_attempt_ref = cast(str, continuation.get("attempt_ref") or run.attempt_ref)
+        decision_fence_ref = cast(str, continuation.get("fence_ref") or run.fence_ref)
         candidate, decision = self._accepted_checkpoint_facts(checkpoint.checkpoint_ref)
         if candidate is None:
             from meta_research.owners.common import deterministic_short_ref
@@ -404,10 +420,10 @@ class ReasoningStageWorker:
                 {
                     "request_ref": request.request_ref,
                     "run_ref": run.run_ref,
-                    "attempt_ref": run.attempt_ref,
-                    "fence_ref": run.fence_ref,
+                    "attempt_ref": decision_attempt_ref,
+                    "fence_ref": decision_fence_ref,
                     "checkpoint_ref": checkpoint.checkpoint_ref,
-                    "checkpoint_hash": checkpoint.checkpoint_hash,
+                    "checkpoint_hash": canonical_hash(revised_checkpoint),
                 },
             )
             self._research_memory.accept_reasoning_scientific_candidate(
@@ -419,8 +435,8 @@ class ReasoningStageWorker:
                 context_pack=request.context_pack,
                 stage_request_receipt=request.receipt,
                 run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
+                attempt_ref=decision_attempt_ref,
+                fence_ref=decision_fence_ref,
                 submission_ref=submission_ref,
                 checkpoint_ref=checkpoint.checkpoint_ref,
                 checkpoint=revised_checkpoint,
@@ -433,6 +449,21 @@ class ReasoningStageWorker:
                 content=candidate
             )
             return _CycleStep(True)
+        if decision.decision == "rejected":
+            self._agent_runtime.continue_after_reasoning_rejection(
+                run_ref=run.run_ref,
+                attempt_ref=run.attempt_ref,
+                fence_ref=run.fence_ref,
+                decision_receipt=decision.receipt,
+                idempotency_key=_operation_key(
+                    "reasoning-checkpoint-revise",
+                    run.run_ref,
+                    run.attempt_ref,
+                    decision.receipt.receipt_ref,
+                ),
+            )
+            self._clear_transient_error()
+            return _CycleStep(True)
         scientific_outcome = revised_checkpoint.get("scientific_outcome")
         if (
             decision.decision != "accepted"
@@ -443,11 +474,13 @@ class ReasoningStageWorker:
         creation_result = self._ready_autonomous_creation(checkpoint.checkpoint_ref)
         if creation_result is None:
             return _CycleStep(False)
-        return self._resume_after_autonomous_creation(
+        return self._finalize_autonomous_creation_deterministically(
             request,
             run,
-            checkpoint.checkpoint,
-            {**creation_result, "scientific_outcome": candidate.scientific_outcome},
+            checkpoint,
+            continuation,
+            candidate,
+            creation_result,
         )
 
     def _decide_after_deepfetch(self, request, run, facts):
@@ -459,10 +492,10 @@ class ReasoningStageWorker:
         base_job_ref = "reasoning-deepfetch-decision_" + canonical_hash({"checkpoint": checkpoint.checkpoint_ref, "facts": facts})
         skill_request = self._continuation_skill_request(request, run, phase="summary-decision", base_job_ref=base_job_ref)
         job_ref = skill_request.job_ref
-        unit_ref = "provider_unit_" + canonical_hash({"run": run.run_ref, "job": job_ref})
+        unit_ref = "provider_unit_" + canonical_hash({"run_ref": run.run_ref, "job_ref": job_ref})[:64]
         self._agent_runtime.begin_provider_unit(unit_ref=unit_ref, operation_ref=job_ref, run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, unit_kind="reasoning_review")
         safe = True
-        decision = None
+        raw_decision = None
         try:
             summary = None
             if facts.get("snapshot_ref") is not None:
@@ -474,19 +507,10 @@ class ReasoningStageWorker:
                 run, job_ref, "autonomous-resume", unit_ref
             )
             self._provider_boundary_attempted = True
-            decision = provider.decide_after_deepfetch(skill_request, checkpoint.checkpoint, facts, summary)
-            if isinstance(decision.get("final_output"), dict):
-                raw_output = decision["final_output"]
-                if decision.get("action") == "create":
-                    raw_output = bind_autonomous_checkpoint_outcome_ref(
-                        raw_output, checkpoint.checkpoint
-                    )
-                decision = {
-                    **decision,
-                    "final_output": _assemble_provider_document(
-                        skill_request, raw_output
-                    ),
-                }
+            raw_decision = provider.decide_after_deepfetch(skill_request, checkpoint.checkpoint, facts, summary)
+            decision = _normalize_deepfetch_decision_record(
+                skill_request, checkpoint.checkpoint, raw_decision, facts
+            )
             validate_reasoning_deepfetch_decision(skill_request, decision, facts)
             output = decision.get("final_output")
             if isinstance(output, dict):
@@ -502,20 +526,21 @@ class ReasoningStageWorker:
                 )
             if self._agent_runtime.park_root_provider_session_for_human_request(root_kind="reasoning", phase="autonomous-resume", run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, native_session_ref=run.native_session_ref, runtime_binding_hash=run.runtime_binding_hash):
                 self._finish_provider_job(job_ref)
-                self._transient_error = None
+                self._clear_transient_error()
                 return _CycleStep(True, provider_boundary_attempted=True)
             self._agent_runtime.record_reasoning_autonomous_decision(run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, native_session_ref=run.native_session_ref, checkpoint_ref=checkpoint.checkpoint_ref, facts=facts, decision=decision)
             self._finish_provider_job(job_ref)
+            self._clear_transient_error()
             return _CycleStep(True, provider_boundary_attempted=True)
         except ReasoningSkillUnavailable as error:
             if self._agent_runtime.park_root_provider_session_for_human_request(root_kind="reasoning", phase="autonomous-resume", run_ref=run.run_ref, attempt_ref=run.attempt_ref, fence_ref=run.fence_ref, native_session_ref=error.native_session_ref or run.native_session_ref, runtime_binding_hash=run.runtime_binding_hash):
                 self._finish_provider_job(job_ref)
-                self._transient_error = None
+                self._clear_transient_error()
                 return _CycleStep(True, provider_boundary_attempted=True)
             if error.rejected_candidate is not None:
                 self._reject_completion_candidate(unit_ref=unit_ref, run=run, operation_name="autonomous-resume", native_session_ref=error.rejected_native_session_ref or run.native_session_ref, candidate=error.rejected_candidate, failure_code=error.code, detail_code=error.rejected_detail_code or error.code, feedback=error.rejected_feedback, continuation_phase="summary-decision")
                 safe = False
-                self._set_transient_error_from(error)
+                self._clear_transient_error()
                 return _CycleStep(True, provider_boundary_attempted=True)
             if error.recovery_checkpoint is not None:
                 safe = False
@@ -524,13 +549,23 @@ class ReasoningStageWorker:
                 safe = False
             self._set_transient_error_from(error)
             return _CycleStep(False, provider_boundary_attempted=True)
-        except (ReasoningContractError, ReasoningSkillContractError) as error:
-            if decision is not None:
-                self._reject_completion_candidate(unit_ref=unit_ref, run=run, operation_name="autonomous-resume", native_session_ref=run.native_session_ref, candidate=decision, failure_code="reasoning_review_result_contract_invalid", detail_code=error.diagnostic, continuation_phase="summary-decision")
+        except (ContractViolation, ReasoningContractError, ReasoningSkillContractError) as error:
+            detail_msg = _contract_error_diagnostic(error)
+            if raw_decision is not None:
+                self._reject_completion_candidate(
+                    unit_ref=unit_ref,
+                    run=run,
+                    operation_name="autonomous-resume",
+                    native_session_ref=run.native_session_ref,
+                    candidate=raw_decision if isinstance(raw_decision, dict) else {"value": raw_decision},
+                    failure_code="reasoning_review_result_contract_invalid",
+                    detail_code=detail_msg,
+                    continuation_phase="summary-decision",
+                )
                 safe = False
-                self._transient_error = str(error)
+                self._clear_transient_error()
                 return _CycleStep(True, provider_boundary_attempted=True)
-            self._transient_error = str(error)
+            self._transient_error = detail_msg
             return _CycleStep(False, provider_boundary_attempted=True)
         finally:
             if safe:
@@ -613,19 +648,6 @@ class ReasoningStageWorker:
                 run.replayable_primary_attempts if job_ref == base_job_ref else ()
             ),
         )
-        if run.primary_draft is not None:
-            # Finalize validates the frozen checkpoint against the revision
-            # that was live when the owner accepted it.  A later human budget
-            # adjustment must not turn the persisted draft into stale output,
-            # and a pre-upgrade persisted draft without research_time_basis
-            # skips revision comparison rather than wedging finalize.
-            persisted_revision = persisted_research_time_budget_revision(
-                run.primary_draft.draft
-            )
-            skill_request = replace(
-                skill_request,
-                research_time_budget_revision=persisted_revision,
-            )
 
         if run.primary_draft is None:
             try:
@@ -687,7 +709,7 @@ class ReasoningStageWorker:
                             feedback=error.rejected_feedback,
                         )
                         provider_safe = False
-                        self._set_transient_error_from(error)
+                        self._clear_transient_error()
                         return _CycleStep(
                             True, provider_boundary_attempted=True
                         )
@@ -733,10 +755,10 @@ class ReasoningStageWorker:
                         detail_code=error.diagnostic,
                     )
                     provider_safe = False
-                    self._transient_error = failure_code
+                    self._clear_transient_error()
                     return _CycleStep(True, provider_boundary_attempted=True)
-                except ReasoningSkillContractError as error:
-                    self._transient_error = str(error)
+                except (ContractViolation, ReasoningSkillContractError) as error:
+                    self._transient_error = _contract_error_diagnostic(error)
                     return _CycleStep(False, provider_boundary_attempted=True)
                 try:
                     checkpoint = self._agent_runtime.record_reasoning_primary_draft(
@@ -841,7 +863,7 @@ class ReasoningStageWorker:
                     detail_code=error.rejected_detail_code,
                     feedback=error.rejected_feedback or None,
                 )
-                self._transient_error = "reasoning_local_result_contract_invalid"
+                self._clear_transient_error()
                 return _CycleStep(True)
             self._set_transient_error_from(error)
             return _CycleStep(False)
@@ -859,10 +881,10 @@ class ReasoningStageWorker:
                 failure_code=failure_code,
                 detail_code=error.diagnostic,
             )
-            self._transient_error = failure_code
+            self._clear_transient_error()
             return _CycleStep(True, provider_boundary_attempted=False)
-        except ReasoningSkillContractError as error:
-            self._transient_error = str(error)
+        except (ContractViolation, ReasoningSkillContractError) as error:
+            self._transient_error = _contract_error_diagnostic(error)
             return _CycleStep(False, provider_boundary_attempted=False)
         from meta_research.owners.common import deterministic_short_ref
         review = result.review_document()
@@ -970,6 +992,24 @@ class ReasoningStageWorker:
         query_provider_feedback = getattr(
             self._agent_runtime, "query_stage_provider_correction_feedback", None
         )
+        query_bound_idea = getattr(
+            self._advancement_engine, "query_cycle_bound_idea_set_ref", None
+        )
+        current_cycle_idea_set_ref = (
+            query_bound_idea(request.cycle_ref) if callable(query_bound_idea) else None
+        )
+        quest_ref = request.accepted_question.quest_ref
+
+        def _evidence_ref_resolver(ref: str, path: str) -> object:
+            return resolve_quest_evidence_ref(
+                quest_ref,
+                ref,
+                research_graph=self._research_graph,
+                research_memory=self._research_memory,
+                human_collaboration=self._human_guidance,
+                path=path,
+            )
+
         return ReasoningSkillRequest(
             native_replacement_context=enrich_replacement_context_with_rg_rejection(
                 replacement_context,
@@ -1023,6 +1063,12 @@ class ReasoningStageWorker:
                     fence_ref=run.fence_ref,
                 )
                 if callable(query_provider_feedback)
+                else None
+            ),
+            current_cycle_idea_set_ref=current_cycle_idea_set_ref,
+            evidence_ref_resolver=(
+                _evidence_ref_resolver
+                if hasattr(self._research_graph, "_database")
                 else None
             ),
         )
@@ -1194,212 +1240,137 @@ class ReasoningStageWorker:
             raise OwnerConflict("attempt_lineage_invalid")
         return None, None, None, ()
 
-    def _resume_after_autonomous_creation(
+    def _finalize_autonomous_creation_deterministically(
         self,
         request: StageRunRequest,
         run: ReasoningStageRun,
-        checkpoint: dict[str, object],
+        checkpoint,
+        continuation: dict[str, object],
+        candidate,
         creation_result: dict[str, object],
     ) -> _CycleStep:
-        if not isinstance(run.runtime_binding, ReasoningRuntimeBinding):
-            raise OwnerConflict("reasoning_runtime_binding_invalid")
-        try:
-            provider = stage_provider(self._provider, model_ref=run.runtime_binding.model_ref)
-            runtime_binding = provider.runtime_binding()
-        except ReasoningSkillUnavailable as error:
-            self._set_transient_error_from(error)
-            return _CycleStep(False, provider_boundary_attempted=True)
-        if not reasoning_bindings_compatible(runtime_binding, run.runtime_binding):
-            self._transient_error = "reasoning_runtime_binding_drift"
-            return _CycleStep(False, provider_boundary_attempted=True)
-        invocation = run.primary_invocation
-        base_job_ref = invocation.operation_ref + ":creation-final"
-        skill_request = self._continuation_skill_request(request, run, phase="creation-final", base_job_ref=base_job_ref)
-        job_ref = skill_request.job_ref
-        unit_ref = "provider_unit_" + canonical_hash({"run_ref": run.run_ref, "job_ref": job_ref})[:64]
-        try:
-            self._agent_runtime.begin_provider_unit(
-                unit_ref=unit_ref,
-                operation_ref=job_ref,
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
-                unit_kind="reasoning_review",
+        """Deterministically assemble final Reasoning output after DeepFetch creation (zero 3rd LLM call)."""
+        anchor = creation_result.get("question_anchor")
+        presence = creation_result.get("graph_presence_fact")
+        research_state = creation_result.get("question_research_state_fact")
+        accepted_question_ref = (
+            anchor.get("question_ref") if isinstance(anchor, dict) else None
+        )
+        if (
+            not isinstance(accepted_question_ref, str)
+            or not accepted_question_ref
+            or not isinstance(presence, dict)
+            or presence.get("question_ref") != accepted_question_ref
+            or presence.get("value") != "present"
+            or presence.get("is_current") is not True
+            or not isinstance(research_state, dict)
+            or research_state.get("question_ref") != accepted_question_ref
+            or research_state.get("value") != "open"
+            or research_state.get("is_current") is not True
+        ):
+            raise OwnerConflict("reasoning_autonomous_resume_lineage_invalid")
+
+        skill_request = self._skill_request(request, run)
+        decision_payload = continuation.get("decision") if isinstance(continuation.get("decision"), dict) else {}
+        stored_transition = decision_payload.get("transition")
+        revised_checkpoint = decision_payload.get("final_output")
+        if not isinstance(revised_checkpoint, dict):
+            revised_checkpoint = checkpoint.checkpoint
+        turn_outcome = deepcopy(
+            cast(
+                dict[str, object],
+                getattr(candidate, "scientific_outcome", None)
+                or revised_checkpoint.get("scientific_outcome"),
             )
-        except OwnerConflict as error:
-            self._set_transient_error_from(error)
-            return _CycleStep(False, provider_boundary_attempted=True)
-        provider_safe = True
-        result = None
-        try:
-            try:
-                operation = self._freeze_completion_operation(
-                    run, job_ref, "autonomous-resume", unit_ref
-                )
-                self._provider_boundary_attempted = True
-                result = provider.resume_after_autonomous_creation(
-                    skill_request,
-                    checkpoint,
-                    creation_result,
-                )
-                result = _assemble_provider_result(skill_request, result)
-                (
-                    reviewed_checkpoint_hash,
-                    final_output_hash,
-                    _scientific_outcome_hash,
-                    _transition_hash,
-                    review_hash,
-                ) = validate_reasoning_autonomous_resume_result(
-                    skill_request,
-                    checkpoint,
-                    creation_result,
-                    result,
-                )
-            except ReasoningSkillUnavailable as error:
-                review_session_ref = (
-                    error.native_session_ref or run.native_session_ref
-                )
-                if (
-                    review_session_ref is not None
-                    and self._agent_runtime.park_root_provider_session_for_human_request(
-                        root_kind="reasoning",
-                        phase="autonomous-resume",
-                        run_ref=run.run_ref,
-                        attempt_ref=run.attempt_ref,
-                        fence_ref=run.fence_ref,
-                        native_session_ref=review_session_ref,
-                        runtime_binding_hash=run.runtime_binding_hash,
-                    )
-                ):
-                    self._finish_provider_job(job_ref)
-                    self._transient_error = None
-                    return _CycleStep(True, provider_boundary_attempted=True)
-                if error.rejected_candidate is not None:
-                    if (
-                        error.rejected_native_session_ref is None
-                        or error.rejected_detail_code is None
-                    ):
-                        raise OwnerConflict("stage_completion_rejection_invalid")
-                    self._reject_completion_candidate(
-                        unit_ref=unit_ref,
-                        run=run,
-                        operation_name="autonomous-resume",
-                        continuation_phase="creation-final",
-                        native_session_ref=error.rejected_native_session_ref,
-                        candidate=error.rejected_candidate,
-                        failure_code=error.code,
-                        detail_code=error.rejected_detail_code,
-                        feedback=error.rejected_feedback,
-                    )
-                    provider_safe = False
-                    self._set_transient_error_from(error)
-                    return _CycleStep(True, provider_boundary_attempted=True)
-                provider_safe = False
-                provider_safe = settle_stage_provider_failure(
-                    error,
-                    partial(
-                        self._agent_runtime.record_stage_provider_hard_ceiling,
-                        unit_ref=unit_ref,
-                        run_ref=run.run_ref,
-                        attempt_ref=run.attempt_ref,
-                        fence_ref=run.fence_ref,
-                    ),
-                )
-                self._set_transient_error_from(error)
-                return _CycleStep(False, provider_boundary_attempted=True)
-            except RecoverableReasoningSkillCandidateError as error:
-                if result is None:
-                    self._transient_error = str(error)
-                    return _CycleStep(False, provider_boundary_attempted=True)
-                if self._agent_runtime.park_root_provider_session_for_human_request(
-                    root_kind="reasoning",
-                    phase="autonomous-resume",
-                    run_ref=run.run_ref,
-                    attempt_ref=run.attempt_ref,
-                    fence_ref=run.fence_ref,
-                    native_session_ref=result.primary_session_ref,
-                    runtime_binding_hash=run.runtime_binding_hash,
-                ):
-                    self._finish_provider_job(job_ref)
-                    self._transient_error = None
-                    return _CycleStep(True, provider_boundary_attempted=True)
-                failure_code = "reasoning_review_result_contract_invalid"
-                self._reject_completion_candidate(
-                    unit_ref=unit_ref,
-                    run=run,
-                    operation_name="autonomous-resume",
-                    continuation_phase="creation-final",
-                    native_session_ref=result.primary_session_ref,
-                    candidate=asdict(result),
-                    failure_code=failure_code,
-                    detail_code=error.diagnostic,
-                )
-                provider_safe = False
-                self._transient_error = failure_code
-                return _CycleStep(True, provider_boundary_attempted=True)
-            except ReasoningSkillContractError as error:
-                self._transient_error = str(error)
-                return _CycleStep(False, provider_boundary_attempted=True)
-            if self._agent_runtime.park_root_provider_session_for_human_request(
-                root_kind="reasoning",
-                phase="autonomous-resume",
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
-                native_session_ref=result.primary_session_ref,
-                runtime_binding_hash=run.runtime_binding_hash,
-            ):
-                self._finish_provider_job(job_ref)
-                self._transient_error = None
-                return _CycleStep(True, provider_boundary_attempted=True)
-            from meta_research.owners.common import deterministic_short_ref
-            submission_ref = deterministic_short_ref(
-                "reasoning_submission",
-                {
-                    "request_ref": request.request_ref,
-                    "attempt_ref": run.attempt_ref,
-                    "fence_ref": run.fence_ref,
-                    "final_output_hash": final_output_hash,
-                    "review_hash": review_hash,
-                },
+        )
+        scope = (
+            revised_checkpoint.get("autonomous_scope")
+            if isinstance(revised_checkpoint.get("autonomous_scope"), dict)
+            else {}
+        )
+        if isinstance(stored_transition, dict):
+            transition = deepcopy(stored_transition)
+        else:
+            entry_stage = scope.get("entry_stage") if scope.get("entry_stage") in NEW_QUESTION_ENTRY_STAGES else "idea"
+            transition = {
+                "kind": "next_cycle",
+                "cycle_focus": str(
+                    (scope.get("question_blueprint") or {}).get("title")
+                    if isinstance(scope.get("question_blueprint"), dict)
+                    else "Follow up created question"
+                ),
+                "entry_stage": entry_stage,
+                "target_question_ref": NEW_QUESTION_PLACEHOLDER,
+                "reuse_idea_set_ref": None,
+            }
+
+        target_was_new = (
+            transition.get("kind") == "next_cycle"
+            and transition.get("target_question_ref") == NEW_QUESTION_PLACEHOLDER
+        )
+        if target_was_new:
+            transition["target_question_ref"] = accepted_question_ref
+
+        final_output = _build_final_output_from_outcome_and_transition(
+            skill_request,
+            turn_outcome,
+            transition,
+            new_question=None,
+            issued_outcome_ref=cast(str | None, turn_outcome.get("outcome_ref")),
+            created_question_ref=accepted_question_ref,
+        )
+        final_output_hash = canonical_hash(final_output)
+        review = {
+            "schema_ref": "meta-research/reasoning-review/v1",
+            "reviewed_draft_hash": checkpoint.checkpoint_hash,
+            "final_output_hash": final_output_hash,
+        }
+        review_hash = canonical_hash(review)
+        from meta_research.owners.common import deterministic_short_ref
+        submission_ref = deterministic_short_ref(
+            "reasoning_submission",
+            {
+                "request_ref": request.request_ref,
+                "attempt_ref": run.attempt_ref,
+                "fence_ref": run.fence_ref,
+                "final_output_hash": final_output_hash,
+                "review_hash": review_hash,
+            },
+        )
+        if self._human_guidance is not None and isinstance(final_output.get("candidate_completion"), dict):
+            operation = StageGuidanceOperation(
+                GuidanceRuntimeScope(
+                    "reasoning", run.run_ref, run.attempt_ref,
+                    run.root_session_ref, run.fence_ref, run.runtime_binding_hash,
+                ),
+                run.primary_invocation.operation_ref + ":creation-final",
+                "primary",
+                run.primary_invocation.invocation_ref,
             )
             self._bind_completion_conditions(
-                operation, submission_ref, result.outcome_document(),
-                result.reviewed_draft, result.review_document(),
+                operation, submission_ref, final_output, checkpoint.checkpoint, review
             )
-            execution = self._agent_runtime.record_reasoning_attempt_execution(
-                run_ref=run.run_ref,
-                attempt_ref=run.attempt_ref,
-                fence_ref=run.fence_ref,
-                submission_ref=submission_ref,
-                native_session_ref=result.primary_session_ref,
-                runtime_binding=run.runtime_binding,
-                outcome=result.outcome_document(),
-                reviewed_draft=result.reviewed_draft,
-                review=result.review_document(),
-                idempotency_key=_operation_key(
-                    "reasoning-autonomous-resume", run.run_ref, run.attempt_ref
-                ),
-            )
-            if (
-                canonical_hash(execution.outcome) != final_output_hash
-                or canonical_hash(execution.reviewed_draft)
-                != reviewed_checkpoint_hash
-            ):
-                raise OwnerConflict("reasoning_execution_material_mismatch")
-            self._transient_error = None
-            finish_job = getattr(self._provider, "finish_job", None)
-            if callable(finish_job):
-                finish_job(job_ref)
-            return _CycleStep(True, provider_boundary_attempted=True)
-        finally:
-            if provider_safe:
-                self._agent_runtime.acknowledge_provider_safe_point(
-                    unit_ref=unit_ref,
-                    run_ref=run.run_ref,
-                    attempt_ref=run.attempt_ref,
-                    fence_ref=run.fence_ref,
-                )
+        execution = self._agent_runtime.record_reasoning_attempt_execution(
+            run_ref=run.run_ref,
+            attempt_ref=run.attempt_ref,
+            fence_ref=run.fence_ref,
+            submission_ref=submission_ref,
+            native_session_ref=run.native_session_ref,
+            runtime_binding=run.runtime_binding,
+            outcome=final_output,
+            reviewed_draft=checkpoint.checkpoint,
+            review=review,
+            idempotency_key=_operation_key(
+                "reasoning-autonomous-finalize", run.run_ref, run.attempt_ref, accepted_question_ref
+            ),
+        )
+        if (
+            canonical_hash(execution.outcome) != final_output_hash
+            or canonical_hash(execution.reviewed_draft) != checkpoint.checkpoint_hash
+        ):
+            raise OwnerConflict("reasoning_execution_material_mismatch")
+        self._clear_transient_error()
+        return _CycleStep(True, provider_boundary_attempted=False)
 
     def _freeze_completion_operation(self, run, job_ref, name, unit_ref):
         if self._human_guidance is None:
@@ -1603,13 +1574,39 @@ class ReasoningStageWorker:
             "reasoning_acceptance": _public_acceptance(
                 lineage_execution, content, decision
             ),
-            "transition": _public_transition(content, decision),
+            "transition": self._public_transition_for_decision(content, decision),
             "stage_commit": (
                 None
                 if commit is None
                 else _public_commit(commit, content=content, decision=decision)
             ),
         }
+
+    def _public_transition_for_decision(
+        self,
+        content: AcceptedReasoningContent | None,
+        decision,
+    ) -> dict[str, object]:
+        transition = _public_transition(content, decision)
+        if (
+            decision is not None
+            and decision.decision == "accepted"
+            and decision.outcome_ref is not None
+        ):
+            try:
+                binding = self._research_graph.query_reasoning_transition_binding(
+                    decision.outcome_ref,
+                    decision.receipt,
+                )
+            except OwnerConflict:
+                binding = None
+            if isinstance(binding, dict) and isinstance(binding.get("transition"), dict):
+                resolved = dict(cast(dict[str, object], binding["transition"]))
+                resolved["status"] = transition.get("status", "proposed")
+                resolved["ref"] = transition.get("ref")
+                resolved["hash"] = transition.get("hash")
+                return resolved
+        return transition
 
     def _public_autonomous_checkpoint(
         self, run: ReasoningStageRun
@@ -1868,9 +1865,134 @@ def _is_current_reasoning_foreground(
     )
 
 
+def _contract_error_diagnostic(error: BaseException) -> str:
+    if isinstance(error, ContractViolation):
+        return f"{error.code}: {error.path}: {error.message}" if error.path else f"{error.code}: {error.message}"
+    if isinstance(error, ReasoningContractError):
+        return error.diagnostic
+    return str(error)
+
+
+def _wire_outcome_from_assembled(outcome: dict[str, object]) -> dict[str, object]:
+    return {field: deepcopy(outcome[field]) for field in SCIENTIFIC_OUTCOME_CONTENT_FIELDS if field in outcome}
+
+
+def _build_final_output_from_outcome_and_transition(
+    request: ReasoningSkillRequest,
+    turn_outcome: dict[str, object],
+    transition: dict[str, object],
+    *,
+    new_question: dict[str, object] | None = None,
+    issued_outcome_ref: str | None = None,
+    created_question_ref: str | None = None,
+) -> dict[str, object]:
+    wire_payload: dict[str, object] = {
+        "outcome": _wire_outcome_from_assembled(turn_outcome),
+        "new_question": new_question,
+        "transition": transition,
+    }
+    assembled = assemble_reasoning_authoritative_metadata(
+        wire_payload,
+        frozen_research_context=cast(dict[str, object], request.context_pack["research_context"]),
+        stage_run_request_ref=request.stage_request_ref,
+        foreground_epoch=request.foreground_epoch,
+        completion_milestone_basis_refs=completion_milestone_basis_refs(request.context_pack),
+        current_cycle_idea_set_ref=request.current_cycle_idea_set_ref,
+        issued_outcome_ref=issued_outcome_ref,
+    )
+    if created_question_ref is not None and isinstance(assembled.get("next_cycle_proposal"), dict):
+        assembled["next_cycle_proposal"]["created_question_ref"] = created_question_ref
+    return assembled
+
+
+def _normalize_deepfetch_decision_record(
+    request: ReasoningSkillRequest,
+    checkpoint: dict[str, object],
+    raw_decision: dict[str, object],
+    facts: dict[str, object],
+) -> dict[str, object]:
+    if not isinstance(raw_decision, dict):
+        raise ReasoningContractError("reasoning_deepfetch_decision_invalid")
+    if set(raw_decision) == {"action", "revised_question", "transition"}:
+        normalized = validate_deepfetch_decision_wire(
+            raw_decision,
+            has_snapshot=facts.get("snapshot_ref") is not None,
+            status=cast(str | None, facts.get("status")),
+            current_question_ref=request.question_ref,
+            current_cycle_idea_set_ref=request.current_cycle_idea_set_ref,
+        )
+        action = normalized["action"]
+        if action == "retry":
+            return {
+                "action": "retry",
+                "final_output": None,
+                "revised_question": None,
+                "transition": None,
+            }
+        turn1_outcome = cast(dict[str, object], checkpoint["scientific_outcome"])
+        transition = cast(dict[str, object], normalized["transition"])
+        if action == "decline":
+            # Fresh outcome_ref guarantees zero collision with any candidate row.
+            final_output = _build_final_output_from_outcome_and_transition(
+                request,
+                turn1_outcome,
+                transition,
+                new_question=None,
+                issued_outcome_ref=new_ref("reasoning_outcome"),
+            )
+            return {
+                "action": "decline",
+                "final_output": final_output,
+                "revised_question": None,
+                "transition": transition,
+            }
+        turn1_scope = cast(dict[str, object], checkpoint["autonomous_scope"])
+        effective_question = (
+            normalized["revised_question"]
+            if normalized["revised_question"] is not None
+            else deepcopy(turn1_scope["question_blueprint"])
+        )
+        new_question_wire = {
+            "question": effective_question,
+            "why_separate": turn1_scope["why_separate"],
+            "acquisition_mode": "deepfetch",
+        }
+        revised_checkpoint = _build_final_output_from_outcome_and_transition(
+            request,
+            turn1_outcome,
+            transition,
+            new_question=new_question_wire,
+            issued_outcome_ref=cast(str | None, turn1_outcome.get("outcome_ref")),
+        )
+        return {
+            "action": "create",
+            "final_output": revised_checkpoint,
+            "revised_question": effective_question,
+            "transition": transition,
+        }
+    if isinstance(raw_decision.get("final_output"), dict):
+        assembled = _assemble_provider_document(
+            request, cast(dict[str, object], raw_decision["final_output"])
+        )
+        if raw_decision.get("action") == "create":
+            assembled = bind_autonomous_checkpoint_outcome_ref(assembled, checkpoint)
+        return {
+            **raw_decision,
+            "final_output": assembled,
+        }
+    return dict(raw_decision)
+
+
 def _assemble_provider_document(
     request: ReasoningSkillRequest, output: dict[str, object],
 ) -> dict[str, object]:
+    if (
+        isinstance(output, dict)
+        and output.get("schema_ref")
+        in {REASONING_STAGE_OUTPUT_SCHEMA_REF, REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF}
+        and isinstance(output.get("scientific_outcome"), dict)
+    ):
+        return output
     try:
         return assemble_reasoning_authoritative_metadata(
             output,
@@ -1880,10 +2002,10 @@ def _assemble_provider_document(
             completion_milestone_basis_refs=completion_milestone_basis_refs(
                 request.context_pack
             ),
-            research_time_snapshot=request.research_time_snapshot,
+            current_cycle_idea_set_ref=request.current_cycle_idea_set_ref,
         )
-    except ReasoningContractError as error:
-        raise RecoverableReasoningSkillCandidateError(error.diagnostic) from error
+    except (ContractViolation, ReasoningContractError) as error:
+        raise RecoverableReasoningSkillCandidateError(_contract_error_diagnostic(error)) from error
 
 
 def _assemble_provider_result(
@@ -1911,14 +2033,24 @@ def _frozen_evidence_closure(
     # The complete four-field membership index is transient validation input;
     # it is neither a Provider prompt nor a copy in the frozen ContextPack.
     values = reasoning_literature_leaves(context_pack, revision_reader=revision_reader)
+    lit_refs = {
+        leaf["ref"] for leaf in values
+        if isinstance(leaf, dict) and leaf.get("kind") == "LiteratureRecord" and isinstance(leaf.get("ref"), str)
+    }
 
     try:
-        values.extend(plan_evidence_reuse_leaves(context_pack))
+        for leaf in plan_evidence_reuse_leaves(context_pack):
+            if isinstance(leaf, dict) and leaf.get("kind") == "paper" and leaf.get("ref") in lit_refs:
+                continue
+            values.append(leaf)
     except ReasoningContractError as error:
         raise OwnerConflict(str(error)) from error
 
     try:
-        values.extend(current_target_evidence_leaves(context_pack))
+        for leaf in current_target_evidence_leaves(context_pack):
+            if isinstance(leaf, dict) and leaf.get("kind") == "paper" and leaf.get("ref") in lit_refs:
+                continue
+            values.append(leaf)
     except ReasoningContractError as error:
         raise OwnerConflict(str(error)) from error
     return tuple(values)
@@ -1989,7 +2121,6 @@ def _public_acceptance(
     if content is None:
         return result
     result["status"] = "awaiting_domain"
-    result["disposition"] = content.scientific_outcome.get("disposition")
     result["content"] = {
         "status": "accepted",
         "content_ref": content.content_ref,
@@ -2041,14 +2172,12 @@ def _public_commit(
     content: AcceptedReasoningContent | None,
     decision,
 ) -> dict[str, object]:
-    disposition = (
-        None if content is None else content.scientific_outcome.get("disposition")
-    )
+    disposition = commit.disposition
     if (
         commit.stage != "reasoning"
         or commit.outcome_kind != "reasoning_outcome"
         or commit.disposition != "completed"
-        or disposition not in SCIENTIFIC_OUTCOMES
+        or content is None
         or decision is None
         or decision.decision != "accepted"
         or decision.outcome_ref != commit.outcome_ref

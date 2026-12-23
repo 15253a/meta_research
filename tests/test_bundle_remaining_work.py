@@ -33,16 +33,16 @@ def test_remaining_work_is_empty_before_root_seals_fully_covered_strategy(commit
     assert runtime.owners.research_graph.query_bundle_remaining_work(graph.graph_ref) == ()
 
 
-@pytest.mark.parametrize("disposition", ["negative", None])
-def test_accepted_work_counts_without_a_positive_scientific_conclusion(tmp_path, disposition):
+@pytest.mark.parametrize("verdict", ["refuted", None])
+def test_accepted_work_counts_without_a_positive_scientific_conclusion(tmp_path, verdict):
     runtime, lifecycle, memory, authority, handle, workspace, evidence = _root_finalizer_fixture(tmp_path)
     try:
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_text(encoding="utf-8"))
-        if disposition is None:
-            document.pop("result_disposition")
+        if verdict is None:
+            document["runs"][0]["evaluations"][0].pop("verdict", None)
         else:
-            document["result_disposition"] = disposition
+            document["runs"][0]["evaluations"][0]["verdict"] = verdict
         result_path.write_text(canonical_json(document), encoding="utf-8")
         finalized = TargetRunFinalizer(
             lifecycle=lifecycle, memory=memory,
@@ -55,7 +55,7 @@ def test_accepted_work_counts_without_a_positive_scientific_conclusion(tmp_path,
         # Coverage belongs to the accepted result, including the interval
         # before the Target daemon publishes its terminal handoff to Bundle.
         owner = runtime.owners.research_graph
-        assert owner.query_target_commits(authority.graph_ref)[0].result_disposition == disposition
+        assert len(owner.query_target_commits(authority.graph_ref)) == 1
         assert owner.query_bundle_remaining_work(authority.graph_ref) == ()
     finally:
         runtime.close()

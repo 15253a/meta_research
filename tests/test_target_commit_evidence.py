@@ -134,7 +134,6 @@ def test_v3_target_commit_evidence_uses_formal_measurement_roles() -> None:
         target_spec_hash=canonical_hash({"target_ref": target_ref}),
         closure=closure,
         closure_hash=canonical_hash(closure),
-        result_disposition="positive",
         receipt=_receipt(
             "research_graph", "target_commit", "target-commit:formal-evidence"
         ),

@@ -34,10 +34,11 @@ def many_artifact_root(tmp_path):
         evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=tuple(artifacts)))
         result = workspace / 'outputs/result.json'
         document = json.loads(result.read_text())
-        document['formal_runs'] = [{'run_key': 'all-retained-states', 'checkpoint_paths': paths,
-            'evaluations': [{'attempt_key': 'assessment', 'metrics': document['metrics'],
+        metrics = document['runs'][0]['evaluations'][0]['metrics']
+        document['runs'] = [{'run_key': 'all-retained-states', 'status': 'executed',
+            'summary': 'all retained states', 'checkpoint_paths': paths,
+            'evaluations': [{'status': 'executed', 'metrics': metrics,
                              'checkpoint_paths': paths, 'artifact_paths': analysis_paths}]}]
-        document['metrics'] = {}
         result.write_text(canonical_json(document))
         accepted, _ = _accept(runtime, lifecycle, memory, handle, evidence)
         yield runtime, handle, accepted

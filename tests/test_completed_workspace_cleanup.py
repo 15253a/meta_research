@@ -280,7 +280,7 @@ def test_completed_cycle_reclaims_stage_working_copies_and_keeps_public_assets_r
         reasoning = next(request for request in requests if request.stage == 'reasoning')
         commit = runtime.owners.advancement_engine.query_reasoning_stage_commit(reasoning.request_ref)
         from meta_research.research_content import read_content
-        assert 'claim' in read_content(graph, runtime.owners.research_memory,
+        assert 'big_picture' in read_content(graph, runtime.owners.research_memory,
             quest_ref=reasoning.accepted_question.quest_ref, source_ref=commit.outcome_ref,
             version_ref=commit.outcome_ref)['text']
         cleanup_with_resource_observation()

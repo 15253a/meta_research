@@ -126,7 +126,8 @@ def decode_target_completion_handoff(document: str) -> TargetCompletionHandoff:
             artifacts=tuple(artifacts),
             result_document_path=value["result_document_path"],
             summary=value["summary"],
-        )
+        ),
+        require_implementation=False,
     )
 
 
@@ -135,7 +136,7 @@ def validate_target_completion_handoff(
     *,
     expected_target_ref: str | None = None,
     expected_target_run_ref: str | None = None,
-    require_implementation: bool = True,
+    require_implementation: bool = False,
 ) -> TargetCompletionHandoff:
     """Validate and optionally bind a final handoff to its admitted Target run."""
 
@@ -528,7 +529,6 @@ class AcceptedTargetGenericMeasurement:
     evaluation_attempt_ref: str
     metric_result_ref: str
     metric_values: tuple[TargetMetricValue, ...]
-    result_disposition: str | None
     checkpoint_artifact_refs: tuple[str, ...]
     variant_run_input_binding: ExecutionInputBindingProof
     evaluation_attempt_input_binding: ExecutionInputBindingProof

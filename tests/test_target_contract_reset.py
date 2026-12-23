@@ -11,8 +11,14 @@ from meta_research.target_run_finalizer import _decode_result_document_bytes
 
 
 def document(**metrics):
-    return {"schema_ref": "test/result/v1", "metrics": metrics,
-            "result_disposition": "denied"}
+    return {
+        "notes": "Test result document.",
+        "runs": [{
+            "run_key": "primary",
+            "status": "executed",
+            "evaluations": [{"status": "executed", "metrics": metrics}],
+        }],
+    }
 
 
 def test_valid_json_format_is_not_a_research_revision():
@@ -28,21 +34,24 @@ def test_unmeasured_and_domain_decision_are_preserved():
     value = document(effect=None, admission="no_go", measured=False, count=0)
     result = _decode_result_document_bytes(canonical_json(value).encode())
     assert result.as_dict() == value
-    assert result.metrics["effect"] is None
-    assert result.metrics["count"] == 0
+    stored_metrics = result.as_dict()["runs"][0]["evaluations"][0]["metrics"]
+    assert stored_metrics["effect"] is None
+    assert stored_metrics["count"] == 0
 
 
 def test_full_domain_payload_is_preserved():
     value = document(effect=None)
-    value["measurement_status"] = {"effect": "not_opened"}
-    value["evidence"] = ["analysis/admission.json"]
+    value["runs"][0]["variant"] = {
+        "measurement_status": {"effect": "not_opened"},
+        "evidence": ["analysis/admission.json"],
+    }
     assert _decode_result_document_bytes(json.dumps(value).encode()).as_dict() == value
 
 
 @pytest.mark.parametrize("content", [
-    b'{"schema_ref":"x","metrics":{"x":0,"x":1},"result_disposition":"denied"}',
-    b'{"schema_ref":"x","metrics":{"x":NaN},"result_disposition":"denied"}',
-    b'{"schema_ref":"x","metrics":{"x":1e999},"result_disposition":"denied"}',
+    b'{"notes":"dup","runs":[{"run_key":"r","status":"executed","evaluations":[{"status":"executed","metrics":{"x":0,"x":1}}]}]}',
+    b'{"notes":"nan","runs":[{"run_key":"r","status":"executed","evaluations":[{"status":"executed","metrics":{"x":NaN}}]}]}',
+    b'{"notes":"inf","runs":[{"run_key":"r","status":"executed","evaluations":[{"status":"executed","metrics":{"x":1e999}}]}]}',
 ])
 def test_ambiguous_or_unbounded_results_remain_invalid(content):
     with pytest.raises(OwnerConflict):
@@ -50,8 +59,8 @@ def test_ambiguous_or_unbounded_results_remain_invalid(content):
 
 
 def test_json_integer_above_signed_64_bit_retains_type_and_value():
-    content = b'{"schema_ref":"x","metrics":{"x":9223372036854775808},"result_disposition":"denied"}'
-    value = _decode_result_document_bytes(content).metrics["x"]
+    content = b'{"notes":"u64","runs":[{"run_key":"r","status":"executed","evaluations":[{"status":"executed","metrics":{"x":9223372036854775808}}]}]}'
+    value = _decode_result_document_bytes(content).as_dict()["runs"][0]["evaluations"][0]["metrics"]["x"]
     assert type(value) is int and value == 9223372036854775808
 
 
@@ -104,67 +113,56 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     draft = tmp_path / "outputs/result.json"
     draft.parent.mkdir()
     value = {
-        "metrics": {"effect": None, "summary_only": 2},
-        "baseline_forward_contract": {
-            "method_key": "test/contract-reset",
-            "method_version": "1",
-            "method_contract": {"scope": "unit-test"},
+        "notes": "Evaluated metadata directory.",
+        "baseline": {
+            "key": "test/contract-reset",
+            "version": "1",
+            "description": "unit-test",
         },
-        "variant_recipe": {"variant": "primary"},
-        "formal_runs": [{"run_key": "metadata", "evaluations": [
-            {"attempt_key": "directory", "metrics": {"extra": 0}},
-        ]}],
+        "runs": [{
+            "run_key": "metadata",
+            "status": "executed",
+            "variant": {"variant": "primary"},
+            "evaluations": [{"status": "executed", "metrics": {"extra": 0}}],
+        }],
     }
     raw = json.dumps(value, indent=2).encode()
     draft.write_bytes(raw)
     assert main(argv[3:]) == 1
-    assert json.loads(capsys.readouterr().out) == {
-        "status": "metric_key_mismatch",
-        "draft_sha256": hashlib.sha256(raw).hexdigest(),
-        "protocol_version_ref": "protocol-a",
-        "run_key": "metadata", "attempt_key": "directory",
-        "missing_metric_keys": ["effect"], "unexpected_metric_keys": ["extra"],
-    }
+    mismatch = json.loads(capsys.readouterr().out)
+    assert mismatch["status"] == "metric_key_mismatch"
+    assert mismatch["protocol_version_ref"] == "protocol-a"
+    assert mismatch["failing_evaluations"] == [{
+        "run_key": "metadata",
+        "attempt_key": "eval_0",
+        "missing_metric_keys": ["effect"],
+        "unexpected_metric_keys": ["extra"],
+    }]
+    assert mismatch["errors"]
     assert draft.read_bytes() == raw
-    value["formal_runs"][0]["evaluations"][0]["metrics"] = {"effect": None}
+    value["runs"][0]["evaluations"][0]["metrics"] = {"effect": None}
     draft.write_text(canonical_json(value), encoding="utf-8")
     assert main(argv[3:]) == 0
     fixed = json.loads(capsys.readouterr().out)
     assert fixed["status"] == "keys_match"
-    assert fixed["draft_sha256"] != hashlib.sha256(raw).hexdigest()
+    assert fixed["errors"] == []
     assert json.loads(draft.read_bytes()) == value
 
-    schema_ref = frozen["result_schema_ref"]
+    # Retired top-level schema_ref is rejected even alongside valid metrics.
     value["schema_ref"] = "invented-result-identity"
-    draft.write_text(canonical_json(value))
-    assert main(argv[3:]) == 1
-    mismatch = json.loads(capsys.readouterr().out)
-    assert (mismatch["status"], mismatch["code"], mismatch["path"], mismatch["expected"], mismatch["supplied"]) == (
-        "copied_identity_mismatch", "target_root_commit_domain_invalid", "$.schema_ref", schema_ref, value["schema_ref"])
-    old_protocol = {k: v for k, v in json.loads(argv[-1]).items() if k != "result_schema_ref"}
-    assert main(["--check-result", canonical_json(old_protocol)]) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "keys_match"
-    evaluation = value["formal_runs"][0]["evaluations"][0]
-    evaluation["metrics"] = {"extra": 0}
     draft.write_text(canonical_json(value), encoding="utf-8")
     assert main(argv[3:]) == 1
-    combined = json.loads(capsys.readouterr().out)
-    assert combined["path"] == "$.schema_ref"
-    assert combined["missing_metric_keys"] == ["effect"] and combined["unexpected_metric_keys"] == ["extra"]
-    evaluation["metrics"] = {"effect": None}
-    for supplied_schema in (schema_ref, None):
-        value["schema_ref"] = supplied_schema
-        value["additional_research_observation"] = {"unknown": None}
-        draft.write_text(canonical_json(value))
-        assert main(argv[3:]) == 0
-        assert json.loads(capsys.readouterr().out)["status"] == "keys_match"
+    retired = json.loads(capsys.readouterr().out)
+    assert retired["status"] == "declaration_invalid"
+    assert any(err["path"] == "schema_ref" for err in retired["errors"])
+    value.pop("schema_ref")
 
-    value["formal_runs"][0]["evaluations"] = []
+    value["runs"][0]["evaluations"] = []
     draft.write_text(canonical_json(value), encoding="utf-8")
     assert main(argv[3:]) == 0
     run_only = json.loads(capsys.readouterr().out)
     assert run_only["status"] == "no_completed_assessment"
-    assert run_only["missing_metric_keys"] == run_only["unexpected_metric_keys"] == []
+    assert run_only["errors"] == []
 
     outside = tmp_path / "outside.json"
     draft.rename(outside)
@@ -182,7 +180,7 @@ def test_prompt_contains_complete_frozen_contract_and_scope_checks(tmp_path, mon
     assert "legacy_implementation_bundle" not in limits
     binding = context["completion_binding"]
     assert "notes" in binding["result_document_fields"]
-    assert "metric_result_ref" in binding["formal_runs_evaluation_fields"]
+    assert "evaluation_attempt_ref" in binding["runs_evaluation_fields"]
     for carried in ("graph_ref", "question_ref", "target_spec_hash", "protocol_version_ref", "schema_ref"):
         assert carried in binding["system_carried_fields"]
     source = Path(prompt.split("Skill source: ", 1)[1].splitlines()[0])
@@ -229,7 +227,9 @@ def test_formatted_result_retains_original_asset_and_verifies_semantic_hash(tmp_
         assert manifest.result_document_hash != entry.content_hash
         assert finalizer.finalize(handle=handle, evidence=evidence) == accepted
         transition = runtime.owners.research_graph.query_target_frontier_commit_transition(handle.target_ref)
-        assert transition.canonical_terminal.metric_values == tuple(value["metrics"].values())
+        assert transition.canonical_terminal.metric_values == tuple(
+            value["runs"][0]["evaluations"][0]["metrics"].values()
+        )
     finally:
         runtime.close()
 
@@ -252,9 +252,7 @@ def test_unmeasured_result_survives_owner_commit_and_bundle_projection(tmp_path,
     try:
         result_path = workspace / "outputs/result.json"
         value = json.loads(result_path.read_text())
-        value["metrics"]["metric:effect"] = None
-        value["formal_runs"][0]["evaluations"][0]["metrics"] = value["metrics"]
-        value["result_disposition"] = "denied"
+        value["runs"][0]["evaluations"][0]["metrics"]["metric:effect"] = None
         original = (json.dumps(value, indent=2) + "\n").encode()
         result_path.write_bytes(original)
         finalizer = TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
@@ -264,12 +262,11 @@ def test_unmeasured_result_survives_owner_commit_and_bundle_projection(tmp_path,
         accepted = finalizer.finalize(handle=handle, evidence=evidence)
         assert accepted.status == "completed", accepted
         manifest = memory.query(accepted.manifest_ref)
-        assert manifest.result_document.metrics["metric:effect"] is None
+        assert manifest.result_document.as_dict()["runs"][0]["evaluations"][0]["metrics"]["metric:effect"] is None
         transition = runtime.owners.research_graph.query_target_frontier_commit_transition(handle.target_ref)
         assert transition.canonical_terminal.metric_values == (None,)
         commit = next(item for item in runtime.owners.research_graph.query_target_commits(authority.graph_ref)
                       if item.commit_ref == accepted.target_commit_ref)
-        assert commit.result_disposition == "denied"
         from meta_research.target_commit_evidence import target_commit_metric_result, target_commit_evidence_document
         assert target_commit_metric_result(commit)["metrics"]["metric:effect"] is None
         assert target_commit_evidence_document(commit)["result_content"]["metrics"]["metric:effect"] is None
@@ -322,28 +319,28 @@ def test_check_result_enforces_retained_product_attribution_and_exempts_declared
 
     # Unattributed data + analysis products fail --check-result with exit 1.
     doc = {
-        "baseline_forward_contract": {
-            "method_key": "test/product-attribution",
-            "method_version": "1",
-            "method_contract": {"scope": "unit-test"},
+        "notes": "Product attribution check.",
+        "baseline": {
+            "key": "test/product-attribution",
+            "version": "1",
+            "description": "unit-test",
         },
-        "variant_recipe": {"variant": "primary"},
-        "formal_runs": [{
+        "runs": [{
             "run_key": "r1",
             "status": "executed",
-            "evaluations": [{"attempt_key": "a1", "status": "executed", "metrics": {}, "summary": "Checked."}],
+            "variant": {"variant": "primary"},
+            "evaluations": [{"status": "executed", "metrics": {}, "summary": "Checked."}],
         }],
     }
     draft.write_text(canonical_json(doc), encoding="utf-8")
     assert main(["--check-result", protocol]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "declaration_invalid"
-    assert out["code"] == "target_root_commit_domain_invalid"
-    assert out["path"] == "$.formal_runs"
+    assert any(err["code"] == "input.invalid" and err["path"] == "runs" for err in out["errors"])
 
     # Attributing derived.csv to Run and declaring reading-notes.md as Target-level analysis passes exit 0.
-    doc["formal_runs"][0]["artifact_paths"] = ["outputs/data/derived.csv"]
-    doc["retained_artifacts"] = [{"relative_path": "outputs/analysis/reading-notes.md", "role": "analysis"}]
+    doc["runs"][0]["artifact_paths"] = ["outputs/data/derived.csv"]
+    doc["retained_artifacts"] = [{"path": "outputs/analysis/reading-notes.md", "role": "analysis"}]
     draft.write_text(canonical_json(doc), encoding="utf-8")
     assert main(["--check-result", protocol]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "keys_match"
@@ -352,20 +349,20 @@ def test_check_result_enforces_retained_product_attribution_and_exempts_declared
 def test_preflight_malformed_json_nested_impl_attribution_missing_impl_nondir_and_ckpt_role(tmp_path):
     from meta_research.target_execution_contract import validate_target_result_draft_core
 
-    valid_forward = {
-        "method_key": "test/preflight-p1",
-        "method_version": "1",
-        "method_contract": {"scope": "unit-test"},
+    valid_baseline = {
+        "key": "test/preflight-p1",
+        "version": "1",
+        "description": "unit-test",
     }
 
     # P1 #8: Malformed status: [] and integer artifact_paths never raise TypeError; valid siblings still checked.
     ws_malformed = tmp_path / "ws-malformed"
     (ws_malformed / "implementation").mkdir(parents=True)
     malformed_doc = {
-        "baseline_forward_contract": valid_forward,
-        "variant_recipe": {"v": 1},
-        "formal_runs": [
-            {"run_key": "bad-status", "status": [], "evaluations": [{"attempt_key": "e0", "status": [], "evaluation_attempt_ref": "ea:1"}]},
+        "notes": "Malformed sibling check.",
+        "baseline": valid_baseline,
+        "runs": [
+            {"run_key": "bad-status", "status": [], "evaluations": [{"status": [], "evaluation_attempt_ref": "ea:1"}]},
             {"run_key": "bad-producer", "status": "executed", "artifact_paths": 123, "checkpoint_paths": 456, "evaluations": []},
             {
                 "run_key": "consumer",
@@ -378,19 +375,21 @@ def test_preflight_malformed_json_nested_impl_attribution_missing_impl_nondir_an
     res_malformed = validate_target_result_draft_core(
         malformed_doc, workspace_root=ws_malformed, check_metrics_against_protocol=True
     )
-    codes_malformed = {issue.code for issue in res_malformed.issues}
-    assert "target_formal_local_input_ownership_invalid" in codes_malformed
+    assert any(
+        issue.code == "reference.invalid" and "local_inputs" in (issue.path or "")
+        for issue in res_malformed.issues
+    )
 
     # P1 #9: ["implementation", "implementation/v1"] collapses to {"implementation"}, allowing omitted sibling.
     ws_nested = tmp_path / "ws-nested"
     (ws_nested / "implementation" / "v1").mkdir(parents=True)
     (ws_nested / "implementation" / "v1" / "run.py").write_text("print(1)\n", encoding="utf-8")
     nested_doc = {
-        "baseline_forward_contract": valid_forward,
-        "variant_recipe": {"v": 1},
-        "formal_runs": [
-            {"run_key": "run-a", "implementation_paths": ["implementation", "implementation/v1"], "evaluations": []},
-            {"run_key": "run-b", "evaluations": []},
+        "notes": "Nested implementation paths.",
+        "baseline": valid_baseline,
+        "runs": [
+            {"run_key": "run-a", "status": "executed", "implementation_paths": ["implementation", "implementation/v1"], "evaluations": []},
+            {"run_key": "run-b", "status": "executed", "evaluations": []},
         ],
     }
     res_nested = validate_target_result_draft_core(
@@ -398,68 +397,42 @@ def test_preflight_malformed_json_nested_impl_attribution_missing_impl_nondir_an
     )
     assert res_nested.issues == ()
 
-    # P1 #10 Bug 1: Unattributed active run (even run-only) and per-run forward without per-run recipe are rejected.
-    unattr_doc = {"formal_runs": [{"run_key": "r-unattr", "evaluations": []}]}
-    res_unattr = validate_target_result_draft_core(
-        unattr_doc, workspace_root=ws_nested, check_metrics_against_protocol=True
-    )
-    assert any(issue.code == "target_formal_variant_declaration_invalid" for issue in res_unattr.issues)
-
-    # Top-level variant_recipe must NOT apply when per-run baseline_forward_contract is supplied.
-    partial_override_doc = {
-        "baseline_forward_contract": valid_forward,
-        "variant_recipe": {"v": "top"},
-        "formal_runs": [
-            {"run_key": "r-override", "baseline_forward_contract": valid_forward, "evaluations": []},
-        ],
-    }
-    res_partial = validate_target_result_draft_core(
-        partial_override_doc, workspace_root=ws_nested, check_metrics_against_protocol=True
-    )
-    assert any(issue.code == "target_formal_variant_declaration_invalid" for issue in res_partial.issues)
-
-    # P1 #10 Bug 2: Missing default implementation/ or regular file at implementation fails with target_root_artifact_missing.
+    # P1 #10: In r9, absent implementation/ is allowed as no-implementation, while non-dir ancestor reports clean issue.
     ws_missing_impl = tmp_path / "ws-missing-impl"
     ws_missing_impl.mkdir()
     valid_min_doc = {
-        "baseline_forward_contract": valid_forward,
-        "variant_recipe": {"v": 1},
-        "formal_runs": [{"run_key": "r1", "evaluations": []}],
+        "notes": "No-implementation run.",
+        "baseline": valid_baseline,
+        "runs": [{"run_key": "r1", "status": "executed", "evaluations": []}],
     }
     res_missing = validate_target_result_draft_core(
         valid_min_doc, workspace_root=ws_missing_impl, check_metrics_against_protocol=True
     )
-    assert any(issue.code == "target_root_artifact_missing" and issue.value == "implementation" for issue in res_missing.issues)
+    assert res_missing.issues == ()
+    assert res_missing.implementation_effective == "no-implementation"
 
-    (ws_missing_impl / "implementation").write_text("not a dir\n", encoding="utf-8")
-    res_file_impl = validate_target_result_draft_core(
-        valid_min_doc, workspace_root=ws_missing_impl, check_metrics_against_protocol=True
-    )
-    assert any(issue.code == "target_root_artifact_missing" and issue.value == "implementation" for issue in res_file_impl.issues)
-
-    # P1 #10 Bug 3: Non-directory ancestor on implementation_paths or retained_artifacts reports clean issue.
+    # Non-directory ancestor on implementation_paths or retained_artifacts reports clean issue.
     ws_nondir = tmp_path / "ws-nondir"
     (ws_nondir / "implementation").mkdir(parents=True)
     (ws_nondir / "outputs" / "analysis").mkdir(parents=True)
     (ws_nondir / "implementation" / "file.py").write_text("x = 1\n", encoding="utf-8")
     (ws_nondir / "outputs" / "analysis" / "note.md").write_text("hi\n", encoding="utf-8")
     nondir_doc = {
-        "baseline_forward_contract": valid_forward,
-        "variant_recipe": {"v": 1},
-        "formal_runs": [
-            {"run_key": "r1", "implementation_paths": ["implementation/file.py/sub"], "evaluations": []},
+        "notes": "Non-directory ancestor check.",
+        "baseline": valid_baseline,
+        "runs": [
+            {"run_key": "r1", "status": "executed", "implementation_paths": ["implementation/file.py/sub"], "evaluations": []},
         ],
         "retained_artifacts": [
-            {"relative_path": "outputs/analysis/note.md/sub", "role": "analysis"},
+            {"path": "outputs/analysis/note.md/sub", "role": "analysis"},
         ],
     }
     res_nondir = validate_target_result_draft_core(
         nondir_doc, workspace_root=ws_nondir, check_metrics_against_protocol=True
     )
-    nondir_issues = [i for i in res_nondir.issues if i.code == "target_root_artifact_type_unsupported"]
-    assert {i.value for i in nondir_issues} == {"implementation/file.py/sub", "outputs/analysis/note.md/sub"}
-    assert any("implementation/file.py" in i.detail for i in nondir_issues)
-    assert any("outputs/analysis/note.md" in i.detail for i in nondir_issues)
+    nondir_issues = [i for i in res_nondir.issues if i.code == "input.invalid" and "not a directory" in (i.message or "")]
+    assert any("implementation/file.py" in (i.message or "") for i in nondir_issues)
+    assert any("outputs/analysis/note.md" in (i.message or "") for i in nondir_issues)
 
     # P1 #11: Checkpoint child under outputs/checkpoints/ keeps role="checkpoint" despite parent retained as analysis,
     # while exact-child override to analysis is still rejected.
@@ -468,14 +441,15 @@ def test_preflight_malformed_json_nested_impl_attribution_missing_impl_nondir_an
     (ws_ckpt / "outputs" / "checkpoints" / "group").mkdir(parents=True)
     (ws_ckpt / "outputs" / "checkpoints" / "group" / "model.pt").write_bytes(b"weights")
     ckpt_parent_override_doc = {
-        "baseline_forward_contract": valid_forward,
-        "variant_recipe": {"v": 1},
+        "notes": "Checkpoint role check.",
+        "baseline": valid_baseline,
         "retained_artifacts": [
-            {"relative_path": "outputs/checkpoints/group", "role": "analysis"},
+            {"path": "outputs/checkpoints/group", "role": "analysis"},
         ],
-        "formal_runs": [
+        "runs": [
             {
                 "run_key": "r1",
+                "status": "executed",
                 "checkpoint_paths": ["outputs/checkpoints/group/model.pt"],
                 "evaluations": [],
             }
@@ -489,13 +463,13 @@ def test_preflight_malformed_json_nested_impl_attribution_missing_impl_nondir_an
     ckpt_exact_override_doc = {
         **ckpt_parent_override_doc,
         "retained_artifacts": [
-            {"relative_path": "outputs/checkpoints/group/model.pt", "role": "analysis"},
+            {"path": "outputs/checkpoints/group/model.pt", "role": "analysis"},
         ],
     }
     res_ckpt_bad = validate_target_result_draft_core(
         ckpt_exact_override_doc, workspace_root=ws_ckpt, check_metrics_against_protocol=True
     )
     assert any(
-        i.code == "target_root_commit_domain_invalid" and i.path == "$.formal_runs[0].checkpoint_paths"
+        i.code == "input.invalid" and i.path == "runs[0].checkpoint_paths"
         for i in res_ckpt_bad.issues
     )

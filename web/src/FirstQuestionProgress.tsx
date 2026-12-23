@@ -464,9 +464,9 @@ export function FirstQuestionProgress({ creation, pending, enabled }: {
             {deepfetch.literature_snapshot.fulltext_count} 篇有全文
           </b>
         </div>
-        {deepfetch.literature_snapshot.limitations.length ? (
+        {(deepfetch.literature_snapshot.limitations ?? []).length ? (
           <div className="first-question-deepfetch-limitations">
-            {deepfetch.literature_snapshot.limitations.map((limit) => <p key={limit}>{limit}</p>)}
+            {(deepfetch.literature_snapshot.limitations ?? []).map((limit) => <p key={limit}>{limit}</p>)}
           </div>
         ) : null}
         {generation && historicalDeepFetchEvents.length ? (

@@ -71,7 +71,7 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
                 {"ref": facts[0]["variant_run"]["variant_ref"]},
             ).scalar_one()
         assert baseline == committed_baseline
-        selected = _accepted(call, "research_graph.baselines.read", baseline_ref=baseline, relation="runs")
+        selected = _accepted(call, "research_graph.baselines.read", baseline_ref=baseline, section="runs")
         runs = selected["result"]["reusable_entities"]
         run = runs["items"][0]
         assert run["reader"]["operation_id"] == "research_graph.formal_results.read"
@@ -89,7 +89,7 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
         shutil.rmtree(local_implementation)
         content = _accepted(call, reader["operation_id"], **reader["arguments"])
         assert content["kind"] == "directory"
-        assert any(entry["path"] == "train.py" for entry in content["entries"])
+        assert any(entry["path"] == "train.py" for entry in content["items"])
         file_content = _accepted(call, reader["operation_id"], **reader["arguments"], entry_path="train.py")
         assert file_content["text"] == "print('train')\n"
 
@@ -105,8 +105,9 @@ def test_baseline_run_reader_exposes_readable_implementation_snapshot(tmp_path):
 
 def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
     def select_both(document):
-        document["formal_runs"].append({
-            "run_key": "combined", "implementation_paths": ["implementation/v1", "implementation/v2"],
+        document["runs"].append({
+            "run_key": "combined", "status": "executed", "summary": "Combined v1 and v2",
+            "implementation_paths": ["implementation/v1", "implementation/v2"],
             "checkpoint_paths": [], "evaluations": [],
         })
 
@@ -123,8 +124,8 @@ def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
         call = _channel(runtime, quest)
         discovered = _accepted(call, "research_graph.baselines.page", query="combined")
         baseline = discovered["items"][0]["baseline_ref"]
-        selected = _accepted(call, "research_graph.baselines.read", baseline_ref=baseline, relation="runs")
-        runs = {item["summary"]: item for item in selected["result"]["reusable_entities"]["items"]}
+        selected = _accepted(call, "research_graph.baselines.read", baseline_ref=baseline, section="runs")
+        runs = {item["run_key"]: item for item in selected["result"]["reusable_entities"]["items"]}
         assert set(runs) == {"first", "second", "combined"}
         entries = {entry.declared_relative_path: entry for entry in manifest.entries if entry.role == "implementation"}
         expected = {
@@ -142,9 +143,9 @@ def test_each_run_exposes_only_its_selected_implementation_snapshots(tmp_path):
             revisions[key] = lineage["variant_run"]["implementation_revision_ref"]
             assert (lineage["evaluation_attempt"] is not None) is (key == "second")
             for item in implementations:
+                assert "content_hash" not in item
                 content = _accepted(call, item["reader"]["operation_id"], **item["reader"]["arguments"])
-                assert content["content_hash"] == item["content_hash"]
-                assert any(entry["path"] == "calculate.py" for entry in content["entries"])
+                assert any(entry["path"] == "calculate.py" for entry in content["items"])
                 file_content = _accepted(call, item["reader"]["operation_id"], **item["reader"]["arguments"], entry_path="calculate.py")
                 assert file_content["text"]
         assert len(set(revisions.values())) == 3

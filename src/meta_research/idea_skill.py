@@ -4,6 +4,7 @@ from meta_research.sealed_provider_operations import (
     ProviderOperationUnavailable as IdeaSkillUnavailable,
     ProviderTransportLimits,
     _fsync_directory,
+    inspect_stage_delivered_scope,
     operation_transport_limits as _operation_transport_limits,
     hard_ceiling_checkpoint as _provider_hard_ceiling_checkpoint,
     _provider_hard_ceiling_error,
@@ -70,6 +71,13 @@ from typing import Callable, Protocol, cast
 
 from meta_research.system_prompt import read_output_language
 from meta_research.runtime_binding_compatibility import idea_bindings_compatible
+from meta_research.delivery_scope import (
+    PENDING_DELIVERED_SCOPE_FILENAME,
+    build_delivered_scope_snapshot,
+    render_continuation_scope_prompt,
+    render_initial_scope_prompt,
+    strip_scope_lines,
+)
 from meta_research.runtime_conditions import (
     compose_runtime_prompt, render_runtime_conditions, split_runtime_prompt, selected_stage_model,
     resume_runtime_conditions,
@@ -624,11 +632,6 @@ def _decode_canonical_json_object(
             if not isinstance(decoded, dict):
                 raise _fail(
                     f"expected JSON object root, got {type(decoded).__name__}"
-                )
-            if canonical_json(decoded) != value:
-                raise _fail(
-                    "non-canonical JSON object string (keys must be sorted with compact "
-                    "',' and ':' separators and no surrounding whitespace)"
                 )
         except IdeaSkillUnavailable:
             raise
@@ -1461,8 +1464,10 @@ class CodexIdeaSkillAdapter:
         directory = self._workspace / "provider-operations" / canonical_hash({"job_ref": job_ref}) / operation_name
         if (directory / "invocation.json").exists():
             return prompt, cut.binding
-        prior, _ = self._prior_native_inputs(native_session_ref, run_ref=run_ref,
+        prior, ordered = self._prior_native_inputs(native_session_ref, run_ref=run_ref,
             root_session_ref=root_session_ref, exclude_directory=directory)
+        if ordered:
+            prior = tuple(reversed(prior))
         if native_session_ref is not None:
             try:
                 prior += native_human_input_history(self._workspace, native_session_ref, exclude_directory=directory)
@@ -1489,9 +1494,12 @@ class CodexIdeaSkillAdapter:
                     delivered_goal = req_material.get("quest_goal_revision") if isinstance(req_material, dict) else None
                     if delivered_goal is None and isinstance(view, dict):
                         sections = view.get("sections")
-                        rc = sections.get("research_context") if isinstance(sections, dict) else None
-                        if isinstance(rc, dict):
-                            delivered_goal = rc.get("quest_goal_revision")
+                        if isinstance(sections, dict):
+                            delivered_goal = sections.get("quest_goal_revision")
+                            if delivered_goal is None:
+                                rc = sections.get("research_context")
+                                if isinstance(rc, dict):
+                                    delivered_goal = rc.get("quest_goal_revision")
                     direction_goal = cut.direction_cut.get("goal")
                     goal_matches = (
                         isinstance(delivered_goal, dict)
@@ -1516,12 +1524,17 @@ class CodexIdeaSkillAdapter:
                         )
                     )
                     conditions_match = (
-                        cut_conditions is None
-                        or cut_conditions == {}
+                        cut_conditions in (None, {}, [])
                         or cut_conditions == delivered_conditions
                     )
                     if goal_matches and conditions_match:
                         effective_include_direction = False
+                    elif goal_matches and not conditions_match:
+                        effective_include_direction = False
+                        prompt = prompt + "\ncurrent_conditions=" + canonical_json({
+                            "goal_revision_ref": delivered_goal.get("goal_revision_ref"),
+                            "conditions": cut_conditions,
+                        })
                     break
         return prompt + guidance_prompt(cut, resident=resident, include_body=include_body,
                                         include_direction=effective_include_direction, previous_prompts=prior), cut.binding
@@ -2278,23 +2291,22 @@ class CodexIdeaSkillAdapter:
         )
         primary_prompt = (
             stage_position_prompt(request, "idea") + stage_replacement_prompt(request) + STAGE_CONTEXT_DELIVERY_GUIDANCE +
-            "你是 Idea 主 Agent。完成独立审阅与修订后，只在最终答复中返回 {\"outcome\": ...}，"
-            "其中 outcome 是完整 IdeaSet 或 NoViableCandidate（outcome.kind 写结果种类，"
-            "outcome.payload 写其余字段；仍有值得 Plan 推进的候选时交回 IdeaSet，均不可行时交回 NoViableCandidate）。"
+            "你是 Idea 主 Agent。完成独立审阅与修订后，只在最终答复中返回单层平铺 JSON 对象："
+            "{kind, candidates, recommendation, no_viable, notes}。"
+            "当 kind=\"IdeaSet\" 时填写非空 candidates 数组（每项 {key, direction, rationale, unknowns, evidence_refs}）、"
+            "可选 recommendation（字符串或 null）与 no_viable=null；"
+            "当 kind=\"NoViableCandidate\" 时填写 candidates=null、recommendation=null 与 "
+            "no_viable={summary, considered:[{approach, why_unviable}], overturn_conditions, evidence_refs}。"
             "不得创建 Question、Plan、Run、receipt、selected Idea 或 StageCommit；需要检索材料时按需通过 "
-            "RG 六入口（research_graph.questions.page / question_history.read / question_relations.read / "
-            "baselines.page / datasets.page / environments.page / literature.page 与 human_interaction.read）、"
-            "research_memory.stage_context.read / research_memory.research_notes.read / "
-            "research_memory.creation_basis.read / research_memory.assets.page / research_memory.content.read 读取，"
-            "并在 evidence_boundary.accepted_evidence_refs 中仅引用本 Quest 的精确 asset_version_... refs（合计最多100，其余来源写入 supported/inferred 正文）。"
+            "research_graph.* / research_memory.* / human_interaction.read 读取，"
+            "并在 evidence_refs 中仅引用本 Quest 已接受的精确引用（合计最多100，可为空数组 []）。"
             f"{lineage}{provider_correction}\n"
             f"stage_request_ref={request.stage_request_ref}\n"
             f"question_ref={request.question_ref}\n"
             f"context_pack_ref={request.context_pack_ref}\n"
-            f"context_pack_hash={request.context_pack_hash}\n"
             + goal_guidance + "\n"
             f"accepted_question={canonical_json(request.accepted_question_content)}\n"
-            f"provider_context_view={stage_context_json('idea', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, extra_required_material=({'creation_understanding': request.creation_understanding} if request.creation_understanding is not None else None), rg_overview=request.rg_overview)}"
+            f"provider_context_view={stage_context_json('idea', request.context_pack, context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash, rg_overview=request.rg_overview)}"
         ) if request.native_session_ref is None else (
             stage_position_prompt(request, "idea") +
             "继续当前原生会话的 Idea 工作。处理本次反馈，交回完整候选。\n"
@@ -2332,9 +2344,12 @@ class CodexIdeaSkillAdapter:
         # Child/tool trace is diagnostic provenance, not part of the Idea
         # artifact contract.  A sealed, structurally valid draft must remain
         # usable even when the Harness omits or reshapes collaboration events.
-        outcome = primary_output.get("outcome")
-        if (not isinstance(outcome, dict) or set(outcome) != {"kind", "payload"}
-                or not isinstance(outcome["payload"], dict) or "kind" in outcome["payload"]):
+        if (
+            not isinstance(primary_output, dict)
+            or _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
+            or set(primary_output) != {"kind", "candidates", "recommendation", "no_viable", "notes"}
+            or primary_output.get("kind") not in {"IdeaSet", "NoViableCandidate"}
+        ):
             is_decode_failure = (
                 isinstance(primary_output, dict)
                 and _CODEX_TRANSPORT_DECODE_FAILURE_KEY in primary_output
@@ -2345,19 +2360,19 @@ class CodexIdeaSkillAdapter:
                 native_session_ref=primary_session,
                 failure_code="idea_primary_result_contract_invalid",
                 detail_code="codex_outcome_invalid",
-                detail_path=None if is_decode_failure else "$.outcome",
+                detail_path=None if is_decode_failure else "$",
                 diagnostic=(
                     None
                     if is_decode_failure
-                    else "$.outcome must be {\"kind\": \"IdeaSet\" | \"NoViableCandidate\", \"payload\": {...}} without nested 'kind' in payload."
+                    else "Result must be a flat object with exact keys {kind, candidates, recommendation, no_viable, notes}."
                 ),
                 rejected_candidate=primary_output,
             )
-        payload = dict(outcome["payload"])
-        payload.setdefault("question_ref", request.question_ref)
-        payload.setdefault("context_pack_ref", request.context_pack_ref)
+        draft_payload = dict(primary_output)
+        draft_payload["question_ref"] = request.question_ref
+        draft_payload["context_pack_ref"] = request.context_pack_ref
         return IdeaSkillDraft(
-            draft={"kind": outcome["kind"], **payload},
+            draft=draft_payload,
             primary_session_ref=primary_session,
             adapter_kind="codex_cli",
         )
@@ -2779,8 +2794,7 @@ class CodexIdeaSkillAdapter:
                             "operation_name": phase, "attempt_ref": attempt_ref})[:64]
                         if expected != unit_ref:
                             continue
-                    elif not (unit_kind.endswith("_" + phase)
-                              or phase == "autonomous-resume" and unit_kind == "reasoning_review"):
+                    elif not unit_kind.endswith("_" + phase):
                         continue
                     matches.append(index)
                 if len(matches) == 1:
@@ -2788,20 +2802,75 @@ class CodexIdeaSkillAdapter:
             return tuple(text for _, text in sorted(ranked)), True
         return tuple(text for _, _, text in inputs), False
 
+    def _turn_conditions_and_scope(
+        self,
+        runner,
+        run_ref,
+        workspace_binding,
+        *,
+        native_session_ref=None,
+        exclude_directory=None,
+        extra_runtime_conditions=None,
+    ) -> tuple[str, dict[str, object] | None]:
+        time_conditions = (
+            getattr(runner, "runtime_conditions", None)
+            or extra_runtime_conditions
+            or render_runtime_conditions(self._workspace, run_ref=run_ref)
+        )
+        if native_session_ref is not None:
+            prior, ordered = self._prior_native_inputs(
+                native_session_ref,
+                run_ref=run_ref,
+                root_session_ref=workspace_binding.location.root_session_ref if workspace_binding else None,
+                exclude_directory=exclude_directory,
+            )
+            time_conditions = resume_runtime_conditions(
+                time_conditions,
+                tuple(
+                    cleaned
+                    for text in prior
+                    if (cleaned := strip_scope_lines(split_runtime_prompt(text)[0]))
+                ),
+                ordered=ordered,
+            )
+        scope_text = ""
+        delivered_scope: dict[str, object] | None = None
+        if workspace_binding is not None and workspace_binding.location.cycle_ref and self._workspaces is not None:
+            current_scope = self._workspaces.current_delivery_scope(workspace_binding.location)
+            if native_session_ref is None:
+                scope_text = render_initial_scope_prompt(current_scope, is_cycle=True)
+                delivered_scope = build_delivered_scope_snapshot(
+                    current_scope, sequence=1, acknowledged_dirty_invocations=()
+                )
+            else:
+                _, key = self._transport_key()
+                baseline_scope, is_dirty, dirty_invocations, next_seq = inspect_stage_delivered_scope(
+                    self._workspace,
+                    native_session_ref,
+                    key=key,
+                    exclude_directory=exclude_directory,
+                )
+                scope_text = render_continuation_scope_prompt(
+                    current_scope, baseline_scope=baseline_scope, dirty=is_dirty
+                )
+                delivered_scope = build_delivered_scope_snapshot(
+                    current_scope,
+                    sequence=next_seq,
+                    acknowledged_dirty_invocations=dirty_invocations,
+                )
+        combined = "\n".join(part for part in (time_conditions, scope_text) if part)
+        return combined, delivered_scope
+
     def _turn_conditions(self, runner, run_ref, workspace_binding, *, native_session_ref=None,
                          exclude_directory=None, extra_runtime_conditions=None):
-        conditions = (getattr(runner, "runtime_conditions", None)
-                      or extra_runtime_conditions
-                      or render_runtime_conditions(self._workspace, run_ref=run_ref))
-        if workspace_binding is not None and workspace_binding.location.cycle_ref and self._workspaces is not None:
-            conditions += self._workspaces.native_directory_prompt(workspace_binding.location)
-        if native_session_ref is not None:
-            prior, ordered = self._prior_native_inputs(native_session_ref, run_ref=run_ref,
-                root_session_ref=workspace_binding.location.root_session_ref if workspace_binding else None,
-                exclude_directory=exclude_directory)
-            conditions = resume_runtime_conditions(conditions,
-                tuple(value for text in prior if (value := split_runtime_prompt(text)[0])), ordered=ordered)
-        return conditions
+        return self._turn_conditions_and_scope(
+            runner,
+            run_ref,
+            workspace_binding,
+            native_session_ref=native_session_ref,
+            exclude_directory=exclude_directory,
+            extra_runtime_conditions=extra_runtime_conditions,
+        )[0]
 
     def _invoke(
         self,
@@ -2825,6 +2894,7 @@ class CodexIdeaSkillAdapter:
         execution_access_mode: str | None = None,
         execution_write_root: Path | None = None,
         extra_runtime_conditions: str | None = None,
+        include_external_mcp: bool = True,
     ) -> tuple[dict[str, object], str | None, str]:
         entry_path: RootCapabilityEntryPath = (
             "resume" if native_session_ref is not None else "initial"
@@ -2881,7 +2951,11 @@ class CodexIdeaSkillAdapter:
         )
         with ExitStack() as external_channels:
             external_mcp_access = None
-            if self._external_mcp is not None and execution_access_mode != "provided_only":
+            if (
+                include_external_mcp
+                and self._external_mcp is not None
+                and execution_access_mode != "provided_only"
+            ):
                 directory = self._workspace / "provider-operations" / canonical_hash({"job_ref": job_ref}) / operation_name
                 binding = None
                 legacy = False
@@ -3035,6 +3109,7 @@ class CodexIdeaSkillAdapter:
         runner = self._runner if invocation_runner is None else invocation_runner
         directory.mkdir(parents=True, exist_ok=True)
         invocation_path = directory / "invocation.json"
+        delivered_scope: dict[str, object] | None = None
         if invocation_path.exists():
             try:
                 persisted_prompt = _read_spool_text(
@@ -3075,11 +3150,15 @@ class CodexIdeaSkillAdapter:
             prompt = persisted_prompt
         else:
             model_ref = selected_stage_model(self._workspace, self._root_agent_kind, run_ref=run_ref, default=self._model_ref)
-            prompt = compose_runtime_prompt(
-                prompt, self._turn_conditions(invocation_runner, run_ref, workspace_binding,
-                    native_session_ref=native_session_ref, exclude_directory=directory,
-                    extra_runtime_conditions=extra_runtime_conditions)
+            turn_conditions, delivered_scope = self._turn_conditions_and_scope(
+                invocation_runner,
+                run_ref,
+                workspace_binding,
+                native_session_ref=native_session_ref,
+                exclude_directory=directory,
+                extra_runtime_conditions=extra_runtime_conditions,
             )
+            prompt = compose_runtime_prompt(prompt, turn_conditions)
         _validate_provider_inputs(prompt, schema, transport_limits=transport_limits)
         capability_profile = root_capability_profile(self._root_agent_kind, model_ref)
         entry_path: RootCapabilityEntryPath = (
@@ -3128,6 +3207,11 @@ class CodexIdeaSkillAdapter:
         if not invocation_path.exists() and any(directory.iterdir()):
             raise IdeaSkillUnavailable("codex_operation_spool_invalid")
         created = _write_exclusive(invocation_path, invocation_json)
+        if created and delivered_scope is not None:
+            _write_durable(
+                directory / PENDING_DELIVERED_SCOPE_FILENAME,
+                canonical_json(delivered_scope),
+            )
         if created and operation_input is not None:
             _ensure_durable_text(directory / "business-input.json", canonical_json(operation_input))
         if not created:
@@ -3231,6 +3315,7 @@ class CodexIdeaSkillAdapter:
             decoded=result[0],
             native_session_ref=result[1],
             transport_limits=transport_limits,
+            delivered_scope=delivered_scope,
         )
         if not isinstance(diagnostics_for_projection, dict):
             raise IdeaSkillUnavailable("codex_operation_spool_invalid")
@@ -3890,99 +3975,75 @@ def _idea_skill_instructions(*, binding_identity_root: str | None = None) -> str
 
 def _outcome_schema(question_ref: str = "", context_pack_ref: str = "") -> dict[str, object]:
     del question_ref, context_pack_ref
-    evidence = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "accepted_evidence_refs": {"type": "array", "items": {"type": "string"}},
-            "supported": {"type": "string", "minLength": 1},
-            "inferred": {"type": "string", "minLength": 1},
-            "unknown": {"type": "string", "minLength": 1},
-        },
-        "required": ["accepted_evidence_refs", "supported", "inferred", "unknown"],
-    }
     candidate = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "candidate_key": {"type": "string", "minLength": 1},
+            "key": {"type": "string", "minLength": 1},
             "direction": {"type": "string", "minLength": 1},
             "rationale": {"type": "string", "minLength": 1},
-            "evidence_boundary": evidence,
+            "unknowns": {"type": "string"},
+            "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
         },
-        "required": ["candidate_key", "direction", "rationale", "evidence_boundary"],
+        "required": ["key", "direction", "rationale", "unknowns", "evidence_refs"],
     }
-    base = {
-        "notes": {"type": "string"},
+    no_viable = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "summary": {"type": "string", "minLength": 1},
+            "considered": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "approach": {"type": "string", "minLength": 1},
+                        "why_unviable": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["approach", "why_unviable"],
+                },
+            },
+            "overturn_conditions": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "minLength": 1},
+            },
+            "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        },
+        "required": ["summary", "considered", "overturn_conditions", "evidence_refs"],
     }
     return {
-        "anyOf": [
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "kind": {"const": "IdeaSet"},
-                    **base,
-                    "candidates": {"type": "array", "minItems": 1, "items": candidate},
-                    "recommendation": {
-                        "anyOf": [
-                            {"type": "null"},
-                            {"type": "string", "minLength": 1},
-                        ]
-                    },
-                },
-                "required": ["kind", "candidates", "recommendation", "notes"],
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"type": "string", "enum": ["IdeaSet", "NoViableCandidate"]},
+            "candidates": {
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "array", "minItems": 1, "items": candidate},
+                ]
             },
-            {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "kind": {"const": "NoViableCandidate"},
-                    **base,
-                    "exploration_scope": {"type": "string", "minLength": 1},
-                    "candidate_families_considered": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "properties": {
-                                "family": {"type": "string", "minLength": 1},
-                                "why_not_viable": {"type": "string", "minLength": 1},
-                                "evidence_refs": {"type": "array", "items": {"type": "string"}},
-                            },
-                            "required": ["family", "why_not_viable", "evidence_refs"],
-                        },
-                    },
-                    "evidence_boundary": evidence,
-                    "overturn_conditions": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                    "why_plan_cannot_proceed": {"type": "string", "minLength": 1},
-                },
-                "required": ["kind", "exploration_scope", "candidate_families_considered", "evidence_boundary", "overturn_conditions", "why_plan_cannot_proceed", "notes"],
+            "recommendation": {
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "string", "minLength": 1},
+                ]
             },
-        ]
+            "no_viable": {
+                "anyOf": [
+                    {"type": "null"},
+                    no_viable,
+                ]
+            },
+            "notes": {"type": "string"},
+        },
+        "required": ["kind", "candidates", "recommendation", "no_viable", "notes"],
     }
 
 
 def _outcome_envelope_schema(
     question_ref: str, context_pack_ref: str
 ) -> dict[str, object]:
-    # Both variants begin with the same decision field even when the provider
-    # sorts property names. Route-specific fields follow that decision.
-    tagged = []
-    for variant in _outcome_schema(question_ref, context_pack_ref)["anyOf"]:
-        fields = dict(variant["properties"])
-        kind = fields.pop("kind")
-        payload = {**variant, "properties": fields,
-                   "required": [key for key in variant["required"] if key != "kind"]}
-        tagged.append({"type": "object", "additionalProperties": False,
-                       "properties": {"kind": kind, "payload": payload},
-                       "required": ["kind", "payload"]})
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "outcome": {"anyOf": tagged},
-        },
-        "required": ["outcome"],
-    }
+    return _outcome_schema(question_ref, context_pack_ref)

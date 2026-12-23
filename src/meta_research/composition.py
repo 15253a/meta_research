@@ -682,6 +682,7 @@ def build_production_runtime(
         object_store=data_root.objects,
         execution_verifier=attempt_receipts,
         stage_request_verifier=stage_request_receipts,
+        content_views_root=data_root.content_views,
     )
     manual_question_confirmations = create_manual_question_confirmation_verifier(
         database
@@ -790,6 +791,7 @@ def build_production_runtime(
         manual_confirmation_verifier=manual_question_confirmations,
         human_response_verifier=human_response_verifier,
         stage_request_verifier=stage_request_receipts,
+        content_views_root=data_root.content_views,
     )
     research_graph.bind_literature_source_reader(research_memory)
     target_run_memory = SQLiteTargetRunMemoryAuthority(
@@ -876,6 +878,7 @@ def build_production_runtime(
         acquisition_provider=acquisition_provider,
         runtime_protection=runtime_protection,
     )
+    target_run_graph.bind_human_collaboration(human_collaboration)
     owners = OwnerInterfaces(
         research_graph=research_graph,
         advancement_engine=advancement_engine,
@@ -1124,6 +1127,7 @@ def build_production_runtime(
         owners.research_memory,
         owners.research_graph,
         plan_skill_provider,
+        owners.human_collaboration,
     )
     reasoning_stage = ReasoningStageWorker(
         feed,

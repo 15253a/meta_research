@@ -36,28 +36,29 @@ def _r8_exact_raw_bytes_normal_finalization(tmp_path: Path):
     """
     def mutate(doc: dict[str, object]) -> None:
         doc["notes"] = "Normal finalization raw-precision fixture (5 evaluations)."
-        doc["summary"] = "Reproduced baselines and window-5 ablation."
-        doc["formal_runs"] = [
+        doc["runs"] = [
             {
                 "run_key": "fold0-official-baselines",
+                "status": "executed",
+                "summary": "Official baseline runs reproduced.",
                 "implementation_paths": ["implementation/v1"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run1.txt", "outputs/data/run2.txt"],
                 "evaluations": [
                     {
-                        "attempt_key": "deeplift-avg-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.334},
                         "summary": "Official DeepLIFT baseline (AUR=0.3340).",
                         "verdict": "baseline_verified",
                     },
                     {
-                        "attempt_key": "ig-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.3294},
                         "summary": "Official IG baseline (AUR=0.3294).",
                         "verdict": "baseline_verified",
                     },
                     {
-                        "attempt_key": "gradshap-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.2902},
                         "summary": "Official GradSHAP baseline (AUR=0.2902).",
                         "verdict": "baseline_verified",
@@ -66,6 +67,8 @@ def _r8_exact_raw_bytes_normal_finalization(tmp_path: Path):
             },
             {
                 "run_key": "fold0-local-temporal-ablation",
+                "status": "executed",
+                "summary": "Reproduced baselines and window-5 ablation.",
                 "implementation_paths": ["implementation/v2"],
                 "local_inputs": [
                     {"producer_run_key": "fold0-official-baselines", "artifact_path": "outputs/data/run1.txt"}
@@ -74,19 +77,19 @@ def _r8_exact_raw_bytes_normal_finalization(tmp_path: Path):
                 "artifact_paths": ["outputs/data/run2.txt", "outputs/analysis/research-note.md"],
                 "evaluations": [
                     {
-                        "attempt_key": "deeplift-window5-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4998},
                         "summary": "Window-5 DeepLIFT ablation (AUR=0.4998).",
                         "verdict": "improved",
                     },
                     {
-                        "attempt_key": "gradshap-window5-fold0",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4819},
                         "summary": "Window-5 GradSHAP ablation (AUR=0.4819).",
                         "verdict": "improved",
                     },
                     {
-                        "attempt_key": "high-precision-check",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.12345678901234568},
                         "summary": "High-precision decimal preservation check.",
                         "verdict": "verified",
@@ -138,11 +141,11 @@ def test_f7_target_display_summary_preserves_exact_four_decimal_and_int64_string
     """Normal finalization preserves trailing zeros (`0.3340`), long decimals, int64, and native JSON arrays."""
     # Direct raw-JSON token fidelity check for int64 & structured numeric arrays/objects
     raw_doc = (
-        '{"formal_runs":[{"run_key":"r1","evaluations":[{"attempt_key":"a1",'
+        '{"runs":[{"run_key":"r1","status":"executed","summary":"ok","evaluations":[{"status":"executed",'
         '"metrics":{"AUR":0.3340,"long_dec":0.12345678901234567890,'
         '"exact_seed":14748774831839608929,"interval":[1, 2.5],"nested":{"lo":0.1000,"hi":0.2500}}}]}]}'
     )
-    raw_tokens = _extract_raw_result_metric_tokens(raw_doc)[("r1", "a1")]
+    raw_tokens = _extract_raw_result_metric_tokens(raw_doc)[("r1", "eval_0")]
     canonical_metrics = '{"AUR":0.334,"long_dec":0.12345678901234568,"exact_seed":14748774831839608929,"interval":[1,2.5],"nested":{"hi":0.25,"lo":0.1}}'
     pairs = {
         p["key"]: p["value_text"]

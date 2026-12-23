@@ -31,10 +31,13 @@ def test_declared_work_cannot_claim_unassigned_data_from_its_directory(tmp_path)
         document = json.loads(result_path.read_text())
         checkpoints = [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                        if artifact.role == "checkpoint"]
-        document["formal_runs"] = [{
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [{
             "run_key": "declared-work",
+            "status": "executed",
+            "summary": "declared work",
             "checkpoint_paths": checkpoints,
-            "evaluations": [{"attempt_key": "assessment", "metrics": document["metrics"],
+            "evaluations": [{"status": "executed", "metrics": metrics,
                              "artifact_paths": []}],
         }]
         result_path.write_text(canonical_json(document))
@@ -70,13 +73,11 @@ def test_failed_independent_work_keeps_separate_same_byte_productions(tmp_path):
         document = json.loads(result_path.read_text())
         checkpoints = [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                        if artifact.role == "checkpoint"]
-        document["metrics"] = {}
-        document["result_disposition"] = "uncertain"
-        document["formal_runs"] = [
-            {"run_key": "cohort-a", "status": "failed", "artifact_paths": [paths[0]],
-             "checkpoint_paths": checkpoints, "evaluations": []},
-            {"run_key": "cohort-b", "status": "failed", "artifact_paths": [paths[1]],
-             "checkpoint_paths": [], "evaluations": []},
+        document["runs"] = [
+            {"run_key": "cohort-a", "status": "failed", "summary": "cohort a failed",
+             "artifact_paths": [paths[0]], "checkpoint_paths": checkpoints, "evaluations": []},
+            {"run_key": "cohort-b", "status": "failed", "summary": "cohort b failed",
+             "artifact_paths": [paths[1]], "checkpoint_paths": [], "evaluations": []},
         ]
         result_path.write_text(canonical_json(document))
 
@@ -182,7 +183,7 @@ def test_explicit_mixed_report_container_remains_exact_assessment_content(tmp_pa
         )))
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_text())
-        document["formal_runs"][0]["evaluations"][0]["artifact_paths"] = [relative]
+        document["runs"][0]["evaluations"][0]["artifact_paths"] = [relative]
         result_path.write_text(canonical_json(document))
 
         accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
@@ -260,7 +261,7 @@ def test_target_note_only_directory_cannot_be_an_assessment_report(tmp_path, mon
         )))
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_text())
-        document["formal_runs"][0]["evaluations"][0]["artifact_paths"] = [relative]
+        document["runs"][0]["evaluations"][0]["artifact_paths"] = [relative]
         result_path.write_text(canonical_json(document))
 
         result, manifest = _accept(runtime, lifecycle, memory, handle, evidence)

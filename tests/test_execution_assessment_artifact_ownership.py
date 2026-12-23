@@ -24,14 +24,13 @@ def _prepare(workspace, evidence):
         *(TargetCompletionArtifact(role=role, relative_path=path) for role, path in paths))))
     result = workspace / 'outputs/result.json'
     document = json.loads(result.read_text())
-    document['formal_runs'] = [{'run_key': 'observed',
+    metrics = document['runs'][0]['evaluations'][0]['metrics']
+    document['runs'] = [{'run_key': 'observed', 'status': 'executed', 'summary': 'observed',
         'checkpoint_paths': [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                              if artifact.role == 'checkpoint'],
         'artifact_paths': ['logs/train.log', 'outputs/observations.json'],
-        'evaluations': [{'attempt_key': 'assessed', 'metrics': document['metrics'],
+        'evaluations': [{'status': 'executed', 'metrics': metrics,
             'artifact_paths': ['logs/evaluate.log', 'outputs/evaluation-report.md']}]}]
-    # Each attempt owns its metrics. The Target summary need not copy them.
-    document['metrics'] = {}
     result.write_text(canonical_json(document))
     return evidence
 
@@ -67,7 +66,7 @@ def test_unbound_subject_artifact_rolls_back_graph_facts(tmp_path):
         evidence = _prepare(workspace, evidence)
         result = workspace / 'outputs/result.json'
         document = json.loads(result.read_text())
-        document['formal_runs'][0]['artifact_paths'].append('not-published.log')
+        document['runs'][0]['artifact_paths'].append('not-published.log')
         result.write_text(canonical_json(document))
         rejection, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         assert rejection.issuer == 'research_graph'
@@ -112,19 +111,28 @@ def test_explicit_assessment_collections_keep_target_notes_separate(tmp_path, gr
             *(TargetCompletionArtifact(role=role, relative_path=path) for role, path in paths))))
         result_path = workspace / 'outputs/result.json'
         document = json.loads(result_path.read_text())
-        document['formal_runs'] = [{'run_key': 'primary',
+        metrics = document['runs'][0]['evaluations'][0]['metrics']
+        document['runs'] = [{'run_key': 'primary', 'status': 'executed', 'summary': 'primary',
             'checkpoint_paths': [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                                  if artifact.role == 'checkpoint'],
             'artifact_paths': [run_log, 'outputs/analysis/raw'],
-            'evaluations': [{'attempt_key': 'primary', 'metrics': document['metrics'],
+            'evaluations': [{'status': 'executed', 'metrics': metrics,
                 'artifact_paths': [evaluation_log, 'outputs/analysis/evaluation']}]}]
         result_path.write_text(canonical_json(document))
         accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         graph = runtime.owners.research_graph
         facts = graph.query_target_formal_results(handle.target_ref)
         by_path = {entry.declared_relative_path: entry.binding.version_ref for entry in manifest.entries}
-        assert {asset['version_ref'] for asset in facts[0]['run_artifacts']} == {
-            by_path[run_log], by_path['outputs/analysis/raw']}
+        assert {
+            asset['version_ref']
+            for asset in facts[0]['run_artifacts']
+            if asset['role'] != 'implementation_asset'
+        } == {by_path[run_log], by_path['outputs/analysis/raw']}
+        assert {
+            asset['version_ref']
+            for asset in facts[0]['run_artifacts']
+            if asset['role'] == 'implementation_asset'
+        } == {by_path['implementation']}
         assert {asset['version_ref'] for asset in facts[0]['evaluation_artifacts']} == {
             by_path[evaluation_log], by_path['outputs/analysis/evaluation'], by_path['outputs/result.json']}
         assert by_path['outputs/analysis/research-note.md'] and by_path['logs/target.log']
@@ -142,19 +150,21 @@ def test_multiple_producers_keep_unassigned_logs_in_manifest_until_explicitly_as
         document = json.loads(document_path.read_text())
         checkpoints = [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                        if artifact.role == 'checkpoint']
+        metrics = document['runs'][0]['evaluations'][0]['metrics']
         runs, paths = [], []
         for key in ('a', 'b'):
             run_log, eval_log = f'logs/train-{key}.log', f'logs/eval-{key}.log'
             for path in (run_log, eval_log):
                 (workspace / path).write_text('Actual ' + path)
                 paths.append(path)
-            run = {'run_key': key, 'checkpoint_paths': checkpoints, 'evaluations': [
-                {'attempt_key': key, 'metrics': document['metrics']}]}
+            run = {'run_key': key, 'status': 'executed', 'summary': f'run {key}',
+                   'checkpoint_paths': checkpoints, 'evaluations': [
+                {'status': 'executed', 'metrics': metrics}]}
             if explicit_paths:
                 run['artifact_paths'] = [run_log]
                 run['evaluations'][0]['artifact_paths'] = [eval_log]
             runs.append(run)
-        document['formal_runs'] = runs
+        document['runs'] = runs
         document_path.write_text(canonical_json(document))
         evidence = _replace_completion_evidence(workspace, evidence, handoff=replace(_completion_handoff(workspace, evidence), artifacts=(
             *_completion_handoff(workspace, evidence).artifacts,
@@ -164,8 +174,16 @@ def test_multiple_producers_keep_unassigned_logs_in_manifest_until_explicitly_as
         by_path = {entry.declared_relative_path: entry.binding.version_ref for entry in manifest.entries}
         assert all(path in by_path for path in paths)
         for index, key in enumerate(('a', 'b')):
-            assert {asset['version_ref'] for asset in facts[index]['run_artifacts']} == (
-                {by_path[f'logs/train-{key}.log']} if explicit_paths else set())
+            assert {
+                asset['version_ref']
+                for asset in facts[index]['run_artifacts']
+                if asset['role'] != 'implementation_asset'
+            } == ({by_path[f'logs/train-{key}.log']} if explicit_paths else set())
+            assert {
+                asset['version_ref']
+                for asset in facts[index]['run_artifacts']
+                if asset['role'] == 'implementation_asset'
+            } == {by_path['implementation']}
             expected = {by_path['outputs/result.json']}
             if explicit_paths:
                 expected.add(by_path[f'logs/eval-{key}.log'])
@@ -181,9 +199,7 @@ def test_actual_failures_keep_run_attempt_and_artifacts_without_metrics(tmp_path
         evidence = _prepare(workspace, evidence)
         result = workspace / 'outputs/result.json'
         document = json.loads(result.read_text())
-        document['metrics'] = {}
-        document['result_disposition'] = 'uncertain'
-        run = document['formal_runs'][0]
+        run = document['runs'][0]
         run['status'] = run_status
         if assessed:
             run['evaluations'][0]['status'] = 'failed'

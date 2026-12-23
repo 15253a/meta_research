@@ -22,6 +22,7 @@ from test_reasoning_skill_adapter import (
     _fake_codex,
     _request,
     _stage_output,
+    _wire_stage_output,
 )
 from test_harness_full_conformance import _FullConformanceAdapter, _full_request
 from test_public_plan_stage import (
@@ -161,7 +162,7 @@ def test_missing_currentness_usage_trace_is_diagnostic_only(
     tmp_path: Path,
 ) -> None:
     runner = _SequenceRunner(
-        [_stage_output()],
+        [_wire_stage_output()],
         observed_operation_ids=REASONING_ROOT_SEMANTIC_OPERATION_IDS[1:],
     )
     authority = _FullConformanceAuthority()
@@ -176,7 +177,9 @@ def test_missing_currentness_usage_trace_is_diagnostic_only(
 
     draft = adapter.generate_draft(request)
 
-    assert draft.draft == _stage_output()
+    expected = _stage_output()
+    assert draft.draft["scientific_outcome"]["essence"] == expected["scientific_outcome"]["essence"]
+    assert draft.draft["next_cycle_proposal"]["cycle_focus"] == expected["next_cycle_proposal"]["cycle_focus"]
     assert len(runner.calls) == 1
     assert len(authority.revoked) == 1
 
@@ -185,7 +188,7 @@ def test_reasoning_observation_order_is_not_an_admission_gate(
     tmp_path: Path,
 ) -> None:
     runner = _SequenceRunner(
-        [_stage_output()],
+        [_wire_stage_output()],
         observed_operation_ids=(
             REASONING_ROOT_SEMANTIC_OPERATION_IDS[0],
             REASONING_ROOT_SEMANTIC_OPERATION_IDS[2],
@@ -204,7 +207,9 @@ def test_reasoning_observation_order_is_not_an_admission_gate(
 
     draft = adapter.generate_draft(request)
 
-    assert draft.draft == _stage_output()
+    expected = _stage_output()
+    assert draft.draft["scientific_outcome"]["essence"] == expected["scientific_outcome"]["essence"]
+    assert draft.draft["next_cycle_proposal"]["cycle_focus"] == expected["next_cycle_proposal"]["cycle_focus"]
     assert len(runner.calls) == 1
     assert len(authority.revoked) == 1
 
@@ -246,7 +251,7 @@ def test_real_harness_authority_issues_only_current_reasoning_operations(
             )
         )
 
-        provider_runner = _SequenceRunner([_stage_output()])
+        provider_runner = _SequenceRunner([_wire_stage_output()])
         adapter_root = tmp_path / "real-adapter"
         adapter_root.mkdir()
         adapter = CodexReasoningSkillAdapter(
@@ -329,7 +334,9 @@ def test_real_harness_authority_issues_only_current_reasoning_operations(
             _request(), run_ref=run.run_ref, attempt_ref=run.attempt_ref,
             root_session_ref=run.root_session_ref, fence_ref=run.fence_ref,
             runtime_binding=binding))
-        assert draft.draft == _stage_output()
+        expected = _stage_output()
+        assert draft.draft["scientific_outcome"]["essence"] == expected["scientific_outcome"]["essence"]
+        assert draft.draft["next_cycle_proposal"]["cycle_focus"] == expected["next_cycle_proposal"]["cycle_focus"]
         assert len(provider_runner.calls) == 1
 
         with pytest.raises(

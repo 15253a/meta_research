@@ -76,11 +76,10 @@ from meta_research.quest_drafting import (
 def _question_content() -> dict[str, object]:
     return {
         "title": "结构冻结与结果复现",
-        "unknown_statement": "结构变化是否改变复现结果？",
-        "answer_shape": "比较结果并说明不确定性。",
-        "applicability_scope": "冻结输入与协议。",
-        "background_context": "",
-        "requirements_constraints": "",
+        "objective": "结构变化是否改变复现结果？",
+        "completion_criteria": "比较结果并说明不确定性。",
+        "background": "",
+        "scope_and_constraints": "冻结输入与协议。",
     }
 
 
@@ -120,24 +119,29 @@ def _plan_document() -> dict[str, object]:
         "question_ref": "question:bundle-1",
         "idea_set_ref": "idea-set:bundle-1",
         "context_pack_ref": "plan-context:bundle-1",
-        "answer_contract": {"answer_contract_hash": "a" * 64},
-        "evidence_reuse_set": [],
-        "coverage": [],
-        "gap_set": ["gap:structure"],
-        "experiment_briefs": [
+        "rationale": "Compare frozen structure strategy.",
+        "obligations": [
             {
-                "experiment_key": "experiment:structure",
-                "gap_obligation_keys": ["gap:structure"],
-                "goal": "比较冻结结构对结果复现的影响。",
-                "characteristics": "在冻结输入上比较结构策略。",
-                "boundary_constraints": "固定数据、协议和预算。",
-                "semantic_delta": "只改变结构冻结策略。",
-                "contributing_idea_refs": ["idea:structure"],
+                "key": "gap:structure",
+                "statement": "比较冻结结构对结果复现的影响。",
+                "minimum_support": "冻结输入上的对照结果。",
+                "status": "gap",
+                "evidence_uses": [],
+                "gap_reason": "尚无冻结结构对照结果。",
             }
         ],
-        "idea_trace": [],
-        "bundle_disposition": "experiments_required",
-        "source_bindings": {"accepted": True},
+        "work_briefs": [
+            {
+                "key": "experiment:structure",
+                "obligation_keys": ["gap:structure"],
+                "goal": "比较冻结结构对结果复现的影响。",
+                "design_and_constraints": "在冻结输入上比较结构策略。固定数据、协议和预算。只改变结构冻结策略。",
+                "idea_refs": ["idea:structure"],
+            }
+        ],
+        "gap_set": ["gap:structure"],
+        "bundle_disposition": "work_required",
+        "selected_evidence_bindings": [],
     }
 
 
@@ -148,7 +152,7 @@ def test_bundle_successor_request_carries_owner_rejection_feedback() -> None:
         "formal_plan_ref": "formal-plan:bundle-1",
         "plan_document": plan,
         "plan_document_hash": canonical_hash(plan),
-        "answer_contract_hash": "a" * 64,
+        "answer_contract_hash": None,
     }
     context = {
         "schema_ref": "meta-research/bundle-context-pack/v1",
@@ -785,7 +789,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
         "formal_plan_ref": "formal-plan:bundle-1",
         "plan_document": plan,
         "plan_document_hash": canonical_hash(plan),
-        "answer_contract_hash": "a" * 64,
+        "answer_contract_hash": None,
     }
     context = {
         "schema_ref": "meta-research/bundle-context-pack/v1",
@@ -985,10 +989,18 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     primary_argv, primary_prompt, primary_schema = runner.calls[0]
     dispatch_argv, dispatch_prompt, dispatch_schema = runner.calls[1]
     batch_argv, batch_prompt, batch_schema = runner.calls[2]
-    serialized_checkpoint = canonical_json(request.inbox_checkpoint)
+    serialized_checkpoint = canonical_json(
+        {
+            k: request.inbox_checkpoint[k]
+            for k in ("checkpoint_ref", "checkpoint_revision", "cursor", "generation", "closed")
+            if k in request.inbox_checkpoint
+        }
+    )
     assert primary_argv[:2] == [str(tmp_path / "codex"), "exec"]
     assert CODEX_ROOT_REASONING_PRESET_CONFIG in primary_argv
     assert f"inbox_checkpoint={serialized_checkpoint}" in primary_prompt
+    assert request.inbox_checkpoint["checkpoint_hash"] not in primary_prompt
+    assert request.inbox_checkpoint["batch_hash"] not in primary_prompt
     role_source = Path(next(line.removeprefix("Role skill source: ")
         for line in primary_prompt.splitlines() if line.startswith("Role skill source: ")))
     contract = (role_source.parent / "references" / "contract.md").read_text(encoding="utf-8")
@@ -997,68 +1009,40 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert "Bundle" in contract
     assert contract not in primary_prompt
     assert "installed_experiment_provider_catalog=" not in primary_prompt
-    assert "Provider transport envelope" in primary_prompt
-    assert "Provider transport encoding" in primary_prompt
     assert set(primary_schema) == {
         "type",
         "additionalProperties",
         "properties",
         "required",
     }
-    assert primary_schema["required"] == ["provider_output"]
-    provider_output_schema = primary_schema["properties"]["provider_output"]
-    assert len(provider_output_schema["anyOf"]) == 2
-    target_plan_branch = next(
-        branch
-        for branch in provider_output_schema["anyOf"]
-        if "target_plan" in branch["properties"]
-    )
-    replan_branch = next(
-        branch
-        for branch in provider_output_schema["anyOf"]
-        if "replan_required" in branch["properties"]
-    )
-    assert target_plan_branch["additionalProperties"] is False
-    assert target_plan_branch["required"] == ["target_plan"]
-    assert replan_branch["additionalProperties"] is False
-    assert replan_branch["required"] == ["replan_required"]
-    assert "target_plan" not in replan_branch["properties"]
-    assert "replan_required" not in target_plan_branch["properties"]
-    target_plan_schema = target_plan_branch["properties"]["target_plan"]
-    assert "targets" not in target_plan_schema["properties"]
-    assert "strategy_complete" not in target_plan_schema["properties"]
-    target_schema = target_plan_schema["properties"]["initial_strategy_update"][
-        "properties"
-    ]["candidates"]["items"]
-    assert "target_type" not in target_schema["properties"]
-    assert "risk_class" in target_schema["required"]
-    assert "candidate" in target_schema["properties"]
-    assert "measurement_contract" in target_schema["required"]
-    measurement_schema = target_schema["properties"]["measurement_contract"]
-    assert measurement_schema["additionalProperties"] is False
-    protocol_schema = measurement_schema["properties"]["protocol_version"]
-    assert protocol_schema["additionalProperties"] is False
-    assert protocol_schema["required"] == [
-        "evaluation_data",
-        "split",
-        "preprocessing",
-        "required_metrics",
-        "optional_metrics",
-        "internal_part_keys",
-        "aggregation",
-        "preregistered_stop_rules",
+    assert primary_schema["additionalProperties"] is False
+    assert primary_schema["required"] == [
+        "action",
+        "targets",
+        "brief_reports",
+        "notes",
+        "escalation",
     ]
-    assert protocol_schema["properties"]["required_metrics"]["items"][
-        "additionalProperties"
-    ] is False
-    candidate_core = target_schema["properties"]["candidate"]["properties"]
-    assert not {
-        "title",
-        "hypothesis",
-        "variant_parameter",
-        "sample_count",
-        "target_type",
-    } & set(candidate_core)
+    assert primary_schema["properties"]["action"]["enum"] == [
+        "propose_targets",
+        "close_bundle",
+    ]
+    targets_branches = primary_schema["properties"]["targets"]["anyOf"]
+    assert targets_branches[1] == {"type": "null"}
+    assert targets_branches[0]["minItems"] == 1
+    target_schema = targets_branches[0]["items"]
+    assert target_schema["additionalProperties"] is False
+    assert set(target_schema["required"]) == {
+        "label",
+        "brief_keys",
+        "depends_on",
+        "input_refs",
+        "reference_baseline_refs",
+        "risk_class",
+        "evaluation_protocol",
+        "guidance",
+    }
+    assert "target_type" not in target_schema["properties"]
     assert "execution" not in target_schema["properties"]
     assert "semantic_inputs" not in target_schema["properties"]
     assert "required_metrics" in contract
@@ -1066,6 +1050,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert dispatch.native_session_ref == result.primary_session_ref
     assert dispatch_argv[-3:] == ["resume", "codex-bundle-primary:1", "-"]
     assert f"inbox_checkpoint={serialized_checkpoint}" in dispatch_prompt
+    assert request.inbox_checkpoint["checkpoint_hash"] not in dispatch_prompt
     assert "durable frontier" in dispatch_prompt
     selected_target_schema = dispatch_schema["properties"]["selected_target_refs"]
     assert selected_target_schema["type"] == "array"
@@ -1075,18 +1060,24 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert batch.native_session_ref == result.primary_session_ref
     assert batch_argv[-3:] == ["resume", "codex-bundle-primary:1", "-"]
     assert canonical_json(
-        {"inbox_checkpoint": request.inbox_checkpoint}
+        {
+            "inbox_checkpoint": {
+                k: request.inbox_checkpoint[k]
+                for k in ("checkpoint_ref", "checkpoint_revision", "cursor", "generation", "closed")
+                if k in request.inbox_checkpoint
+            }
+        }
     )[1:-1] in batch_prompt
+    assert request.inbox_checkpoint["checkpoint_hash"] not in batch_prompt
     assert "Target" in contract
     assert "measurement_contract" in contract
     assert contract not in batch_prompt
     assert "installed_experiment_provider_catalog" not in batch_prompt
-    assert "targets" not in batch_schema["properties"]
-    strategy_branches = batch_schema["properties"]["strategy_update"]["anyOf"]
-    assert strategy_branches[1] == {"type": "null"}
-    assert strategy_branches[0]["properties"]["candidates"]["minItems"] == 0
-    batch_candidate_schema = strategy_branches[0]["properties"]["candidates"]["items"]
-    assert "measurement_contract" in batch_candidate_schema["required"]
+    assert batch_schema == primary_schema
+    batch_targets_branches = batch_schema["properties"]["targets"]["anyOf"]
+    assert batch_targets_branches[1] == {"type": "null"}
+    assert batch_targets_branches[0]["minItems"] == 1
+    assert "risk_class" in batch_targets_branches[0]["items"]["required"]
     oversized_target = {
         **batch_request.current_targets[0],
         "prompt_padding": "x" * BUNDLE_TARGET_BATCH_PROMPT_MAX_BYTES,
@@ -1385,18 +1376,47 @@ def test_domain_validator_preserves_legal_nested_empty_object() -> None:
 
 
 @pytest.mark.parametrize(
-    ("provider_wire_mode", "encoded_document"),
+    ("case_id", "bad_output", "expected_detail_code"),
     [
-        ("strict", '{"alpha":1e999}'),
-        ("strict", '{"alpha":-1e999}'),
-        ("envelope_only", None),
-        ("raw", None),
+        (
+            "empty-targets",
+            {
+                "action": "propose_targets",
+                "targets": [],
+                "brief_reports": None,
+                "notes": "empty",
+                "escalation": None,
+            },
+            "target_plan_targets_empty",
+        ),
+        (
+            "unknown-action",
+            {
+                "action": "unknown_action",
+                "targets": None,
+                "brief_reports": None,
+                "notes": "bad",
+                "escalation": None,
+            },
+            "codex_bundle_primary_invalid",
+        ),
+        (
+            "legacy-envelope",
+            {"provider_output": {"unexpected": True}},
+            "codex_bundle_primary_invalid",
+        ),
+        (
+            "unexpected-root",
+            {"unexpected_root_key": 1},
+            "codex_bundle_primary_invalid",
+        ),
     ],
 )
 def test_invalid_provider_transport_is_terminal_and_never_replayed(
     tmp_path: Path,
-    provider_wire_mode: str,
-    encoded_document: str | None,
+    case_id: str,
+    bad_output: dict[str, object],
+    expected_detail_code: str,
 ) -> None:
     plan = _plan_document()
     context = {
@@ -1412,20 +1432,11 @@ def test_invalid_provider_transport_is_terminal_and_never_replayed(
         },
     }
     context_hash = canonical_hash(context)
-    target_plan = _target_plan(plan, context_hash)
-    if encoded_document is not None:
-        target_plan["initial_strategy_update"]["candidates"][0][
-            "measurement_contract"
-        ]["evaluation_protocol_lineage"] = encoded_document
-    workspace = tmp_path / (
-        "bundle-transport-"
-        + provider_wire_mode
-        + ("-negative" if encoded_document and "-1e999" in encoded_document else "")
-    )
+    workspace = tmp_path / f"bundle-transport-{case_id}"
     executable = str(_fake_codex(tmp_path / "codex-bundle-transport"))
     runner = _SequenceRunner(
-        [{"target_plan": target_plan}],
-        provider_wire_mode=provider_wire_mode,
+        [bad_output],
+        provider_wire_mode="raw",
     )
     adapter = CodexBundleSkillAdapter(
         workspace,
@@ -1465,7 +1476,7 @@ def test_invalid_provider_transport_is_terminal_and_never_replayed(
         adapter.generate_draft(request)
     assert caught.value.recovery_checkpoint is not None
     assert caught.value.recovery_checkpoint["contract_failure_detail_code"] == (
-        "codex_bundle_primary_invalid"
+        expected_detail_code
     )
     assert len(runner.calls) == 1
 
@@ -1497,7 +1508,7 @@ def test_bundle_adapter_transports_a_legal_target_plan_larger_than_one_mib(
         "formal_plan_ref": "formal-plan:bundle-1",
         "plan_document": plan,
         "plan_document_hash": canonical_hash(plan),
-        "answer_contract_hash": "a" * 64,
+        "answer_contract_hash": None,
     }
     context = {
         "schema_ref": "meta-research/bundle-context-pack/v1",

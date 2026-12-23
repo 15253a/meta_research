@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import base64
 import codecs
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import functools
 import hashlib
 import io
@@ -10,6 +13,7 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +36,7 @@ from meta_research.owners.asset_lifecycle import (
     assert_scientific_asset_sources_usable,
     validate_asset_change,
 )
+from meta_research.owners.content_views import ContentViewCache, default_content_views_root
 from meta_research.owners.research_literature_content import LiteratureContentPageReader, store_body, validate_body
 from meta_research.deepfetch import DeepFetchRunRequest
 from meta_research.feed import DurableFeed
@@ -47,7 +52,6 @@ from meta_research.reasoning_contract import (
     AUTONOMOUS_QUESTION_PROPOSAL_SCHEMA_REF,
     REASONING_AUTONOMOUS_CHECKPOINT_SCHEMA_REF,
     REASONING_REVIEW_SCHEMA_REF,
-    SCIENTIFIC_OUTCOMES,
     ReasoningContractError,
     VerifiedReasoningCompletionLineage,
     autonomous_question_proposal_from_scope,
@@ -98,7 +102,12 @@ from meta_research.owners.agent_runtime import (
     DeepFetchRun,
 )
 from meta_research.owners.research_graph import AcceptedQuest, EvidenceReuseLeaf
-from meta_research.quest_drafting import QUESTION_FIELD_MAX_LENGTHS
+from meta_research.quest_drafting import (
+    QUESTION_FIELD_MAX_LENGTHS,
+    QUESTION_PLACEHOLDER_VALUES,
+    REQUIRED_QUESTION_FIELDS,
+    is_question_placeholder,
+)
 
 
 class ResearchGraphReferenceReader(AssetReferenceReader, Protocol):
@@ -184,6 +193,83 @@ MAX_PENDING_ASSET_INTAKES = 32
 MAX_PENDING_ASSET_REQUEST_BYTES = 256 * 1024 * 1024
 MAX_WRITING_CITATION_EXCERPT_CHARS = 1_000_000
 ASSET_HASH_CHUNK_BYTES = 1024 * 1024
+ASSET_PRIOR_DEDUPE_MAX_BYTES = 16 * 1024 * 1024
+_BATCH_ASSET_DIR_FSYNCS: ContextVar[set[Path] | None] = ContextVar(
+    "_rm_batch_asset_dir_fsyncs", default=None
+)
+
+
+def _fsync_directory(directory: Path) -> None:
+    directory_descriptor = os.open(
+        directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    )
+    try:
+        os.fsync(directory_descriptor)
+    finally:
+        os.close(directory_descriptor)
+
+
+_UNSYNCED_ASSET_DIR_LOCK = threading.Lock()
+_UNSYNCED_ASSET_DIR_GENERATIONS: dict[Path, int] = {}
+
+
+def _mark_asset_dir_unsynced(directory: Path) -> None:
+    with _UNSYNCED_ASSET_DIR_LOCK:
+        _UNSYNCED_ASSET_DIR_GENERATIONS[directory] = (
+            _UNSYNCED_ASSET_DIR_GENERATIONS.get(directory, 0) + 1
+        )
+
+
+def _flush_asset_dir_fsync(directory: Path) -> None:
+    with _UNSYNCED_ASSET_DIR_LOCK:
+        generation = _UNSYNCED_ASSET_DIR_GENERATIONS.get(directory)
+    _fsync_directory(directory)
+    if generation is not None:
+        with _UNSYNCED_ASSET_DIR_LOCK:
+            if _UNSYNCED_ASSET_DIR_GENERATIONS.get(directory) == generation:
+                _UNSYNCED_ASSET_DIR_GENERATIONS.pop(directory, None)
+
+
+def _record_or_fsync_directory(directory: Path) -> None:
+    batch = _BATCH_ASSET_DIR_FSYNCS.get()
+    if batch is not None:
+        batch.add(directory)
+    else:
+        _flush_asset_dir_fsync(directory)
+
+
+def _ensure_synced_if_pending(directory: Path) -> None:
+    with _UNSYNCED_ASSET_DIR_LOCK:
+        pending = directory in _UNSYNCED_ASSET_DIR_GENERATIONS
+    if pending:
+        _record_or_fsync_directory(directory)
+
+
+@contextmanager
+def _batched_asset_dir_fsyncs():
+    existing = _BATCH_ASSET_DIR_FSYNCS.get()
+    if existing is not None:
+        yield existing
+        return
+    pending: set[Path] = set()
+    token = _BATCH_ASSET_DIR_FSYNCS.set(pending)
+    body_failed = False
+    try:
+        yield pending
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        _BATCH_ASSET_DIR_FSYNCS.reset(token)
+        first_error: OSError | None = None
+        for directory in sorted(pending):
+            try:
+                _flush_asset_dir_fsync(directory)
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
+        if not body_failed and first_error is not None:
+            raise first_error
 ASSET_CUSTODY_RECEIPT_KIND = "asset_custody_handoff"
 ASSET_HOLD_PLACED_RECEIPT_KIND = "asset_hold_placed"
 ASSET_HOLD_RELEASED_RECEIPT_KIND = "asset_hold_released"
@@ -225,14 +311,7 @@ _WRITING_PATH_LOCATOR = re.compile(
     r"path:([^#]+)#(line|page):([1-9][0-9]{0,8})\Z"
 )
 QUESTION_FIELDS = tuple(QUESTION_FIELD_MAX_LENGTHS)
-REQUIRED_QUESTION_FIELDS = QUESTION_FIELDS[:4]
-_PSEUDO_QUESTION_VALUES = {
-    "unknown",
-    "not_applicable",
-    "not applicable",
-    "n/a",
-    "na",
-}
+_PSEUDO_QUESTION_VALUES = QUESTION_PLACEHOLDER_VALUES
 
 AssetSourceKind = Literal[
     "text",
@@ -431,6 +510,7 @@ class AssetExportDescription:
     byte_count: int
     directories: tuple[str, ...]
     entries: tuple[AssetExportEntry, ...]
+    linked_local_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -673,7 +753,7 @@ class AcceptedPlanDocument:
     content_ref: str
     payload_hash: str
     plan_document_hash: str
-    answer_contract_hash: str
+    answer_contract_hash: str | None
     reviewed_draft_hash: str
     review_hash: str
     plan_document: dict[str, object]
@@ -734,7 +814,6 @@ class AcceptedReasoningScientificCandidate:
     content_ref: str
     scientific_outcome_ref: str
     outcome_hash: str
-    scientific_disposition: str
     autonomous_scope_hash: str
     reviewed_draft_hash: str
     review_hash: str
@@ -749,23 +828,23 @@ class AcceptedReasoningScientificCandidate:
 
 @dataclass(frozen=True)
 class AcceptedAutonomousQuestionContent:
-    context_ref: str
-    reasoning_checkpoint_ref: str
-    reasoning_checkpoint_hash: str
+    context_ref: str | None
+    reasoning_checkpoint_ref: str | None
+    reasoning_checkpoint_hash: str | None
     source_scientific_outcome_ref: str
     source_stage_request_ref: str
     source_cycle_ref: str
     source_foreground_epoch: int
     source_quest_ref: str
     source_question_ref: str
-    source_candidate_content_ref: str
-    source_candidate_content_receipt: AcceptanceReceipt
-    source_scientific_domain_receipt: AcceptanceReceipt
+    source_candidate_content_ref: str | None
+    source_candidate_content_receipt: AcceptanceReceipt | None
+    source_scientific_domain_receipt: AcceptanceReceipt | None
     autonomous_scope_hash: str
-    autonomous_scope: dict[str, object]
-    literature_snapshot_ref: str
-    literature_snapshot_hash: str
-    literature_snapshot_receipt: AcceptanceReceipt
+    autonomous_scope: dict[str, object] | None
+    literature_snapshot_ref: str | None
+    literature_snapshot_hash: str | None
+    literature_snapshot_receipt: AcceptanceReceipt | None
     proposal_ref: str
     proposal_hash: str
     proposal: dict[str, object]
@@ -774,6 +853,7 @@ class AcceptedAutonomousQuestionContent:
     schema_ref: str
     question: dict[str, object]
     receipt: AcceptanceReceipt
+    acquisition_mode: str = "deepfetch"
 
 
 @dataclass(frozen=True)
@@ -1444,9 +1524,15 @@ class SQLiteResearchMemoryReceiptVerifier:
         object_store: Path,
         execution_verifier: AttemptExecutionReceiptVerifier | None = None,
         stage_request_verifier: StageRunRequestVerifier | None = None,
+        content_views_root: Path | None = None,
     ) -> None:
         self._database = database
         self._object_store = object_store
+        self._content_views = ContentViewCache(
+            content_views_root
+            if content_views_root is not None
+            else default_content_views_root(object_store)
+        )
         self._execution_verifier = execution_verifier
         self._stage_request_verifier = stage_request_verifier
         self._reasoning_scientific_decision_verifier = None
@@ -1477,10 +1563,10 @@ class SQLiteResearchMemoryReceiptVerifier:
         if integrity != "verified" or availability != "available":
             raise OwnerConflict("asset_custody_unavailable")
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None, source_ref=None):
         from meta_research.content_selection import ContentSelectionReader
         return ContentSelectionReader(self).read_page(
-            binding, path, entry_path=entry_path, offset=offset, limit=limit)
+            binding, path, entry_path=entry_path, offset=offset, limit=limit, source_ref=source_ref)
 
     def export_selection(self, binding, path, destination):
         from meta_research.content_selection import ContentSelectionReader
@@ -1517,6 +1603,16 @@ class SQLiteResearchMemoryReceiptVerifier:
             )
         if manifest["kind"] == "file" and len(manifest["entries"]) != 1:
             raise OwnerConflict("asset_manifest_invalid")
+        linked_local_path = next(
+            (
+                str(custody.source_locator)
+                for custody in custodies
+                if custody.custody_mode == "linked_local"
+                and isinstance(custody.source_locator, str)
+                and custody.source_locator.strip()
+            ),
+            None,
+        )
         description = AssetExportDescription(
             memory_ref=memory_ref,
             file_name=(
@@ -1537,6 +1633,7 @@ class SQLiteResearchMemoryReceiptVerifier:
                 )
                 for entry in manifest["entries"]
             ),
+            linked_local_path=linked_local_path,
         )
         return description, row, custodies, manifest
 
@@ -1624,7 +1721,9 @@ class SQLiteResearchMemoryReceiptVerifier:
         if "managed" not in {item.custody_mode for item in custodies}:
             raise OwnerConflict("asset_custody_unavailable")
         entries = manifest.get("entries")
-        if not isinstance(entries, list) or not entries:
+        if not isinstance(entries, list) or (
+            manifest.get("kind") != "directory" and not entries
+        ):
             raise OwnerConflict("asset_custody_unavailable")
         for entry in entries:
             verified = False
@@ -2326,7 +2425,12 @@ class SQLiteResearchMemoryReceiptVerifier:
             or canonical_hash(scientific) != row.outcome_hash
             or canonical_json(transition) != row.transition_json
             or canonical_hash(transition) != row.transition_hash
-            or outcome.get(row.transition_kind) != transition
+            or outcome.get(
+                "next_cycle_proposal"
+                if row.transition_kind == "next_cycle"
+                else "candidate_completion"
+            )
+            != transition
             or scientific.get("outcome_ref") != row.scientific_outcome_ref
             or scientific.get("cycle_ref") != row.cycle_ref
             or scientific.get("stage_run_request_ref") != row.request_ref):
@@ -2406,7 +2510,7 @@ class SQLiteResearchMemoryReceiptVerifier:
                 {"content_ref": content_ref, "submission_ref": submission_ref},
             ).first()
         if row is None or (
-            row.transition_kind != "candidate_completion"
+            row.transition_kind != "complete_quest"
             or row.transition_ref != transition_ref
         ):
             raise OwnerConflict("reasoning_completion_lineage_invalid")
@@ -2555,7 +2659,7 @@ class SQLiteResearchMemoryReceiptVerifier:
     def verify_autonomous_question_content_receipt(
         self,
         *,
-        reasoning_checkpoint_ref: str,
+        reasoning_checkpoint_ref: str | None = None,
         content_ref: str,
         content_hash: str,
         receipt: AcceptanceReceipt,
@@ -2580,6 +2684,34 @@ class SQLiteResearchMemoryReceiptVerifier:
                 ),
                 {"content_ref": content_ref},
             ).first()
+            if row is not None and getattr(row, "acquisition_mode", "deepfetch") == "direct":
+                if (
+                    (
+                        source_scientific_outcome_ref is not None
+                        and row.source_scientific_outcome_ref
+                        != source_scientific_outcome_ref
+                    )
+                    or row.question_hash != content_hash
+                    or row.receipt_ref != receipt.receipt_ref
+                    or row.receipt_hash != receipt.payload_hash
+                    or row.receipt_hash
+                    != _autonomous_question_content_receipt_hash(row)
+                ):
+                    raise OwnerConflict("autonomous_question_content_receipt_invalid")
+                _verify_autonomous_question_content_object(self._object_store, row)
+                try:
+                    proposal = decoded_object(row.proposal_json)
+                    question = decoded_object(row.question_json)
+                except (TypeError, ValueError) as error:
+                    raise OwnerConflict("autonomous_question_content_invalid") from error
+                if (
+                    canonical_json(proposal) != row.proposal_json
+                    or canonical_json(question) != row.question_json
+                    or row.proposal_hash != canonical_hash(proposal)
+                    or row.question_hash != canonical_hash(question)
+                ):
+                    raise OwnerConflict("autonomous_question_content_invalid")
+                return
             candidate = (
                 None
                 if row is None
@@ -3009,9 +3141,18 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         manual_confirmation_verifier: ManualQuestionConfirmationVerifier | None = None,
         human_response_verifier: HumanResponseVerifier | None = None,
         stage_request_verifier: StageRunRequestVerifier | None = None,
+        content_views_root: Path | None = None,
     ) -> None:
         self._database = database
         self._object_store = object_store
+        if content_views_root is not None:
+            self._content_views = ContentViewCache(content_views_root)
+            receipt_verifier._content_views = self._content_views
+        else:
+            self._content_views = getattr(receipt_verifier, "_content_views", None) or ContentViewCache(
+                default_content_views_root(object_store)
+            )
+            receipt_verifier._content_views = self._content_views
         self._feed = feed
         self._confirmation_verifier = confirmation_verifier
         self._quest_verifier = quest_verifier
@@ -3035,7 +3176,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         # durable processing row with a fresh lock.
         self._asset_handoff_lock = threading.RLock()
         from meta_research.owners.research_asset_content import AssetContentPageReader
-        self._asset_content_pages = AssetContentPageReader(object_store, receipt_verifier)
+        self._asset_content_pages = AssetContentPageReader(
+            object_store, receipt_verifier, content_views=self._content_views
+        )
         from meta_research.context_presentation import ExactContextPages
         self._json_content_pages = ExactContextPages()
         self._literature_content_pages = LiteratureContentPageReader(self._object_store)
@@ -3997,12 +4140,13 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             byte_count = 0
             if custody_mode == "managed":
                 if directory_source:
-                    source_directories, entries = _scan_directory_content(
-                        source,
-                        ignored_top_level=(".git",) if source_kind == "repository" else (),
-                        enforce_limits=False,
-                        store_file=self._store_asset_file,
-                    )
+                    with _batched_asset_dir_fsyncs():
+                        source_directories, entries = _scan_directory_content(
+                            source,
+                            ignored_top_level=(".git",) if source_kind == "repository" else (),
+                            enforce_limits=False,
+                            store_file=self._store_asset_file,
+                        )
                 else:
                     size = source.stat().st_size
                     digest, object_path = self._store_asset_file(source, size)
@@ -5026,9 +5170,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     def describe_selections(self, selections, *, current=False):
         return self._receipt_verifier.describe_selections(selections, current=current)
 
-    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None):
+    def read_selection_page(self, binding, path=None, *, entry_path=None, offset=0, limit=None, source_ref=None):
         page = self._receipt_verifier.read_selection_page(
-            binding, path, entry_path=entry_path, offset=offset, limit=limit)
+            binding, path, entry_path=entry_path, offset=offset, limit=limit, source_ref=source_ref)
         return {**page, "lifecycle": self.query_asset_status(binding.asset_ref, binding.version_ref)}
 
     def export_selection(self, binding, path, destination):
@@ -5119,8 +5263,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
             if integrity != "verified" or availability != "available":
                 raise OwnerConflict("asset_custody_unavailable")
-            for entry in manifest["entries"]:
-                self._store_asset_entry(row, custodies, manifest, entry)
+            with _batched_asset_dir_fsyncs():
+                for entry in manifest["entries"]:
+                    self._store_asset_entry(row, custodies, manifest, entry)
             _verify_managed_manifest(self._object_store, manifest)
         else:
             if (
@@ -5157,8 +5302,9 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         )
                     repair_status = "processing"
                     repair_custody_ref = existing_managed.custody_ref
-                for entry in manifest["entries"]:
-                    self._store_asset_entry(row, custodies, manifest, entry)
+                with _batched_asset_dir_fsyncs():
+                    for entry in manifest["entries"]:
+                        self._store_asset_entry(row, custodies, manifest, entry)
                 _verify_managed_manifest(self._object_store, manifest)
 
         with self._database.write() as connection:
@@ -6301,34 +6447,32 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     def _store_asset_object(self, object_hash: str, content: bytes) -> str:
         if hashlib.sha256(content).hexdigest() != object_hash:
             raise OwnerConflict("asset_object_hash_conflict")
-        directory = self._object_store / "assets" / object_hash[:2]
+        root = self._object_store.resolve()
+        directory = root / "assets" / object_hash[:2]
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination = directory / object_hash
         if destination.is_file():
             if not _file_matches(destination, len(content), object_hash):
                 return self._replace_asset_object(object_hash, content)
-        else:
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{object_hash}.", dir=directory
-            )
-            temporary = Path(temporary_name)
-            try:
-                with os.fdopen(descriptor, "wb") as output:
-                    output.write(content)
-                    output.flush()
-                    os.fsync(output.fileno())
-                temporary.chmod(0o600)
-                os.replace(temporary, destination)
-            finally:
-                temporary.unlink(missing_ok=True)
-        directory_descriptor = os.open(
-            directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            _ensure_synced_if_pending(directory)
+            return str(destination.relative_to(root))
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{object_hash}.", dir=directory
         )
+        temporary = Path(temporary_name)
         try:
-            os.fsync(directory_descriptor)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(content)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.chmod(0o400)
+            os.replace(temporary, destination)
+            _mark_asset_dir_unsynced(directory)
+            _record_object_fingerprint(destination, len(content), object_hash)
+            _record_or_fsync_directory(directory)
         finally:
-            os.close(directory_descriptor)
-        return str(destination.relative_to(self._object_store))
+            temporary.unlink(missing_ok=True)
+        return str(destination.relative_to(root))
 
     def _store_asset_entry(self, row, custodies, manifest, entry) -> None:
         for candidate in _asset_entry_sources(
@@ -6348,42 +6492,70 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
     ) -> tuple[str, str]:
         """Snapshot file bytes with bounded memory before publishing its hash."""
 
-        staging = self._object_store / "assets"
+        root = self._object_store.resolve()
+        staging = root / "assets"
         staging.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        # Prior dedupe (single-pass hash + size check, no before/after fstat TOCTOU shell):
+        # skip temp file writes and fsync when the managed object already exists.
+        prior_digest: str | None = None
+        if expected_hash is not None:
+            candidate_dest = staging / expected_hash[:2] / expected_hash
+            if candidate_dest.is_file() and _file_matches(candidate_dest, size, expected_hash):
+                digest = _sha256_exact_file(
+                    source,
+                    size,
+                    unavailable_code="asset_source_unavailable",
+                    mismatch_code="asset_source_changed_during_intake",
+                )
+                if digest != expected_hash:
+                    raise OwnerConflict("asset_source_changed_during_intake")
+                _ensure_synced_if_pending(candidate_dest.parent)
+                return digest, str(candidate_dest.relative_to(root))
+        elif size <= ASSET_PRIOR_DEDUPE_MAX_BYTES:
+            prior_digest = _sha256_exact_file(
+                source,
+                size,
+                unavailable_code="asset_source_unavailable",
+                mismatch_code="asset_source_changed_during_intake",
+            )
+            candidate_dest = staging / prior_digest[:2] / prior_digest
+            if candidate_dest.is_file() and _file_matches(candidate_dest, size, prior_digest):
+                _ensure_synced_if_pending(candidate_dest.parent)
+                return prior_digest, str(candidate_dest.relative_to(root))
+
         descriptor, temporary_name = tempfile.mkstemp(prefix=".intake-", dir=staging)
         temporary = Path(temporary_name)
         try:
             with os.fdopen(descriptor, "wb") as output:
                 digest = _copy_exact_file(
-                    source, output, size, expected_hash,
+                    source, output, size, expected_hash or prior_digest,
                     unavailable_code="asset_source_unavailable",
                     mismatch_code="asset_source_changed_during_intake",
                 )
                 output.flush()
                 os.fsync(output.fileno())
-            temporary.chmod(0o600)
+            temporary.chmod(0o400)
             directory = staging / digest[:2]
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             destination = directory / digest
             if destination.is_file() and _file_matches(destination, size, digest):
                 temporary.unlink()
+                _ensure_synced_if_pending(directory)
             else:
                 os.replace(temporary, destination)
-            directory_descriptor = os.open(
-                directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-            )
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
-            return digest, str(destination.relative_to(self._object_store))
+                _mark_asset_dir_unsynced(directory)
+                _record_object_fingerprint(destination, size, digest)
+                _record_or_fsync_directory(directory)
+            return digest, str(destination.relative_to(root))
         finally:
             temporary.unlink(missing_ok=True)
 
     def _replace_asset_object(self, object_hash: str, content: bytes) -> str:
         if hashlib.sha256(content).hexdigest() != object_hash:
             raise OwnerConflict("asset_object_hash_conflict")
-        directory = self._object_store / "assets" / object_hash[:2]
+        root = self._object_store.resolve()
+        directory = root / "assets" / object_hash[:2]
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination = directory / object_hash
         descriptor, temporary_name = tempfile.mkstemp(
@@ -6395,18 +6567,14 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 output.write(content)
                 output.flush()
                 os.fsync(output.fileno())
-            temporary.chmod(0o600)
+            temporary.chmod(0o400)
             os.replace(temporary, destination)
+            _mark_asset_dir_unsynced(directory)
+            _record_object_fingerprint(destination, len(content), object_hash)
+            _record_or_fsync_directory(directory)
         finally:
             temporary.unlink(missing_ok=True)
-        directory_descriptor = os.open(
-            directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        )
-        try:
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
-        return str(destination.relative_to(self._object_store))
+        return str(destination.relative_to(root))
 
     def query_snapshot(self) -> OwnerSnapshot:
         snapshot = self.query_projection_snapshot()
@@ -7400,12 +7568,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
         except PlanContractError as error:
             raise OwnerConflict(str(error)) from error
-        answer_contract = plan_document.get("answer_contract")
-        if not isinstance(answer_contract, dict):
-            raise OwnerConflict("answer_contract_invalid")
-        answer_contract_hash = answer_contract.get("answer_contract_hash")
-        if not isinstance(answer_contract_hash, str):
-            raise OwnerConflict("answer_contract_invalid")
+        answer_contract_hash: str | None = None
         payload = {
             "schema_ref": PLAN_ATTEMPT_EXECUTION_SCHEMA,
             "outcome": plan_document,
@@ -7768,12 +7931,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         ):
             raise OwnerConflict("scientific_outcome_binding_invalid")
         scientific_outcome_ref = scientific_outcome.get("outcome_ref")
-        scientific_disposition = scientific_outcome.get("disposition")
-        if (
-            not isinstance(scientific_outcome_ref, str)
-            or not scientific_outcome_ref
-            or scientific_disposition not in SCIENTIFIC_OUTCOMES
-        ):
+        if not isinstance(scientific_outcome_ref, str) or not scientific_outcome_ref:
             raise OwnerConflict("scientific_outcome_binding_invalid")
         checkpoint_verifier(
             request_ref=request_ref,
@@ -7821,7 +7979,6 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             "checkpoint_hash": checkpoint_hash,
             "scientific_outcome_ref": scientific_outcome_ref,
             "outcome_hash": outcome_hash,
-            "scientific_disposition": scientific_disposition,
             "autonomous_scope_hash": autonomous_scope_hash,
             "evidence_closure_hash": evidence_closure_hash,
             "reviewed_draft_hash": reviewed_draft_hash,
@@ -7871,7 +8028,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         "run_ref, attempt_ref, fence_ref, submission_ref, "
                         "checkpoint_ref, checkpoint_json, checkpoint_hash, "
                         "scientific_outcome_ref, scientific_outcome_json, "
-                        "outcome_hash, scientific_disposition, "
+                        "outcome_hash, "
                         "autonomous_scope_json, autonomous_scope_hash, "
                         "evidence_closure_json, evidence_closure_hash, review_json, "
                         "reviewed_draft_hash, review_hash, object_path, "
@@ -7885,7 +8042,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         ":fence_ref, :submission_ref, :checkpoint_ref, "
                         ":checkpoint_json, :checkpoint_hash, "
                         ":scientific_outcome_ref, :scientific_outcome_json, "
-                        ":outcome_hash, :scientific_disposition, "
+                        ":outcome_hash, "
                         ":autonomous_scope_json, :autonomous_scope_hash, "
                         ":evidence_closure_json, :evidence_closure_hash, "
                         ":review_json, :reviewed_draft_hash, :review_hash, "
@@ -8192,7 +8349,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             connection.execute(
                 text(
                     "INSERT INTO rm_autonomous_question_contents "
-                    "(content_ref, context_ref, reasoning_checkpoint_ref, "
+                    "(content_ref, acquisition_mode, context_ref, reasoning_checkpoint_ref, "
                     "reasoning_checkpoint_hash, source_scientific_outcome_ref, "
                     "source_candidate_content_ref, source_candidate_receipt_ref, "
                     "source_candidate_receipt_hash, source_scientific_receipt_ref, "
@@ -8204,7 +8361,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                     "literature_snapshot_receipt_hash, proposal_json, "
                     "proposal_hash, question_json, question_hash, schema_ref, "
                     "object_path, idempotency_key, request_hash, receipt_ref, "
-                    "receipt_hash, accepted_at) VALUES (:content_ref, "
+                    "receipt_hash, accepted_at) VALUES (:content_ref, 'deepfetch', "
                     ":context_ref, :reasoning_checkpoint_ref, "
                     ":reasoning_checkpoint_hash, :source_scientific_outcome_ref, "
                     ":source_candidate_content_ref, :source_candidate_receipt_ref, "
@@ -8283,6 +8440,183 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
         return accepted
 
+    def prepare_direct_autonomous_question_object(
+        self,
+        *,
+        question: dict[str, object],
+        proposal: dict[str, object],
+    ) -> dict[str, object]:
+        """Write immutable content-addressed JSON BEFORE entering fenced_write()."""
+        normalized_question = _normalized_question_content(question)
+        question_json = canonical_json(normalized_question)
+        question_hash = canonical_hash(normalized_question)
+        proposal_json = canonical_json(proposal)
+        proposal_hash = canonical_hash(proposal)
+        object_path = self._store_content(question_hash, question_json)
+        return {
+            "object_path": object_path,
+            "payload_hash": question_hash,
+            "question_hash": question_hash,
+            "proposal_hash": proposal_hash,
+            "question_json": question_json,
+            "proposal_json": proposal_json,
+            "schema_ref": QUESTION_CONTENT_SCHEMA,
+        }
+
+    def insert_direct_autonomous_question_content_in_transaction(
+        self,
+        connection,
+        *,
+        prepared: dict[str, object],
+        source_scientific_outcome_ref: str,
+        source_stage_request_ref: str,
+        source_cycle_ref: str,
+        source_foreground_epoch: int,
+        source_quest_ref: str,
+        source_question_ref: str,
+        autonomous_scope_hash: str,
+        idempotency_key: str,
+        now: float,
+    ) -> dict[str, object]:
+        """Insert a direct autonomous question content row on caller's active connection.
+
+        NEVER opens a nested database write or fenced_write().
+        """
+        question_hash = str(prepared["question_hash"])
+        proposal_hash = str(prepared["proposal_hash"])
+        question_json = str(prepared["question_json"])
+        proposal_json = str(prepared["proposal_json"])
+        object_path = str(prepared["object_path"])
+        schema_ref = str(prepared["schema_ref"])
+        request_hash = canonical_hash(
+            {
+                "acquisition_mode": "direct",
+                "source_scientific_outcome_ref": source_scientific_outcome_ref,
+                "source_stage_request_ref": source_stage_request_ref,
+                "source_cycle_ref": source_cycle_ref,
+                "source_foreground_epoch": source_foreground_epoch,
+                "source_quest_ref": source_quest_ref,
+                "source_question_ref": source_question_ref,
+                "autonomous_scope_hash": autonomous_scope_hash,
+                "proposal_hash": proposal_hash,
+                "question_hash": question_hash,
+            }
+        )
+        bindings: dict[str, object] = {
+            "acquisition_mode": "direct",
+            "source_scientific_outcome_ref": source_scientific_outcome_ref,
+            "source_stage_request_ref": source_stage_request_ref,
+            "source_cycle_ref": source_cycle_ref,
+            "source_foreground_epoch": source_foreground_epoch,
+            "source_quest_ref": source_quest_ref,
+            "source_question_ref": source_question_ref,
+            "autonomous_scope_hash": autonomous_scope_hash,
+            "proposal_hash": proposal_hash,
+            "question_hash": question_hash,
+            "schema_ref": schema_ref,
+            "request_hash": request_hash,
+        }
+        content_ref = new_ref("autonomous_question_content")
+        receipt_ref = new_ref("rm_autonomous_question_content_receipt")
+        receipt_hash = _receipt_hash(
+            AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+            content_ref,
+            bindings,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO rm_autonomous_question_contents "
+                "(content_ref, acquisition_mode, context_ref, "
+                "reasoning_checkpoint_ref, reasoning_checkpoint_hash, "
+                "source_scientific_outcome_ref, source_candidate_content_ref, "
+                "source_candidate_receipt_ref, source_candidate_receipt_hash, "
+                "source_scientific_receipt_ref, source_scientific_receipt_hash, "
+                "source_stage_request_ref, source_cycle_ref, "
+                "source_foreground_epoch, source_quest_ref, source_question_ref, "
+                "autonomous_scope_hash, literature_snapshot_ref, "
+                "literature_snapshot_hash, literature_snapshot_receipt_ref, "
+                "literature_snapshot_receipt_hash, proposal_json, proposal_hash, "
+                "question_json, question_hash, schema_ref, object_path, "
+                "idempotency_key, request_hash, receipt_ref, receipt_hash, "
+                "accepted_at) VALUES (:content_ref, 'direct', NULL, NULL, NULL, "
+                ":source_scientific_outcome_ref, NULL, NULL, NULL, NULL, NULL, "
+                ":source_stage_request_ref, :source_cycle_ref, "
+                ":source_foreground_epoch, :source_quest_ref, "
+                ":source_question_ref, :autonomous_scope_hash, NULL, NULL, NULL, "
+                "NULL, :proposal_json, :proposal_hash, :question_json, "
+                ":question_hash, :schema_ref, :object_path, :idempotency_key, "
+                ":request_hash, :receipt_ref, :receipt_hash, :accepted_at)"
+            ),
+            {
+                **bindings,
+                "content_ref": content_ref,
+                "proposal_json": proposal_json,
+                "question_json": question_json,
+                "object_path": object_path,
+                "idempotency_key": idempotency_key,
+                "receipt_ref": receipt_ref,
+                "receipt_hash": receipt_hash,
+                "accepted_at": now,
+            },
+        )
+        _insert_managed_content_asset(
+            connection,
+            version_ref=content_ref,
+            source_kind="formal_question",
+            display_name="Accepted Autonomous Question content",
+            content_hash=question_hash,
+            content_json=question_json,
+            object_path=object_path,
+            provenance={
+                "source_table": "rm_autonomous_question_contents",
+                "acquisition_mode": "direct",
+                "source_scientific_outcome_ref": source_scientific_outcome_ref,
+            },
+            acceptance_kind=AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+            receipt_ref=receipt_ref,
+            receipt_hash=receipt_hash,
+            accepted_at=now,
+        )
+        connection.execute(
+            text(
+                "UPDATE research_memory_state SET revision = revision + 1, "
+                "asset_count = (SELECT COUNT(*) FROM rm_assets), "
+                "asset_version_count = (SELECT COUNT(*) FROM "
+                "rm_asset_versions), object_count = :object_count, "
+                "autonomous_question_content_count = "
+                "autonomous_question_content_count + 1 WHERE "
+                "singleton = 'owner'"
+            ),
+            {"object_count": _managed_object_count(connection)},
+        )
+        self._feed.record(
+            connection,
+            "research_memory.autonomous_question_content_accepted",
+            {
+                "acquisition_mode": "direct",
+                "source_scientific_outcome_ref": source_scientific_outcome_ref,
+                "content_ref": content_ref,
+                "content_hash": question_hash,
+                "receipt_ref": receipt_ref,
+            },
+        )
+        receipt = AcceptanceReceipt(
+            issuer=RM_OWNER,
+            kind=AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+            receipt_ref=receipt_ref,
+            subject_ref=content_ref,
+            payload_hash=receipt_hash,
+        )
+        return {
+            "content_ref": content_ref,
+            "content_hash": question_hash,
+            "proposal_hash": proposal_hash,
+            "schema_ref": schema_ref,
+            "receipt_ref": receipt_ref,
+            "receipt_hash": receipt_hash,
+            "receipt": receipt,
+        }
+
     def query_autonomous_question_content_by_checkpoint_ref(
         self, checkpoint_ref: str
     ) -> AcceptedAutonomousQuestionContent | None:
@@ -8323,6 +8657,66 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             )
         if row is None:
             return None
+        if getattr(row, "acquisition_mode", "deepfetch") == "direct":
+            try:
+                proposal = decoded_object(row.proposal_json)
+                question = decoded_object(row.question_json)
+            except (TypeError, ValueError) as error:
+                raise OwnerConflict("autonomous_question_content_invalid") from error
+            if (
+                canonical_json(proposal) != row.proposal_json
+                or canonical_json(question) != row.question_json
+                or row.proposal_hash != canonical_hash(proposal)
+                or row.question_hash != canonical_hash(question)
+                or row.schema_ref != QUESTION_CONTENT_SCHEMA
+            ):
+                raise OwnerConflict("autonomous_question_content_invalid")
+            _verify_autonomous_question_content_object_path_shape(row)
+            accepted = AcceptedAutonomousQuestionContent(
+                context_ref=None,
+                reasoning_checkpoint_ref=None,
+                reasoning_checkpoint_hash=None,
+                source_scientific_outcome_ref=row.source_scientific_outcome_ref,
+                source_stage_request_ref=row.source_stage_request_ref,
+                source_cycle_ref=row.source_cycle_ref,
+                source_foreground_epoch=int(row.source_foreground_epoch),
+                source_quest_ref=row.source_quest_ref,
+                source_question_ref=row.source_question_ref,
+                source_candidate_content_ref=None,
+                source_candidate_content_receipt=None,
+                source_scientific_domain_receipt=None,
+                autonomous_scope_hash=row.autonomous_scope_hash,
+                autonomous_scope=None,
+                literature_snapshot_ref=None,
+                literature_snapshot_hash=None,
+                literature_snapshot_receipt=None,
+                proposal_ref=short_ref_from_hash("autonomous_question_proposal", row.proposal_hash),
+                proposal_hash=row.proposal_hash,
+                proposal=proposal,
+                content_ref=row.content_ref,
+                content_hash=row.question_hash,
+                schema_ref=row.schema_ref,
+                question=question,
+                receipt=AcceptanceReceipt(
+                    issuer=RM_OWNER,
+                    kind=AUTONOMOUS_QUESTION_CONTENT_RECEIPT_KIND,
+                    receipt_ref=row.receipt_ref,
+                    subject_ref=row.content_ref,
+                    payload_hash=row.receipt_hash,
+                ),
+                acquisition_mode="direct",
+            )
+            self._receipt_verifier.verify_autonomous_question_content_receipt(
+                context_ref=None,
+                reasoning_checkpoint_ref=None,
+                reasoning_checkpoint_hash=None,
+                source_scientific_outcome_ref=row.source_scientific_outcome_ref,
+                content_ref=row.content_ref,
+                content_hash=row.question_hash,
+                literature_snapshot_ref=None,
+                receipt=accepted.receipt,
+            )
+            return accepted
         if candidate_row is None:
             raise OwnerConflict("autonomous_question_content_invalid")
         accepted = _accepted_autonomous_question_content(
@@ -8522,38 +8916,32 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         ):
             raise OwnerConflict("scientific_outcome_binding_invalid")
         scientific_outcome_ref = scientific_outcome.get("outcome_ref")
-        scientific_disposition = scientific_outcome.get("disposition")
-        if (
-            not isinstance(scientific_outcome_ref, str)
-            or not scientific_outcome_ref
-            or scientific_disposition not in SCIENTIFIC_OUTCOMES
-        ):
+        if not isinstance(scientific_outcome_ref, str) or not scientific_outcome_ref:
             raise OwnerConflict("scientific_outcome_binding_invalid")
-        with self._database.read() as connection:
-            staged_row = connection.execute(
-                text(
-                    "SELECT * FROM rm_reasoning_scientific_candidates WHERE "
-                    "scientific_outcome_ref = :outcome_ref"
-                ),
-                {"outcome_ref": scientific_outcome_ref},
-            ).first()
-        if staged_row is None:
-            if (
-                scientific_candidate_content_receipt is not None
-                or scientific_candidate_domain_receipt is not None
-            ):
-                raise OwnerConflict("reasoning_scientific_candidate_binding_invalid")
+        if (
+            scientific_candidate_content_receipt is None
+            and scientific_candidate_domain_receipt is None
+        ):
             scientific_candidate_content_ref = None
             scientific_candidate_content_receipt_ref = None
             scientific_candidate_content_receipt_hash = None
             scientific_candidate_domain_receipt_ref = None
             scientific_candidate_domain_receipt_hash = None
         else:
+            with self._database.read() as connection:
+                staged_row = connection.execute(
+                    text(
+                        "SELECT * FROM rm_reasoning_scientific_candidates WHERE "
+                        "scientific_outcome_ref = :outcome_ref"
+                    ),
+                    {"outcome_ref": scientific_outcome_ref},
+                ).first()
             if (
-                scientific_candidate_content_receipt is None
+                staged_row is None
+                or scientific_candidate_content_receipt is None
                 or scientific_candidate_domain_receipt is None
             ):
-                raise OwnerConflict("reasoning_scientific_candidate_required")
+                raise OwnerConflict("reasoning_scientific_candidate_binding_invalid")
             staged = _accepted_reasoning_scientific_candidate(
                 staged_row,
                 revision_reader=self.query_question_literature_revision_ref,
@@ -8616,10 +9004,10 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         next_cycle = outcome.get("next_cycle_proposal")
         candidate_completion = outcome.get("candidate_completion")
         if next_cycle is not None:
-            transition_kind = "next_cycle_proposal"
+            transition_kind = "next_cycle"
             transition = next_cycle
         else:
-            transition_kind = "candidate_completion"
+            transition_kind = "complete_quest"
             transition = candidate_completion
         if not isinstance(transition, dict):
             raise OwnerConflict("reasoning_transition_invalid")
@@ -8665,7 +9053,6 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             "payload_hash": payload_hash,
             "scientific_outcome_ref": scientific_outcome_ref,
             "outcome_hash": outcome_hash,
-            "scientific_disposition": scientific_disposition,
             "transition_kind": transition_kind,
             "transition_ref": transition_ref,
             "transition_hash": transition_hash,
@@ -8749,7 +9136,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         "run_ref, attempt_ref, fence_ref, submission_ref, "
                         "outcome_json, payload_json, payload_hash, "
                         "scientific_outcome_ref, scientific_outcome_json, "
-                        "outcome_hash, scientific_disposition, transition_kind, "
+                        "outcome_hash, transition_kind, "
                         "transition_ref, transition_json, transition_hash, "
                         "evidence_closure_json, evidence_closure_hash, "
                         "reviewed_draft_json, reviewed_draft_hash, review_json, "
@@ -8767,7 +9154,7 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                         ":run_ref, :attempt_ref, :fence_ref, :submission_ref, "
                         ":outcome_json, :payload_json, :payload_hash, "
                         ":scientific_outcome_ref, :scientific_outcome_json, "
-                        ":outcome_hash, :scientific_disposition, :transition_kind, "
+                        ":outcome_hash, :transition_kind, "
                         ":transition_ref, :transition_json, :transition_hash, "
                         ":evidence_closure_json, :evidence_closure_hash, "
                         ":reviewed_draft_json, :reviewed_draft_hash, :review_json, "
@@ -9512,7 +9899,11 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
         evidence_basis_ref: str | None = None, entry_path: str | None = None,
         offset: int = 0, limit: int = 16384,
     ) -> dict[str, object]:
+        import base64
+        import os
+        import tempfile
         from meta_research.context_presentation import context_read_page
+        from meta_research.research_pagination import binary_byte_page
 
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 65536:
             raise OwnerConflict("content_page_invalid")
@@ -9530,24 +9921,42 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 (item for item in metadata["fulltexts"] if item.get("record_ref") == record_ref),
                 None,
             )
-            expected_path = None if selected is None else "fulltexts/" + selected["content_hash"]
-            if entry_path is not None and entry_path != expected_path:
+            allowed_paths = set()
+            if selected is not None:
+                allowed_paths.add("fulltexts/" + selected["record_ref"])
+                allowed_paths.add("fulltexts/" + selected["content_hash"])
+            if entry_path is not None and entry_path not in allowed_paths:
                 raise OwnerConflict("content_entry_invalid")
             if selected is None:
                 if evidence_basis_ref not in {None, record_ref}:
                     raise OwnerConflict("content_source_unbound")
-                return {
-                    **context_read_page(paper, path=[], offset=offset, limit=limit,
-                        cache=self._json_content_pages, identity=(snapshot_ref, record_ref, 'paper-metadata'),
-                        source_ref=record_ref or snapshot_ref),
-                    "paper": paper,
-                }
-            if evidence_basis_ref is not None and evidence_basis_ref != selected["content_hash"]:
+                page = context_read_page(
+                    paper,
+                    path=[],
+                    offset=offset,
+                    limit=limit,
+                    cache=self._json_content_pages,
+                    identity=(snapshot_ref, record_ref, "paper-metadata"),
+                    source_ref=record_ref or snapshot_ref,
+                )
+                page.pop("content_hash", None)
+                page.pop("snapshot_hash", None)
+                page.pop("entry_hash", None)
+                page.pop("offset_unit", None)
+                return {**page, "paper": paper}
+            if evidence_basis_ref is not None and evidence_basis_ref not in {
+                selected["content_hash"],
+                selected["record_ref"],
+            }:
                 raise OwnerConflict("content_source_unbound")
         elif entry_path not in {None, "summary.md"}:
             selected = next(
-                (item for item in metadata["fulltexts"]
-                 if entry_path == "fulltexts/" + item["content_hash"]),
+                (
+                    item
+                    for item in metadata["fulltexts"]
+                    if entry_path == "fulltexts/" + item["record_ref"]
+                    or entry_path == "fulltexts/" + item["content_hash"]
+                ),
                 None,
             )
             if selected is None:
@@ -9557,12 +9966,77 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
                 None,
             )
         body = metadata["summary_body"] if selected is None else selected["body"]
-        result = self._literature_content_pages.read_page(body, offset=offset, limit=limit)
-        resolved_entry = "summary.md" if selected is None else "fulltexts/" + selected["content_hash"]
+        resolved_entry = "summary.md" if selected is None else "fulltexts/" + selected["record_ref"]
+        source_ref = record_ref or snapshot_ref
+        if selected is not None:
+            media_type = str(selected.get("media_type") or "application/octet-stream")
+            is_binary_type = media_type == "application/pdf" or not (
+                media_type.startswith("text/")
+                or media_type in {"application/json", "application/xml"}
+            )
+            raw_content = None
+            result = None
+            if is_binary_type:
+                raw_content = self._literature_content_pages.read_all(body)
+            else:
+                result = self._literature_content_pages.read_page(body, offset=offset, limit=limit)
+                first_text = result.get("text")
+                if offset == 0 and isinstance(first_text, str) and first_text.startswith("base64:"):
+                    raw_content = self._literature_content_pages.read_all(body)
+            if raw_content is not None:
+                if isinstance(raw_content, str) and raw_content.startswith("base64:"):
+                    raw_bytes = base64.b64decode(raw_content[7:])
+                elif isinstance(raw_content, bytes):
+                    raw_bytes = raw_content
+                else:
+                    raw_bytes = str(raw_content).encode("utf-8")
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                ext = {
+                    "application/pdf": ".pdf",
+                    "text/html": ".html",
+                    "application/xml": ".xml",
+                    "text/xml": ".xml",
+                }.get(media_type, ".bin")
+                target_dir = Path(self._object_store) / "literature-snapshot" / "files" / digest[:2]
+                target_path = target_dir / f"{digest}{ext}"
+                if not target_path.is_file():
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=f".{digest}.")
+                    try:
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(raw_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.chmod(tmp_name, 0o400)
+                        os.replace(tmp_name, target_path)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+                page = binary_byte_page(
+                    source_ref=source_ref,
+                    entry_path=resolved_entry,
+                    media_type=media_type,
+                    total_bytes=len(raw_bytes),
+                    access_path=str(target_path),
+                    version_ref=snapshot_ref,
+                )
+                return {**page, "paper": paper}
+        else:
+            result = None
+        if result is None:
+            result = self._literature_content_pages.read_page(body, offset=offset, limit=limit)
+        result.pop("content_hash", None)
+        result.pop("snapshot_hash", None)
+        result.pop("entry_hash", None)
+        result.pop("offset_unit", None)
         return {
-            **result, "source_ref": record_ref or snapshot_ref, "version_ref": snapshot_ref,
-            "content_hash": metadata["summary_hash"] if selected is None else selected["content_hash"],
-            "snapshot_hash": metadata["snapshot_hash"], "paper": paper,
+            **result,
+            "source_ref": source_ref,
+            "version_ref": snapshot_ref,
+            "paper": paper,
             "entry_path": resolved_entry,
         }
 
@@ -10119,6 +10593,139 @@ def _validated_stored_papers_document(
             raise OwnerConflict("literature_snapshot_invalid")
         return _validated_v4_ledger(value.get("ledger"), expected_count=len(display))
     raise OwnerConflict("literature_snapshot_invalid")
+
+
+def project_literature_snapshot_for_agent(
+    snapshot_or_evidence: dict[str, object],
+    *,
+    max_authors: int = 8,
+    snapshot_metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Project a LiteratureSnapshot to Agent-facing shape without 64-hex hashes."""
+    from meta_research.research_pagination import canonical_reader
+
+    source_snap = snapshot_or_evidence.get("source_snapshot")
+    snapshot_ref = (
+        str(source_snap.get("snapshot_ref"))
+        if isinstance(source_snap, dict) and source_snap.get("snapshot_ref")
+        else str(snapshot_or_evidence.get("snapshot_ref") or "")
+    )
+    raw_ledger = snapshot_or_evidence.get("papers_ledger")
+    if not isinstance(raw_ledger, dict) and isinstance(snapshot_metadata, dict):
+        raw_ledger = snapshot_metadata.get("papers_ledger")
+    ledger_papers = (
+        raw_ledger.get("papers")
+        if isinstance(raw_ledger, dict) and isinstance(raw_ledger.get("papers"), dict)
+        else {}
+    )
+    meta_ledger = (
+        snapshot_metadata.get("papers_ledger")
+        if isinstance(snapshot_metadata, dict) and isinstance(snapshot_metadata.get("papers_ledger"), dict)
+        else None
+    )
+    meta_ledger_papers = (
+        meta_ledger.get("papers")
+        if isinstance(meta_ledger, dict) and isinstance(meta_ledger.get("papers"), dict)
+        else {}
+    )
+    meta_papers_by_id: dict[str, dict[str, object]] = {}
+    if isinstance(snapshot_metadata, dict):
+        for meta_item in snapshot_metadata.get("papers") or []:
+            if isinstance(meta_item, dict):
+                mid = str(meta_item.get("paper_id") or meta_item.get("record_ref") or "").strip()
+                if mid:
+                    meta_papers_by_id[mid] = meta_item
+    projected_papers: list[dict[str, object]] = []
+    for item in snapshot_or_evidence.get("papers") or []:
+        if not isinstance(item, dict):
+            continue
+        paper_id = str(item.get("paper_id") or item.get("record_ref") or "").strip()
+        if not paper_id:
+            continue
+        ledger_entry = ledger_papers.get(paper_id) if isinstance(ledger_papers, dict) else None
+        ledger_dict = ledger_entry if isinstance(ledger_entry, dict) else {}
+        meta_ledger_entry = meta_ledger_papers.get(paper_id) if isinstance(meta_ledger_papers, dict) else None
+        meta_ledger_dict = meta_ledger_entry if isinstance(meta_ledger_entry, dict) else {}
+        meta_paper = meta_papers_by_id.get(paper_id, {})
+        ledger_meta = (
+            meta_ledger_dict.get("metadata")
+            if isinstance(meta_ledger_dict.get("metadata"), dict)
+            else (ledger_dict.get("metadata") if isinstance(ledger_dict.get("metadata"), dict) else {})
+        )
+        ledger_reading = (
+            ledger_dict.get("reading")
+            if isinstance(ledger_dict.get("reading"), dict)
+            else (meta_ledger_dict.get("reading") if isinstance(meta_ledger_dict.get("reading"), dict) else {})
+        )
+        raw_authors = item.get("authors")
+        if not isinstance(raw_authors, list) or not raw_authors:
+            raw_authors = ledger_meta.get("authors")
+        if not isinstance(raw_authors, list) or not raw_authors:
+            raw_authors = meta_paper.get("authors")
+        authors_list = [str(a) for a in (raw_authors if isinstance(raw_authors, list) else []) if isinstance(a, str) and a.strip()]
+        authors_total = len(authors_list)
+        truncated_authors = authors_list[:max_authors]
+        raw_ft = str(item.get("fulltext_status") or meta_paper.get("fulltext_status") or "").strip()
+        fulltext_status = {
+            "obtained": "obtained",
+            "accepted": "obtained",
+            "abstract_only": "abstract_only",
+            "missing": "missing",
+            "unavailable": "missing",
+        }.get(raw_ft, "missing")
+        reading_status = str(
+            item.get("reading_status")
+            or ledger_reading.get("status")
+            or meta_paper.get("reading_status")
+            or "not_read"
+        ).strip()
+        if reading_status not in {"complete", "failed", "pending", "not_read"}:
+            reading_status = "not_read"
+        year = item.get("year") if item.get("year") is not None else (
+            ledger_meta.get("year") if ledger_meta.get("year") is not None else meta_paper.get("year")
+        )
+        venue = item.get("venue") if item.get("venue") is not None else (
+            ledger_meta.get("venue") if ledger_meta.get("venue") is not None else meta_paper.get("venue")
+        )
+        paper_view: dict[str, object] = {
+            "paper_id": paper_id,
+            "title": item.get("title") or meta_paper.get("title"),
+            "authors": truncated_authors,
+            "year": year,
+            "venue": venue,
+            "doi": item.get("doi") if item.get("doi") is not None else meta_paper.get("doi"),
+            "url": item.get("url") if item.get("url") is not None else meta_paper.get("url"),
+            "fulltext_status": fulltext_status,
+            "reading_status": reading_status,
+            "fulltext_reader": (
+                canonical_reader(
+                    "research_memory.content.read",
+                    {"source_ref": snapshot_ref, "entry_path": f"fulltexts/{paper_id}"},
+                )
+                if snapshot_ref and fulltext_status == "obtained"
+                else None
+            ),
+        }
+        if authors_total > max_authors:
+            paper_view["authors_total"] = authors_total
+        projected_papers.append(paper_view)
+    return {
+        "snapshot_ref": snapshot_ref,
+        "completion": snapshot_or_evidence.get("completion"),
+        "summary": str(snapshot_or_evidence.get("summary") or ""),
+        "limitations": [
+            str(limit) for limit in (snapshot_or_evidence.get("limitations") or []) if isinstance(limit, str)
+        ],
+        "summary_reader": (
+            canonical_reader(
+                "research_memory.content.read",
+                {"source_ref": snapshot_ref, "entry_path": "summary.md"},
+            )
+            if snapshot_ref
+            else None
+        ),
+        "papers": projected_papers,
+    }
 
 
 def _proposal_literature_evidence(
@@ -11664,14 +12271,32 @@ def _raise_asset_walk_error(error: OSError) -> None:
 
 
 _OBJECT_FINGERPRINT_LIMIT = 32768
-_object_fingerprints: dict[str, tuple[int, int, int, str]] = {}
+_object_fingerprints: dict[str, tuple[int, int, int, int, str]] = {}
+_object_fingerprints_lock = threading.Lock()
+
+
+def _record_object_fingerprint(path: Path, expected_size: int, expected_hash: str) -> None:
+    try:
+        status = path.stat()
+    except OSError:
+        return
+    if status.st_size != expected_size:
+        return
+    fingerprint = (
+        status.st_ino, status.st_size, status.st_mtime_ns, expected_size, expected_hash
+    )
+    key = str(path)
+    with _object_fingerprints_lock:
+        if len(_object_fingerprints) >= _OBJECT_FINGERPRINT_LIMIT:
+            _object_fingerprints.clear()
+        _object_fingerprints[key] = fingerprint
 
 
 def _file_matches(path: Path, expected_size: int, expected_hash: str) -> bool:
-    """Exact content check with a process-local stat fingerprint.
+    """Exact content check with a process-local inode+stat fingerprint.
 
     A managed object this process already deep-verified for the same
-    expected size, hash and mtime cannot change on disk without the
+    inode, expected size, hash and mtime cannot change on disk without the
     stat fingerprint changing first, so repeat reads stat instead of
     re-hashing; any drift falls straight back to the full content
     hash. Corruption keeps failing immediately either way.
@@ -11681,11 +12306,12 @@ def _file_matches(path: Path, expected_size: int, expected_hash: str) -> bool:
     except OSError:
         return False
     fingerprint = (
-        status.st_size, status.st_mtime_ns, expected_size, expected_hash
+        status.st_ino, status.st_size, status.st_mtime_ns, expected_size, expected_hash
     )
     key = str(path)
-    if _object_fingerprints.get(key) == fingerprint:
-        return status.st_size == expected_size
+    with _object_fingerprints_lock:
+        if _object_fingerprints.get(key) == fingerprint:
+            return status.st_size == expected_size
     try:
         matched = (
             _sha256_exact_file(
@@ -11699,9 +12325,10 @@ def _file_matches(path: Path, expected_size: int, expected_hash: str) -> bool:
     except (OSError, OwnerConflict):
         return False
     if matched:
-        if len(_object_fingerprints) >= _OBJECT_FINGERPRINT_LIMIT:
-            _object_fingerprints.clear()
-        _object_fingerprints[key] = fingerprint
+        with _object_fingerprints_lock:
+            if len(_object_fingerprints) >= _OBJECT_FINGERPRINT_LIMIT:
+                _object_fingerprints.clear()
+            _object_fingerprints[key] = fingerprint
     return matched
 
 
@@ -11724,7 +12351,7 @@ def _sha256_exact_file(
                     raise OwnerConflict(mismatch_code)
                 remaining -= len(chunk)
                 digest.update(chunk)
-            if source.read(1) or os.fstat(source.fileno()).st_size != expected_size:
+            if source.read(1):
                 raise OwnerConflict(mismatch_code)
     except OwnerConflict:
         raise
@@ -11746,8 +12373,7 @@ def _copy_exact_file(
     digest = hashlib.sha256()
     try:
         with _open_asset_regular_file(path, unavailable_code) as source:
-            before = os.fstat(source.fileno())
-            if before.st_size != expected_size:
+            if os.fstat(source.fileno()).st_size != expected_size:
                 raise OwnerConflict(mismatch_code)
             remaining = expected_size
             while remaining:
@@ -11762,14 +12388,7 @@ def _copy_exact_file(
                     raise
                 digest.update(chunk)
                 remaining -= len(chunk)
-            after = os.fstat(source.fileno())
-            if source.read(1) or (
-                before.st_dev, before.st_ino, before.st_size,
-                before.st_mtime_ns, before.st_ctime_ns,
-            ) != (
-                after.st_dev, after.st_ino, after.st_size,
-                after.st_mtime_ns, after.st_ctime_ns,
-            ):
+            if source.read(1):
                 raise OwnerConflict(mismatch_code)
     except OwnerConflict:
         raise
@@ -11998,10 +12617,13 @@ def _accepted_release_assessment(row) -> ReleaseEligibilityAssessment:
     )
 
 
-_ASSET_METADATA_MEMO_LIMIT = 4096
-_asset_metadata_memo: dict[
-    tuple[object, ...], tuple[dict[str, object], dict[str, object]]
-] = {}
+_ASSET_METADATA_MEMO_LIMIT = 512
+_ASSET_METADATA_MEMO_MAX_BYTES = 32 * 1024 * 1024
+_asset_metadata_memo: OrderedDict[
+    tuple[object, ...], tuple[int, tuple[dict[str, object], dict[str, object]]]
+] = OrderedDict()
+_asset_metadata_memo_bytes = 0
+_asset_metadata_memo_lock = threading.Lock()
 
 
 def _verify_asset_metadata(
@@ -12011,15 +12633,16 @@ def _verify_asset_metadata(
     require_portable_paths: bool = True,
     summarize_oversized_provenance: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Serve immutable accepted metadata from a content-keyed memo.
+    """Serve immutable accepted metadata from a byte-bounded LRU memo.
 
     Every verification input is part of the stored receipt binding:
     the full version row, the full custody rows, and the flags. Rows
     are append-only once accepted, so an equal key implies an equal
     verified result; any column change produces a fresh full
-    verification. Only successes are memoized, and every caller
-    receives its own copy.
+    verification. Only successes are memoized within the RSS byte budget,
+    and every caller receives its own copy.
     """
+    global _asset_metadata_memo_bytes
     try:
         key = (
             tuple(row),
@@ -12035,19 +12658,39 @@ def _verify_asset_metadata(
             require_portable_paths=require_portable_paths,
             summarize_oversized_provenance=summarize_oversized_provenance,
         )
-    cached = _asset_metadata_memo.get(key)
-    if cached is None:
-        cached = _verify_asset_metadata_exact(
-            row,
-            custodies,
-            require_portable_paths=require_portable_paths,
-            summarize_oversized_provenance=summarize_oversized_provenance,
-        )
-        if len(_asset_metadata_memo) >= _ASSET_METADATA_MEMO_LIMIT:
-            _asset_metadata_memo.clear()
-        _asset_metadata_memo[key] = deepcopy(cached)
-        return cached
-    return deepcopy(cached)
+    with _asset_metadata_memo_lock:
+        entry = _asset_metadata_memo.get(key)
+        if entry is not None:
+            _asset_metadata_memo.move_to_end(key)
+            cached = entry[1]
+        else:
+            cached = None
+    if cached is not None:
+        return deepcopy(cached)
+    result = _verify_asset_metadata_exact(
+        row,
+        custodies,
+        require_portable_paths=require_portable_paths,
+        summarize_oversized_provenance=summarize_oversized_provenance,
+    )
+    weight = len(str(getattr(row, "manifest_json", "") or "")) + len(
+        str(getattr(row, "provenance_json", "") or "")
+    )
+    if weight <= _ASSET_METADATA_MEMO_MAX_BYTES // 2:
+        stored = deepcopy(result)
+        with _asset_metadata_memo_lock:
+            existing = _asset_metadata_memo.pop(key, None)
+            if existing is not None:
+                _asset_metadata_memo_bytes -= existing[0]
+            _asset_metadata_memo[key] = (weight, stored)
+            _asset_metadata_memo_bytes += weight
+            while (
+                len(_asset_metadata_memo) > _ASSET_METADATA_MEMO_LIMIT
+                or _asset_metadata_memo_bytes > _ASSET_METADATA_MEMO_MAX_BYTES
+            ) and _asset_metadata_memo:
+                _, (evicted_weight, _) = _asset_metadata_memo.popitem(last=False)
+                _asset_metadata_memo_bytes -= evicted_weight
+    return result
 
 
 def _verify_asset_metadata_exact(
@@ -12997,13 +13640,10 @@ def _verify_idea_payload(
 
 
 def _verify_plan_document_projection(row, plan_document: dict[str, object]) -> None:
-    """Bind the SQL query projection to the accepted Plan and answer contract."""
-    answer_contract = plan_document.get("answer_contract")
+    """Bind the SQL query projection to the accepted Plan document."""
     if (
         canonical_json(plan_document) != row.plan_document_json
         or canonical_hash(plan_document) != row.plan_document_hash
-        or not isinstance(answer_contract, dict)
-        or answer_contract.get("answer_contract_hash") != row.answer_contract_hash
     ):
         raise OwnerConflict("plan_content_invalid")
 
@@ -13165,8 +13805,15 @@ def _frozen_reasoning_evidence_closure(
         revision_verifier=revision_verifier,
         cited_documents=cited_documents,
     )
+    lit_refs = {
+        leaf["ref"] for leaf in evidence
+        if isinstance(leaf, dict) and leaf.get("kind") == "LiteratureRecord" and isinstance(leaf.get("ref"), str)
+    }
     try:
-        evidence.extend(plan_evidence_reuse_metric_leaves(context_pack))
+        for leaf in plan_evidence_reuse_metric_leaves(context_pack):
+            if isinstance(leaf, dict) and leaf.get("kind") == "paper" and leaf.get("ref") in lit_refs:
+                continue
+            evidence.append(leaf)
     except ReasoningContractError as error:
         raise OwnerConflict(str(error)) from error
     target_closures = context_pack.get("accepted_target_commit_closures")
@@ -13273,7 +13920,11 @@ def _verify_reasoning_plan_evidence_reuse_authority(
             formal_plan_ref=str(formal_value["formal_plan_ref"]),
             content_ref=str(formal_value["content_ref"]),
             plan_document_hash=str(formal_value["plan_document_hash"]),
-            answer_contract_hash=str(formal_value["answer_contract_hash"]),
+            answer_contract_hash=(
+                None
+                if formal_value.get("answer_contract_hash") is None
+                else str(formal_value["answer_contract_hash"])
+            ),
             content_receipt=_acceptance_receipt_from_public(
                 formal_value["content_receipt"]
             ),
@@ -13403,7 +14054,6 @@ def _verify_reasoning_scientific_candidate_payload(
         or canonical_hash(evidence_closure) != row.evidence_closure_hash
         or canonical_hash(review) != row.review_hash
         or scientific_outcome.get("outcome_ref") != row.scientific_outcome_ref
-        or scientific_outcome.get("disposition") != row.scientific_disposition
         or scientific_outcome.get("stage_run_request_ref") != row.request_ref
         or scientific_outcome.get("cycle_ref") != row.cycle_ref
         or scientific_outcome.get("foreground_epoch")
@@ -13509,7 +14159,7 @@ def _verify_reasoning_payload(
         raise OwnerConflict("reasoning_content_invalid")
     expected_transition = (
         outcome.get("next_cycle_proposal")
-        if row.transition_kind == "next_cycle_proposal"
+        if row.transition_kind == "next_cycle"
         else outcome.get("candidate_completion")
     )
     if (
@@ -13539,8 +14189,6 @@ def _verify_reasoning_payload(
         or expected_transition != transition
         or scientific_outcome.get("outcome_ref")
         != row.scientific_outcome_ref
-        or scientific_outcome.get("disposition")
-        != row.scientific_disposition
         or scientific_outcome.get("stage_run_request_ref") != row.request_ref
         or scientific_outcome.get("cycle_ref") != row.cycle_ref
         or scientific_outcome.get("foreground_epoch")
@@ -13892,10 +14540,14 @@ def _manual_confirmation_receipt(row) -> AcceptanceReceipt:
 
 
 def _normalized_question_content(content: dict[str, object]) -> dict[str, object]:
-    if set(content) != set(QUESTION_FIELDS):
+    keys = set(content)
+    if not set(REQUIRED_QUESTION_FIELDS).issubset(keys) or not keys.issubset(set(QUESTION_FIELDS)):
         raise OwnerConflict("question_proposal_schema_invalid")
     normalized: dict[str, object] = {}
     for field in QUESTION_FIELDS:
+        if field not in content:
+            normalized[field] = ""
+            continue
         value = content[field]
         if not isinstance(value, str):
             raise OwnerConflict(f"{field}_invalid")
@@ -13903,7 +14555,7 @@ def _normalized_question_content(content: dict[str, object]) -> dict[str, object
         if len(value) > QUESTION_FIELD_MAX_LENGTHS[field]:
             raise OwnerConflict(f"{field}_too_long")
         if field in REQUIRED_QUESTION_FIELDS and (
-            not value or value.lower() in _PSEUDO_QUESTION_VALUES
+            not value or is_question_placeholder(value)
         ):
             raise OwnerConflict(f"{field}_required")
         normalized[field] = value
@@ -13997,7 +14649,6 @@ def _reasoning_scientific_candidate_bindings(row) -> dict[str, object]:
             "checkpoint_hash",
             "scientific_outcome_ref",
             "outcome_hash",
-            "scientific_disposition",
             "autonomous_scope_hash",
             "evidence_closure_hash",
             "reviewed_draft_hash",
@@ -14027,6 +14678,24 @@ def _autonomous_question_source_basis_hash(candidate: AcceptedReasoningScientifi
 
 
 def _autonomous_question_content_bindings(row) -> dict[str, object]:
+    if _stored_value(row, "acquisition_mode") == "direct":
+        return {
+            name: _stored_value(row, name)
+            for name in (
+                "acquisition_mode",
+                "source_scientific_outcome_ref",
+                "source_stage_request_ref",
+                "source_cycle_ref",
+                "source_foreground_epoch",
+                "source_quest_ref",
+                "source_question_ref",
+                "autonomous_scope_hash",
+                "proposal_hash",
+                "question_hash",
+                "schema_ref",
+                "request_hash",
+            )
+        }
     return {
         name: _stored_value(row, name)
         for name in (
@@ -14120,7 +14789,6 @@ def _reasoning_content_bindings(row) -> dict[str, object]:
             "payload_hash",
             "scientific_outcome_ref",
             "outcome_hash",
-            "scientific_disposition",
             "transition_kind",
             "transition_ref",
             "transition_hash",
@@ -14336,7 +15004,6 @@ def _accepted_reasoning_scientific_candidate(
         content_ref=row.content_ref,
         scientific_outcome_ref=row.scientific_outcome_ref,
         outcome_hash=row.outcome_hash,
-        scientific_disposition=row.scientific_disposition,
         autonomous_scope_hash=row.autonomous_scope_hash,
         reviewed_draft_hash=row.reviewed_draft_hash,
         review_hash=row.review_hash,
@@ -14632,12 +15299,14 @@ def create_research_memory_receipt_verifier(
     object_store: Path,
     execution_verifier: AttemptExecutionReceiptVerifier | None = None,
     stage_request_verifier: StageRunRequestVerifier | None = None,
+    content_views_root: Path | None = None,
 ) -> SQLiteResearchMemoryReceiptVerifier:
     return SQLiteResearchMemoryReceiptVerifier(
         database,
         object_store,
         execution_verifier,
         stage_request_verifier,
+        content_views_root=content_views_root,
     )
 
 
@@ -14653,6 +15322,7 @@ def create_research_memory_interface(
     manual_confirmation_verifier: ManualQuestionConfirmationVerifier | None = None,
     human_response_verifier: HumanResponseVerifier | None = None,
     stage_request_verifier: StageRunRequestVerifier | None = None,
+    content_views_root: Path | None = None,
 ) -> ResearchMemoryInterface:
     receipt_verifier.bind_reasoning_scientific_decision_verifier(
         quest_verifier
@@ -14669,4 +15339,5 @@ def create_research_memory_interface(
         manual_confirmation_verifier,
         human_response_verifier,
         stage_request_verifier,
+        content_views_root=content_views_root,
     )

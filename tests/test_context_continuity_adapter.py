@@ -6,11 +6,11 @@ import pytest
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.common import canonical_hash
 from meta_research.plan_skill import CodexPlanSkillAdapter, validate_plan_skill_result
-from test_plan_skill_adapter import _request, _plan, _fake_codex, _SequenceRunner
+from test_plan_skill_adapter import _request, _fake_codex, _SequenceRunner, _wire_plan
 
 
 def test_root_finishes_independent_review_before_single_provider_return(tmp_path):
-    runner = _SequenceRunner([{"plan": _plan()}])
+    runner = _SequenceRunner([_wire_plan()])
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     context = _request().context_pack.copy()
     context["cycle_position"] = {"cycle_ref": "cycle:1", "round": 1, "cycle_focus": "Review the exact negative results", "focus_source": {"draft_hash": "a" * 64}}
@@ -72,7 +72,7 @@ def test_failed_preparation_does_not_cache_a_resource_failure(tmp_path, monkeypa
 
 def test_stage_reconciles_exact_request_after_reading_layout_changes(tmp_path, monkeypatch):
     import meta_research.plan_skill as module
-    runner = _SequenceRunner([{"plan": _plan()}])
+    runner = _SequenceRunner([_wire_plan()])
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     request = _request(runtime_binding=adapter.runtime_binding(), job_ref="exact-stage-input")
     first = adapter.generate_draft(request)

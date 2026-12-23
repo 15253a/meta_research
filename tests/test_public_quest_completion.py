@@ -50,13 +50,10 @@ from meta_research.reasoning_skill import (
 
 _QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": (
-        "尚不明确哪种自监督去噪条件能保留稀有形态。"
-    ),
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "研究稀有细胞形态。",
-    "requirements_constraints": "两周内，使用获准 GPU。",
+    "objective": "尚不明确哪种自监督去噪条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "研究稀有细胞形态。",
+    "scope_and_constraints": "低照度荧光显微公开数据。 两周内，使用获准 GPU。",
 }
 
 
@@ -111,26 +108,20 @@ class _NoViableIdeaSkill:
             "kind": "NoViableCandidate",
             "question_ref": request.question_ref,
             "context_pack_ref": request.context_pack_ref,
-            "exploration_scope": "比较当前证据支持的结构保持机制。",
-            "candidate_families_considered": [
-                {
-                    "family": "跨增强结构一致性",
-                    "why_not_viable": (
-                        "当前证据没有可识别稀有形态的代理信号。"
-                    ),
-                    "evidence_refs": [],
-                }
-            ],
-            "evidence_boundary": {
-                "accepted_evidence_refs": [],
-                "supported": "Accepted Question 仅固定了低照度场景。",
-                "inferred": "现有代理目标不足以支持负责的候选。",
-                "unknown": "补充形态标注后能否形成候选仍未知。",
+            "candidates": None,
+            "recommendation": None,
+            "no_viable": {
+                "summary": "当前没有可冻结为实验承诺的机制。",
+                "considered": [
+                    {
+                        "approach": "跨增强结构一致性",
+                        "why_unviable": "当前证据没有可识别稀有形态的代理信号。",
+                    }
+                ],
+                "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
+                "evidence_refs": [],
             },
-            "overturn_conditions": ["接纳包含稀有形态标注的新 Evidence。"],
-            "why_plan_cannot_proceed": (
-                "当前没有可冻结为实验承诺的机制。"
-            ),
+            "notes": "",
         }
         return IdeaSkillDraft(
             draft=outcome,
@@ -180,12 +171,12 @@ class _CandidateCompletionReasoningSkill(ReasoningPrimaryGuidance):
         assert isinstance(research_context, dict)
         graph = research_context["graph_binding"]
         assert isinstance(graph, dict)
-        outcome_ref = "scientific-outcome:" + canonical_hash(
+        outcome_ref = "reasoning_outcome_" + canonical_hash(
             {
                 "stage_request_ref": request.stage_request_ref,
                 "attempt_ref": request.attempt_ref,
             }
-        )[:24]
+        )[:12]
         scientific_outcome: dict[str, object] = {
             "schema_ref": SCIENTIFIC_OUTCOME_SCHEMA_REF,
             "kind": "ScientificOutcomeCandidate",
@@ -196,38 +187,17 @@ class _CandidateCompletionReasoningSkill(ReasoningPrimaryGuidance):
             "quest_ref": request.quest_ref,
             "goal_revision_ref": request.goal_revision_ref,
             "foreground_epoch": request.foreground_epoch,
-            "disposition": "insufficient_evidence",
-            "claim": None,
-            "evidence": [],
-            "missing_evidence": [
-                "No accepted substantive evidence closes the comparison obligation."
+            "essence": "No accepted substantive evidence closes the comparison obligation.",
+            "key_findings": [],
+            "cruxes": [
+                {
+                    "problem": "Required comparison evidence remains missing.",
+                    "why_critical": "Defines the bounded terminal gap for completion.",
+                }
             ],
-            "uncertainty_basis": [],
-            "support_scope": ["The accepted Question within the frozen context."],
-            "limitations": ["No substantive evidence closes the comparison."],
-            "causal_interpretation": {
-                "statement": "No causal interpretation is made.",
-                "attribution_basis_refs": [],
-                "confounders": [],
-            },
-            "research_synthesis": {
-                "cycle": {"cycle_ref": request.cycle_ref, "impact": "Evidence remains missing."},
-                "current_question": {
-                    "question_ref": request.question_ref,
-                    "prior_accepted_outcome_refs": [item["outcome_ref"] for item in graph["prior_current_question_outcomes"]],
-                    "progress": "The missing comparison is now explicit.",
-                },
-                "parent_questions": [
-                    {"question_ref": item["question_ref"], "impact": "unknown", "statement": "No parent impact is supported."}
-                    for item in graph["parent_question_bindings"]
-                ],
-                "quest": {
-                    "quest_ref": request.quest_ref,
-                    "goal_revision_ref": request.goal_revision_ref,
-                    "graph_revision_ref": graph["graph_revision_ref"],
-                    "impact": "The frozen Goal records a bounded terminal gap.",
-                },
-            },
+            "big_picture": "The frozen Goal records a bounded terminal gap.",
+            "reframing": None,
+            "question_impacts": [],
             "is_authoritative": False,
         }
         milestone_refs = [
@@ -236,7 +206,7 @@ class _CandidateCompletionReasoningSkill(ReasoningPrimaryGuidance):
         ]
         completion = {
             "schema_ref": CANDIDATE_COMPLETION_SCHEMA_REF,
-            "kind": "CandidateCompletion",
+            "kind": "complete_quest",
             "source_quest_ref": request.quest_ref,
             "source_cycle_ref": request.cycle_ref,
             "source_reasoning_stage_run_request_ref": request.stage_request_ref,
@@ -250,6 +220,7 @@ class _CandidateCompletionReasoningSkill(ReasoningPrimaryGuidance):
                 "The accepted milestone basis establishes the bounded terminal "
                 "result: required evidence remains missing."
             ),
+            "deliverables": [],
             "is_authoritative": False,
         }
         return {
@@ -412,7 +383,7 @@ def _accepted_candidate(runtime):
     # It is not itself a completion authorization.
     assert view["run"]["completion_receipt"] is None
     assert view["stage_commit"] is None
-    assert view["transition"]["kind"] == "CandidateCompletion"
+    assert view["transition"]["kind"] == "complete_quest"
     request_ref = str(view["stage_run_request"]["request_ref"])
     run = runtime.owners.agent_runtime.query_reasoning_stage_run(request_ref)
     assert run is not None and run.execution is not None
@@ -425,7 +396,7 @@ def _accepted_candidate(runtime):
         decision.outcome_ref,
         decision.receipt,
     )
-    assert binding["transition_kind"] == "candidate_completion"
+    assert binding["transition_kind"] == "complete_quest"
     assert view["transition"]["ref"] == binding["transition_ref"]
     assert view["transition"]["hash"] == binding["transition_hash"]
     assert binding["transition"] == {

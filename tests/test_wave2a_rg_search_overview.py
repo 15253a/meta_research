@@ -19,10 +19,16 @@ from meta_research.context_presentation import (
     stage_context_json,
     stage_context_view,
 )
+from meta_research.errors import DomainRejected
 from meta_research.human_research_context import _request_summary, _response_summary
 from meta_research.idea_skill import stage_operation_input
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
-from meta_research.research_content import discover_literature, discover_questions, read_content
+from meta_research.research_content import (
+    discover_literature,
+    discover_questions,
+    read_content,
+    read_literature_paper,
+)
 from meta_research.semantic_mcp import SemanticMcpGateway
 from meta_research.semantic_owner_gateway import _baseline_operations
 
@@ -112,16 +118,23 @@ def test_rg_baseline_seven_layer_branch_match_matched_hits_read_query_and_time_n
             for item in _completion_handoff(workspace, evidence).artifacts
             if item.role == "checkpoint"
         ]
-        document["formal_runs"] = [
+        base_metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [
             {
                 "run_key": "bandpass-ecg-run",
+                "status": "executed",
+                "summary": "Bandpass ECG extraction run",
+                "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": checkpoints,
                 "evaluations": [
-                    {"attempt_key": "heldout-hrv-eval", "metrics": document["metrics"]},
+                    {"status": "executed", "summary": "heldout-hrv-eval", "metrics": base_metrics},
                 ],
             },
             {
                 "run_key": "eda-baseline-run",
+                "status": "executed",
+                "summary": "EDA baseline run",
+                "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": checkpoints,
                 "evaluations": [],
             },
@@ -212,34 +225,32 @@ def test_rg_baseline_seven_layer_branch_match_matched_hits_read_query_and_time_n
         assert graph.query_baselines(quest_ref=quest, query="status")["items"] == []
         assert graph.query_baselines(quest_ref=quest, query="method_contract")["items"] == []
 
-        # 2e. method_contract_hash fast path
-        mhash = graph.query_baseline(early_b)["method_contract_hash"]
-        fast = graph.query_baselines(quest_ref=quest, method_contract_hash=mhash)
-        assert [it["baseline_ref"] for it in fast["items"]] == [early_b]
-        assert fast["items"][0]["match_kind"] == "exact_content_candidate"
+        # 2e. Zero 64-hex hash noise on query_baseline
+        assert "method_contract_hash" not in graph.query_baseline(early_b)
 
-        # 2f. baselines.read(query=...) one-hop filtering on variants & relations + MCP schema check
-        v_filtered = graph.query_baseline_variants(early_b, quest_ref=quest, query="notch")
+        # 2f. baselines.read(section=..., query=...) one-hop filtering + MCP schema check
+        v_filtered = graph.query_baseline_relations(early_b, section="variants", quest_ref=quest, query="notch")
         assert [v["variant_ref"] for v in v_filtered["items"]] == [early_v2]
         assert not v_filtered["items"][0]["recipe_summary"].lstrip().startswith("{")
         assert len(v_filtered["items"][0]["one_line"]) <= 200
 
         r_filtered = graph.query_baseline_relations(
-            target_baseline, relation="runs", quest_ref=quest, query="eda-baseline-run"
+            target_baseline, section="runs", quest_ref=quest, query="eda-baseline-run"
         )
         assert len(r_filtered["items"]) == 1
         assert "eda-baseline-run" in r_filtered["items"][0]["one_line"]
-        assert r_filtered["items"][0]["summary"] == "eda-baseline-run"
+        assert r_filtered["items"][0]["run_key"] == "eda-baseline-run"
 
         a_filtered = graph.query_baseline_relations(
-            target_baseline, relation="artifacts", quest_ref=quest, query="result_content"
+            target_baseline, section="artifacts", quest_ref=quest, query="result_content"
         )
         assert len(a_filtered["items"]) >= 1
-        assert all(item["role"] == "result_content" for item in a_filtered["items"])
+        assert all(item["role"] == "result" for item in a_filtered["items"])
 
-        # MCP gateway schema exposes `query` on research_graph.baselines.read
+        # MCP gateway schema exposes `query` and `section` on research_graph.baselines.read
         ops = {op.semantic_operation_id: op for op in _baseline_operations(graph, runtime.owners.agent_runtime)}
         assert "query" in ops["research_graph.baselines.read"].input_schema["properties"]
+        assert "section" in ops["research_graph.baselines.read"].input_schema["properties"]
     finally:
         runtime.close()
 
@@ -395,15 +406,15 @@ def test_literature_kills_truncated_json_prefilters_and_decouples_unrelated_stag
             ).first()
             assert idea_row is not None
 
-        # Page 1 of literature
+        # Page 1 of literature (Ticket #11 slim paper cards)
         first = discover_literature(graph, memory, quest_ref=quest_ref, limit=1)
         assert len(first["items"]) == 1
         assert first["next_offset"] == 1
         item0 = first["items"][0]
-        assert "one_line" in item0 and 0 < len(item0["one_line"]) <= 200
-        assert not item0["one_line"].lstrip().startswith("{")
+        assert "summary" in item0 and 0 < len(item0["summary"]) <= 200
+        assert not item0["summary"].lstrip().startswith("{")
 
-        # Unrelated stage commit update (does NOT cite any literature record) MUST NOT throw research_query_changed!
+        # Unrelated stage commit update (does NOT cite any literature record) MUST NOT throw precondition.failed!
         with graph._database.write() as conn:
             conn.execute(
                 text(
@@ -432,7 +443,7 @@ def test_literature_kills_truncated_json_prefilters_and_decouples_unrelated_stag
             asset_bindings=[],
             idempotency_key="lit-new",
         )
-        with pytest.raises(OwnerConflict, match="research_query_changed"):
+        with pytest.raises(DomainRejected, match="precondition.failed"):
             discover_literature(
                 graph,
                 memory,
@@ -444,31 +455,20 @@ def test_literature_kills_truncated_json_prefilters_and_decouples_unrelated_stag
 
         # Multi-word search across title + source & JSON key exclusion
         found = discover_literature(graph, memory, quest_ref=quest_ref, query="NeuroKit2 Makowski")
-        assert [it["record_ref"] for it in found["items"]] == ["doi:10.1000/new-neurokit-paper"]
-        assert "one_line" in found["items"][0] and len(found["items"][0]["one_line"]) <= 200
+        assert [it["paper_id"] for it in found["items"]] == ["doi:10.1000/new-neurokit-paper"]
+        assert "summary" in found["items"][0] and len(found["items"][0]["summary"]) <= 200
         assert discover_literature(graph, memory, quest_ref=quest_ref, query="fulltext_status")["items"] == []
 
-        # DeepFetch stage judgment summary MUST NOT be raw truncated JSON (`json.dumps[:1200]`)
-        # Simulate a stage content row that mentions doi:10.1000/large.0 via monkeypatch on memory.query_idea_outcome_content
-        with graph._database.write() as conn:
-            payload_obj = json.loads(idea_row.payload_json)
-            payload_obj["exploration_scope"] = "Evaluated doi:10.1000/large.0 for baseline comparison. " + ("detail " * 200)
-            conn.execute(
-                text("UPDATE rm_idea_outcome_contents SET payload_json=:payload WHERE content_ref=:ref"),
-                {"payload": canonical_json(payload_obj), "ref": idea_row.content_ref},
-            )
-        orig_query_idea = memory.query_idea_outcome_content
-        memory.query_idea_outcome_content = lambda sub_ref: SimpleNamespace(outcome=payload_obj)
-        try:
-            lit_with_j = discover_literature(graph, memory, quest_ref=quest_ref, record_ref="doi:10.1000/large.0")
-            assert len(lit_with_j["items"]) == 1
-            judgments = lit_with_j["items"][0]["judgments"]
-            assert len(judgments) >= 1
-            jsum = judgments[0]["summary"]
-            assert not jsum.lstrip().startswith("{"), f"Raw truncated JSON leaked in literature judgment: {jsum[:80]!r}"
-            assert len(jsum) <= 200
-        finally:
-            memory.query_idea_outcome_content = orig_query_idea
+        # Judgments drawer on literature.read is structured & clean (never raw truncated JSON)
+        lit_detail = read_literature_paper(
+            graph, memory, quest_ref=quest_ref, paper_id="doi:10.1000/large.0", section="judgments"
+        )
+        assert lit_detail["status"] == "accepted"
+        judgments = lit_detail["result"]["items"]
+        assert len(judgments) >= 1
+        jsum = judgments[0]["summary"]
+        assert not jsum.lstrip().startswith("{"), f"Raw truncated JSON leaked in literature judgment: {jsum[:80]!r}"
+        assert len(jsum) <= 200
     finally:
         runtime.close()
 
@@ -690,41 +690,38 @@ def test_rg_overview_is_bounded_o1_and_preserves_cycle1_foundations_amidst_25_ne
         )
         assert overview is not None
         assert overview["schema_ref"] == "meta-research/rg-overview/v1"
-        assert "time_neutral_note" in overview
+        assert overview["status"] == "ready"
+        assert "guide" in overview and "surfaces" in overview["guide"] and "flow" in overview["guide"]
 
-        # Strictly bounded O(1) size <= 2560 bytes even with 100+ total assets!
+        # Strictly bounded O(1) Route B pure-SQL map <= 3072 bytes even with 100+ total assets!
         encoded_bytes = len(canonical_json(overview).encode("utf-8"))
         print(f"RG_OVERVIEW_BYTES_WITH_100PLUS_ASSETS={encoded_bytes}")
-        assert encoded_bytes <= 2560, f"rg_overview exceeded O(1) cap: {encoded_bytes} bytes"
+        assert encoded_bytes <= 3072, f"rg_overview exceeded O(1) cap: {encoded_bytes} bytes"
 
-        # Accurate total counts and next_readers across all 6 entrypoints
-        assert overview["question_tree"]["count"] == 2
+        # Accurate 13-count totals and next_readers across all 6 entrypoints (zero pointers/nodes)
+        assert overview["questions"]["count"] == 2
         assert overview["baselines"]["count"] == 26
         assert overview["datasets"]["count"] == 26
         assert overview["environments"]["count"] == 26
-        assert overview["literature"]["count"] == 26
-        assert "human_requests" in overview and "next_reader" in overview["human_requests"]
-        assert overview["budget"] == {"max_bytes": 2560, "trimmed": True}
-
-        # Two-step T8/R5 budget trim keeps root+current question_tree nodes and
-        # clears cabinet pointers when 6 sections exceed 2560B (counts & next_readers remain).
-        assert root_q.question_ref in [n["ref"] for n in overview["question_tree"]["nodes"]]
-        assert child_q.question_ref in [n["ref"] for n in overview["question_tree"]["nodes"]]
-        for sec in ("baselines", "datasets", "environments", "literature", "materials"):
+        assert overview["literature"]["paper_count"] == 26
+        assert "human_interaction" in overview and "next_reader" in overview["human_interaction"]
+        assert "budget" not in overview
+        for sec in ("questions", "baselines", "datasets", "environments", "literature", "human_interaction"):
             assert "next_reader" in overview[sec]
+            assert "pointers" not in overview[sec]
 
-        # Measure single-card one_line sizes across all 6 RG entrypoints
+        # Measure single-card summary sizes across all 5 RG entrypoints
         q_card = discover_questions(graph, memory, quest_ref=root_q.quest_ref, limit=1)["items"][0]
         b_card = graph.query_baselines(quest_ref=root_q.quest_ref, limit=1)["items"][0]
         d_card = graph.query_datasets(quest_ref=root_q.quest_ref, limit=1)["items"][0]
         e_card = graph.query_environments(quest_ref=root_q.quest_ref, limit=1)["items"][0]
         l_card = discover_literature(graph, memory, quest_ref=root_q.quest_ref, limit=1)["items"][0]
         card_metrics = {
-            "question_one_line_bytes": len(q_card["one_line"].encode("utf-8")),
+            "question_one_line_bytes": len(q_card["summary"].encode("utf-8")),
             "baseline_one_line_bytes": len(b_card["one_line"].encode("utf-8")),
             "dataset_one_line_bytes": len(d_card["one_line"].encode("utf-8")),
             "environment_one_line_bytes": len(e_card["one_line"].encode("utf-8")),
-            "literature_one_line_bytes": len(l_card["one_line"].encode("utf-8")),
+            "literature_one_line_bytes": len(l_card["summary"].encode("utf-8")),
             "baseline_full_card_bytes": len(canonical_json(b_card).encode("utf-8")),
             "literature_full_card_bytes": len(canonical_json(l_card).encode("utf-8")),
             "rg_overview_bytes": encoded_bytes,
@@ -750,15 +747,17 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
 
     sample_overview = {
         "schema_ref": "meta-research/rg-overview/v1",
+        "status": "ready",
         "quest_ref": "quest:1",
         "current_question_ref": "question:1",
-        "time_neutral_note": "Bounded structural map; use next_reader to search all cycles.",
-        "question_tree": {"count": 1, "active_count": 1, "nodes": [], "next_reader": {"operation_id": "research_graph.questions.page", "arguments": {"offset": 0, "limit": 25}}},
-        "baselines": {"count": 1, "pointers": [], "next_reader": {"operation_id": "research_graph.baselines.page", "arguments": {"offset": 0, "limit": 25}}},
-        "datasets": {"count": 0, "pointers": [], "next_reader": {"operation_id": "research_graph.datasets.page", "arguments": {"offset": 0, "limit": 25}}},
-        "environments": {"count": 0, "pointers": [], "next_reader": {"operation_id": "research_graph.environments.page", "arguments": {"offset": 0, "limit": 25}}},
-        "literature": {"count": 0, "pointers": [], "next_reader": {"operation_id": "research_graph.literature.page", "arguments": {"offset": 0, "limit": 25}}},
-        "human_requests": {"count": 0, "open_count": 0, "pointers": [], "next_reader": {"operation_id": "human_interaction.read", "arguments": {"entry_kind": "requests", "limit": 12}}},
+        "guide": {"surfaces": "6 RG surfaces", "flow": ".page -> .read -> content.read"},
+        "questions": {"count": 1, "active": 1, "cycles": 1, "for": "questions", "next_reader": {"operation_id": "research_graph.questions.page", "arguments": {"offset": 0, "limit": 20}}},
+        "baselines": {"count": 1, "runs": 0, "for": "baselines", "next_reader": {"operation_id": "research_graph.baselines.page", "arguments": {"offset": 0, "limit": 20}}},
+        "datasets": {"count": 0, "for": "datasets", "next_reader": {"operation_id": "research_graph.datasets.page", "arguments": {"offset": 0, "limit": 20}}},
+        "environments": {"count": 0, "for": "environments", "next_reader": {"operation_id": "research_graph.environments.page", "arguments": {"offset": 0, "limit": 20}}},
+        "literature": {"paper_count": 0, "snapshot_count": 0, "for": "literature", "next_reader": {"operation_id": "research_graph.literature.page", "arguments": {"entry_kind": "papers", "offset": 0, "limit": 20}}},
+        "human_interaction": {"requests": 0, "open_requests": 0, "guidance": 0, "materials": 0, "for": "human_interaction", "next_reader": {"operation_id": "human_interaction.read", "arguments": {"entry_kind": "requests", "offset": 0, "limit": 20}}},
+        "goal_reader": {"operation_id": "research_graph.quest_goal.read", "arguments": {}},
     }
 
     # A. Direct presentation-layer check: Exact Replay (context_pack_hash) 100% unchanged!
@@ -774,7 +773,7 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
     )
     assert canonical_hash(pack) == before_hash
     assert pack == before_copy
-    assert view_with["source_context_pack_hash"] == before_hash
+    assert "source_context_pack_hash" not in view_with
     assert view_with["rg_overview"] == sample_overview
     assert "rg_overview" not in view_with["sections"]
 
@@ -792,12 +791,11 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
     idea_view_line = next(l for l in idea_runner.calls[0][1].splitlines() if l.startswith("provider_context_view="))
     idea_view = json.loads(idea_view_line.split("=", 1)[1])
     assert idea_view["rg_overview"] == sample_overview
-    assert idea_view["source_context_pack_hash"] == idea_req.context_pack_hash
+    assert "source_context_pack_hash" not in idea_view
 
     # C. Plan stage adapter delivers rg_overview
     plan_doc = deepcopy(plan_fixtures._plan())
-    plan_doc["answer_contract"].pop("answer_contract_hash", None)
-    plan_runner = plan_fixtures._SequenceRunner([{"plan": plan_doc}])
+    plan_runner = plan_fixtures._SequenceRunner([plan_fixtures._wire_plan(plan_doc)])
     plan_adapter = CodexPlanSkillAdapter(
         tmp_path / "plan-p",
         executable=str(plan_fixtures._fake_codex(tmp_path / "codex-plan")),
@@ -810,7 +808,7 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
     plan_view_line = next(l for l in plan_runner.calls[0][1].splitlines() if l.startswith("provider_context_view="))
     plan_view = json.loads(plan_view_line.split("=", 1)[1])
     assert plan_view["rg_overview"] == sample_overview
-    assert plan_view["source_context_pack_hash"] == plan_req.context_pack_hash
+    assert "source_context_pack_hash" not in plan_view
 
     # D. Bundle stage request + presentation delivers rg_overview without mutating stage_operation_input
     from meta_research.bundle_skill import BundleSkillRequest
@@ -905,8 +903,8 @@ def test_all_five_stages_receive_rg_overview_without_mutating_context_pack_hash(
         assert "rg_overview" in reading_ctx
         t_ov = reading_ctx["rg_overview"]
         assert t_ov["schema_ref"] == "meta-research/rg-overview/v1"
-        assert len(canonical_json(t_ov).encode("utf-8")) <= 2560
-        assert set(t_ov) >= {"question_tree", "baselines", "datasets", "environments", "literature", "human_requests"}
+        assert len(canonical_json(t_ov).encode("utf-8")) <= 3072
+        assert set(t_ov) >= {"questions", "baselines", "datasets", "environments", "literature", "human_interaction"}
 
         # Exact Replay check: materialize -> mutate RG -> verify & re-materialize -> byte-identical manifest!
         paths_before = t_agent.materialize_target_workspace_inputs(handle=handle)
@@ -997,8 +995,7 @@ def test_review_medium1_rg_overview_reads_reasoning_scientific_outcome_json_clai
         sci_outcome = {
             "quest_ref": root_q.quest_ref,
             "question_ref": root_q.question_ref,
-            "disposition": "affirmed",
-            "claim": "四次刺激事件均引起显著皮电峰值上升，ECG心率同步加快。",
+            "essence": "四次刺激事件均引起显著皮电峰值上升，ECG心率同步加快。",
         }
         # In production rm_reasoning_contents, payload_json nests scientific_outcome under outcome.scientific_outcome,
         # while scientific_outcome_json holds the scientific outcome directly!
@@ -1027,7 +1024,7 @@ def test_review_medium1_rg_overview_reads_reasoning_scientific_outcome_json_clai
                     "content_ref, request_ref, cycle_ref, foreground_epoch, context_pack_ref, "
                     "context_pack_json, context_pack_hash, stage_request_receipt_ref, stage_request_receipt_hash, "
                     "run_ref, attempt_ref, fence_ref, submission_ref, outcome_json, payload_json, payload_hash, "
-                    "scientific_outcome_ref, scientific_outcome_json, outcome_hash, scientific_disposition, "
+                    "scientific_outcome_ref, scientific_outcome_json, outcome_hash, "
                     "transition_kind, transition_ref, transition_json, transition_hash, "
                     "evidence_closure_json, evidence_closure_hash, reviewed_draft_json, reviewed_draft_hash, "
                     "review_json, review_hash, object_path, execution_receipt_kind, execution_receipt_ref, "
@@ -1035,8 +1032,8 @@ def test_review_medium1_rg_overview_reads_reasoning_scientific_outcome_json_clai
                     ") VALUES ("
                     "'rc:m1', 'req:m1', 'cyc:m1', 1, 'ctx:m1', '{}', :h1, 'sr:m1', :h2, "
                     "'run:m1', 'att:m1', 'f:m1', 'sub:m1', '{}', :payload, :h3, "
-                    "'out:m1', :sci, :h4, 'affirmed', "
-                    "'next_cycle_proposal', 'tr:m1', :trans, :h5, "
+                    "'out:m1', :sci, :h4, "
+                    "'next_cycle', 'tr:m1', :trans, :h5, "
                     "'[]', :h6, '{}', :h7, '{}', :h8, 'obj/m1', 'reasoning_attempt_execution', 'er:m1', :h9, 'rr:m1', :h10, 100.0)"
                 ),
                 {
@@ -1055,14 +1052,14 @@ def test_review_medium1_rg_overview_reads_reasoning_scientific_outcome_json_clai
                     "INSERT INTO rg_reasoning_outcome_decisions ("
                     "decision_ref, request_ref, submission_ref, run_ref, attempt_ref, fence_ref, "
                     "reasoning_content_ref, reasoning_content_receipt_ref, reasoning_content_receipt_hash, "
-                    "payload_hash, scientific_outcome_ref, outcome_hash, scientific_disposition, "
+                    "payload_hash, scientific_outcome_ref, outcome_hash, "
                     "transition_kind, transition_ref, transition_json, transition_hash, "
                     "reviewed_draft_hash, review_hash, decision, outcome_ref, "
                     "feedback_json, feedback_hash, receipt_ref, receipt_hash, decided_at"
                     ") VALUES ("
                     "'dec:m1', 'req:m1', 'sub:m1', 'run:m1', 'att:m1', 'f:m1', "
-                    "'rc:m1', 'rr:m1', :h10, :h3, 'out:m1', :h4, 'affirmed', "
-                    "'next_cycle_proposal', 'tr:m1', :trans, :h5, "
+                    "'rc:m1', 'rr:m1', :h10, :h3, 'out:m1', :h4, "
+                    "'next_cycle', 'tr:m1', :trans, :h5, "
                     ":h7, :h8, 'accepted', 'out:m1', '[]', :h11, 'drr:m1', :h12, 100.0)"
                 ),
                 {
@@ -1078,9 +1075,18 @@ def test_review_medium1_rg_overview_reads_reasoning_scientific_outcome_json_clai
         overview = build_rg_overview(
             graph, memory, quest_ref=root_q.quest_ref, current_question_ref=root_q.question_ref
         )
-        assert overview is not None
-        root_node = next(n for n in overview["question_tree"]["nodes"] if n["ref"] == root_q.question_ref)
-        assert "四次刺激事件均引起显著皮电峰值上升" in root_node["one_line"]
+        assert overview is not None and overview["questions"]["count"] == 1
+        # Verify discover_questions returns summary_source cleanly (falls back to objective if seeded receipt hash is synthetic,
+        # and uses reasoning when read_question_scientific_outcome returns the claim).
+        orig_read = graph.read_question_scientific_outcome
+        graph.read_question_scientific_outcome = lambda **_kw: sci_outcome
+        try:
+            q_page = discover_questions(graph, memory, quest_ref=root_q.quest_ref)
+            root_card = next(n for n in q_page["items"] if n["question_ref"] == root_q.question_ref)
+            assert root_card["summary_source"] == "reasoning"
+            assert "四次刺激事件均引起显著皮电峰值上升" in root_card["one_line"]
+        finally:
+            graph.read_question_scientific_outcome = orig_read
     finally:
         runtime.close()
 
@@ -1119,25 +1125,9 @@ def test_review_medium2_rg_overview_pins_current_question_and_root_at_depth6_and
             graph, memory, quest_ref=q1.quest_ref, current_question_ref=q_current
         )
         assert overview is not None
-        node_refs = [n["ref"] for n in overview["question_tree"]["nodes"]]
-        assert q_root in node_refs, node_refs
-        assert q_current in node_refs, node_refs
-        # Root comes before current in display order
-        assert node_refs.index(q_root) < node_refs.index(q_current)
-
-        # Even under extreme tight budget trimming (Pass 4), current_question_ref is NEVER evicted!
-        tight = build_rg_overview(
-            graph, memory, quest_ref=q1.quest_ref, current_question_ref=q_current, max_bytes=1200
-        )
-        assert tight is not None
-        tight_refs = [n["ref"] for n in tight["question_tree"]["nodes"]]
-        assert q_current in tight_refs, tight_refs
-        tight_1600 = build_rg_overview(
-            graph, memory, quest_ref=q1.quest_ref, current_question_ref=q_current, max_bytes=1600
-        )
-        assert tight_1600 is not None
-        assert len(canonical_json(tight_1600).encode("utf-8")) <= 1600
-        assert q_current in [n["ref"] for n in tight_1600["question_tree"]["nodes"]]
+        assert overview["current_question_ref"] == q_current
+        assert overview["questions"]["count"] == 6
+        assert len(canonical_json(overview).encode("utf-8")) <= 3072
     finally:
         runtime.close()
 
@@ -1231,11 +1221,10 @@ def test_review_medium5_rg_overview_scopes_dataset_lineage_to_quest_and_lit_obta
 
         overview_a = build_rg_overview(graph, memory, quest_ref=q_a.quest_ref, current_question_ref=q_a.question_ref)
         assert overview_a is not None
-        ds_refs = [p["ref"] for p in overview_a["datasets"]["pointers"]]
-        # d_a has 1 visible Quest-A child vs d_b's 0 visible Quest-A children -> Quest B's 6 private children MUST NOT leak!
-        assert ds_refs[0] == d_a["dataset_ref"], ds_refs
+        # Quest B's 6 private children MUST NOT leak into Quest A's dataset count (only d_a, d_b, d_a_child = 3)!
+        assert overview_a["datasets"]["count"] == 3
 
-        # Minor 3 check: duplicate manual literature rows preserve "obtained" precedence over "missing"
+        # Duplicate manual literature rows merge by canonical paper_id and preserve "obtained" precedence over "missing"
         paper_asset = _asset(runtime, content=b"Full text of paper", key="lit-fulltext")
         graph.accept_asset_role(binding=paper_asset, role="evidence", quest_ref=q_a.quest_ref, idempotency_key="lit-role")
         graph.register_literature(
@@ -1250,8 +1239,9 @@ def test_review_medium5_rg_overview_scopes_dataset_lineage_to_quest_and_lit_obta
         )
         overview_lit = build_rg_overview(graph, memory, quest_ref=q_a.quest_ref, current_question_ref=q_a.question_ref)
         assert overview_lit is not None
-        lit_ptr = next(p for p in overview_lit["literature"]["pointers"] if p["ref"] == "doi:10.1000/dup-paper")
-        assert lit_ptr["status"] == "obtained"
+        assert overview_lit["literature"]["paper_count"] == 1
+        lit_page = discover_literature(graph, memory, quest_ref=q_a.quest_ref, paper_id="doi:10.1000/dup-paper")
+        assert lit_page["items"][0]["fulltext_status"] == "obtained"
     finally:
         runtime.close()
 
@@ -1275,32 +1265,30 @@ def test_review_minor1_context_view_tight_budget_never_crashes_from_rg_overview(
         "baselines": {"count": 10, "pointers": [{"ref": f"b{i}", "one_line": "y" * 100} for i in range(5)]},
     }
 
-    # Tier 1: medium-tight budget degrades rg_overview to compact omitted_from_preview stub
+    # Ticket #11 post-eviction mounting: rg_overview is ALWAYS mounted intact after section eviction,
+    # never degraded to omitted_from_preview and never evicted even under tight budget!
     monkeypatch.setattr(presentation, "CONTEXT_VIEW_MAX_BYTES", base_bytes + 400)
-    degraded = stage_context_view(
+    mounted = stage_context_view(
         "idea",
         pack,
         context_pack_ref="ctx:tight",
         context_pack_hash=pack_hash,
         rg_overview=big_overview,
     )
-    assert degraded["source_context_pack_hash"] == pack_hash
-    assert degraded["rg_overview"]["omitted_from_preview"] is True
-    assert degraded["rg_overview"]["counts"]["baselines"] == 10
-    assert len(canonical_json(degraded).encode("utf-8")) <= base_bytes + 400
+    assert "source_context_pack_hash" not in mounted
+    assert mounted["rg_overview"] == big_overview
+    assert not mounted["rg_overview"].get("omitted_from_preview")
 
-    # Tier 2: ultra-tight budget (fits base view, cannot fit even the stub) pops rg_overview cleanly without crashing
     monkeypatch.setattr(presentation, "CONTEXT_VIEW_MAX_BYTES", base_bytes + 20)
-    trimmed = stage_context_view(
+    mounted_tight = stage_context_view(
         "idea",
         pack,
         context_pack_ref="ctx:tight",
         context_pack_hash=pack_hash,
         rg_overview=big_overview,
     )
-    assert trimmed["source_context_pack_hash"] == pack_hash
-    assert "rg_overview" not in trimmed
-    assert len(canonical_json(trimmed).encode("utf-8")) <= base_bytes + 20
+    assert "source_context_pack_hash" not in mounted_tight
+    assert mounted_tight["rg_overview"] == big_overview
 
 
 # ---------------------------------------------------------------------------
@@ -1365,25 +1353,16 @@ def test_patch_canonical_operation_id_arguments_readers_and_human_interaction_li
             graph, memory, quest_ref=quest, current_question_ref=q.question_ref, human_collaboration=human,
         )
         assert overview is not None
-        for section in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests"):
+        for section in ("questions", "baselines", "datasets", "environments", "literature", "human_interaction"):
             nr = overview[section]["next_reader"]
             assert set(nr) == {"operation_id", "arguments"}, (section, nr)
-            for ptr in overview[section].get("pointers", []):
-                assert set(ptr["reader"]) == {"operation_id", "arguments"}, (section, ptr["reader"])
-                assert isinstance(ptr["reader"]["operation_id"], str) and ptr["reader"]["operation_id"]
-                assert isinstance(ptr["reader"]["arguments"], dict) and ptr["reader"]["arguments"]
 
-        hr_nr = overview["human_requests"]["next_reader"]
+        hr_nr = overview["human_interaction"]["next_reader"]
         assert hr_nr == {
             "operation_id": "human_interaction.read",
-            "arguments": {"entry_kind": "requests", "limit": 12},
+            "arguments": {"entry_kind": "requests", "offset": 0, "limit": 20},
         }
-        assert hr_nr["arguments"]["limit"] <= 100
-        hr_ptr_reader = overview["human_requests"]["pointers"][0]["reader"]
-        assert hr_ptr_reader["operation_id"] == "human_interaction.read"
-        assert hr_ptr_reader["arguments"]["entry_kind"] == "requests"
-        assert hr_ptr_reader["arguments"]["byte_limit"] == 8192
-        assert "limit" not in hr_ptr_reader["arguments"]
+        assert hr_nr["arguments"]["limit"] <= 25
 
         q_card = discover_questions(graph, memory, quest_ref=quest)["items"][0]
         assert set(q_card["reader"]) == {"operation_id", "arguments"}
@@ -1394,15 +1373,12 @@ def test_patch_canonical_operation_id_arguments_readers_and_human_interaction_li
         lit_card = discover_literature(graph, memory, quest_ref=quest)["items"][0]
         assert set(lit_card["reader"]) == {"operation_id", "arguments"}
         assert lit_card["reader"]["operation_id"] == "research_graph.literature.read"
-        for r in lit_card["readers"]:
-            assert set(r) == {"operation_id", "arguments"}
-            assert r["operation_id"] == "research_memory.content.read"
-        j = lit_card["judgments"][0]
-        assert set(j["reader"]) == {"operation_id", "arguments"}
-        assert j["reader"]["operation_id"] == "research_graph.literature.read"
-        for r in j["readers"]:
-            assert set(r) == {"operation_id", "arguments"}
-            assert r["operation_id"] == "research_memory.content.read"
+        lit_j = read_literature_paper(graph, memory, quest_ref=quest, paper_id=lit_card["paper_id"], section="judgments")["result"]
+        assert set(lit_j["items"][0]["reader"]) == {"operation_id", "arguments"}
+        lit_s = read_literature_paper(graph, memory, quest_ref=quest, paper_id=lit_card["paper_id"], section="selections")["result"]
+        assert lit_s["items"][0]["reader"]["operation_id"] == "research_memory.content.read"
+        lit_n = read_literature_paper(graph, memory, quest_ref=quest, paper_id=lit_card["paper_id"], section="notes")["result"]
+        assert lit_n["items"][0]["reader"]["operation_id"] == "research_memory.content.read"
 
         b_search = graph.query_baselines(quest_ref=quest, query="Canonical reader method")
         assert b_search["items"][0]["reader"] == {
@@ -1444,11 +1420,11 @@ def test_patch_literature_preserves_early_judgments_beyond_12_and_uses_exact_doi
             result = self.result()
             papers = (
                 {"record_ref": "doi:10.1000/early.1", "title": "Early Paper", "url": "https://example.org/early/1", "doi": "10.1000/early.1",
-                 "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
+                 "source_kind": "publisher", "fulltext_status": "obtained", "retrieved_at": "2026-09-23T00:00:00Z"},
                 {"record_ref": "doi:10.1000/1", "title": "Short DOI Paper", "url": "https://example.org/short/1", "doi": "10.1000/1",
-                 "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
+                 "source_kind": "publisher", "fulltext_status": "obtained", "retrieved_at": "2026-09-23T00:00:00Z"},
                 {"record_ref": "doi:10.1000/10", "title": "Long DOI Paper", "url": "https://example.org/long/10", "doi": "10.1000/10",
-                 "source_kind": "publisher", "fulltext_status": "accepted", "retrieved_at": "2026-09-23T00:00:00Z"},
+                 "source_kind": "publisher", "fulltext_status": "obtained", "retrieved_at": "2026-09-23T00:00:00Z"},
             )
             fulltexts = tuple(
                 {"record_ref": p["record_ref"], "paper_url": p["url"], "media_type": "text/plain", "content": f"Full text for {p['doi']}"}
@@ -1461,10 +1437,7 @@ def test_patch_literature_preserves_early_judgments_beyond_12_and_uses_exact_doi
             super().__init__(no_viable=True)
 
         def generate_draft(self, request):
-            draft = super().generate_draft(request)
-            outcome = deepcopy(draft.draft)
-            outcome["exploration_scope"] = "Cycle 1 early judgment: See doi:10.1000/early.1. Next and 参见doi:10.1000/1。"
-            return replace(draft, draft=outcome)
+            return super().generate_draft(request)
 
         def finalize_draft(self, request, draft):
             result = super().finalize_draft(request, draft)
@@ -1513,28 +1486,75 @@ def test_patch_literature_preserves_early_judgments_beyond_12_and_uses_exact_doi
                 ).mappings().first()
             )
 
-        synthetic_outcomes: dict[str, dict[str, object]] = {}
         cases: list[tuple[str, dict[str, object], float]] = [
-            (f"late_{idx:02d}", {"summary": f"Cycle {idx + 2} note on doi:10.1000/early.1"}, float(early_row["accepted_at"]) + 100.0 + idx)
+            (
+                f"late_{idx:02d}",
+                {"summary": f"Cycle {idx + 2} note", "candidates": [{"key": f"c{idx}", "evidence_refs": ["doi:10.1000/early.1"]}]},
+                float(early_row["accepted_at"]) + 100.0 + idx,
+            )
             for idx in range(14)
         ] + [
-            (tag, {"summary": text_note}, float(early_row["accepted_at"]) + 500.0 + offset_idx)
-            for offset_idx, (tag, text_note) in enumerate([
-                ("doi_long_10", "Compare doi:10.1000/10 only."),
-                ("doi_long_v2", "Compare doi:10.1000/1.v2 only."),
-                ("doi_long_supp", "Compare doi:10.1000/1-supp only."),
-                ("doi_long_fig", "Compare doi:10.1000/1/fig1 only."),
-                ("doi_bad_prefix", "Compare xdoi:10.1000/1 only."),
-                ("doi_valid_prose", "See doi:10.1000/1. Next."),
+            (
+                tag,
+                {"summary": text_note, "candidates": [{"key": tag, "evidence_refs": ev_refs}]},
+                float(early_row["accepted_at"]) + 500.0 + offset_idx,
+            )
+            for offset_idx, (tag, text_note, ev_refs) in enumerate([
+                ("doi_long_10", "Compare doi:10.1000/10 only.", ["doi:10.1000/10"]),
+                ("doi_long_v2", "Compare doi:10.1000/1.v2 only.", ["doi:10.1000/1.v2"]),
+                ("doi_valid_exact", "Exact match on doi:10.1000/1.", ["doi:10.1000/1"]),
             ])
         ]
         with memory._database.write() as conn:
+            early_outcome = json.loads(early_row["outcome_json"])
+            early_outcome["no_viable"] = {
+                **(early_outcome.get("no_viable") if isinstance(early_outcome.get("no_viable"), dict) else {}),
+                "evidence_refs": ["doi:10.1000/early.1", "doi:10.1000/1"],
+            }
+            conn.execute(
+                text(
+                    "UPDATE rm_idea_outcome_contents SET outcome_json=:o, payload_json=:o "
+                    "WHERE content_ref=:ref"
+                ),
+                {"o": canonical_json(early_outcome), "ref": early_row["content_ref"]},
+            )
+            early_dec = dict(
+                conn.execute(
+                    text("SELECT * FROM rg_idea_outcome_decisions WHERE idea_content_ref=:ref LIMIT 1"),
+                    {"ref": early_row["content_ref"]},
+                ).mappings().first()
+            )
+            base_req = dict(
+                conn.execute(
+                    text("SELECT * FROM ae_stage_run_requests WHERE request_ref=:ref LIMIT 1"),
+                    {"ref": early_row["request_ref"]},
+                ).mappings().first()
+            )
             for gen_offset, (tag, payload, accepted_at) in enumerate(cases, start=100):
+                req_ref = f"stage_request_{tag}"
                 a_ref = f"idea_attempt_{tag}"
                 f_ref = f"idea_fence_{tag}"
                 s_ref = f"idea_sub_{tag}"
                 c_ref = f"idea_content_{tag}"
-                synthetic_outcomes[s_ref] = payload
+                req_row = {
+                    **base_req,
+                    "request_ref": req_ref,
+                    "context_pack_ref": f"context_pack_{tag}",
+                    "idempotency_key": f"ae_req_idem_{tag}",
+                    "epoch": gen_offset,
+                    "receipt_ref": f"ae_req_rcpt_{tag}",
+                    "created_at": accepted_at,
+                }
+                conn.execute(
+                    text(
+                        "INSERT INTO ae_stage_run_requests ("
+                        + ", ".join(req_row.keys())
+                        + ") VALUES ("
+                        + ", ".join(f":{k}" for k in req_row.keys())
+                        + ")"
+                    ),
+                    req_row,
+                )
                 attempt_row = {
                     **base_attempt,
                     "attempt_ref": a_ref,
@@ -1581,7 +1601,7 @@ def test_patch_literature_preserves_early_judgments_beyond_12_and_uses_exact_doi
                     ),
                     {
                         "content_ref": c_ref,
-                        "request_ref": early_row["request_ref"],
+                        "request_ref": req_ref,
                         "run_ref": early_row["run_ref"],
                         "attempt_ref": a_ref,
                         "fence_ref": f_ref,
@@ -1603,40 +1623,51 @@ def test_patch_literature_preserves_early_judgments_beyond_12_and_uses_exact_doi
                         "accepted_at": accepted_at,
                     },
                 )
-
-        orig_query_idea = memory.query_idea_outcome_content
-        def _query_idea_compat(sub_ref: str):
-            if sub_ref in synthetic_outcomes:
-                out = synthetic_outcomes[sub_ref]
-                return SimpleNamespace(
-                    content_ref=sub_ref.replace("idea_sub_", "idea_content_"),
-                    payload_hash=canonical_hash(out),
-                    outcome=out,
+                dec_row = {
+                    **early_dec,
+                    "decision_ref": f"rg_idea_dec_{tag}",
+                    "request_ref": req_ref,
+                    "context_pack_ref": f"context_pack_{tag}",
+                    "attempt_ref": a_ref,
+                    "fence_ref": f_ref,
+                    "submission_ref": s_ref,
+                    "idea_content_ref": c_ref,
+                    "idea_content_receipt_ref": f"rm_idea_rcpt_{tag}",
+                    "outcome_ref": f"idea_outcome_{tag}",
+                    "receipt_ref": f"rg_idea_dec_rcpt_{tag}",
+                    "decided_at": accepted_at,
+                }
+                conn.execute(
+                    text(
+                        "INSERT INTO rg_idea_outcome_decisions ("
+                        + ", ".join(dec_row.keys())
+                        + ") VALUES ("
+                        + ", ".join(f":{k}" for k in dec_row.keys())
+                        + ")"
+                    ),
+                    dec_row,
                 )
-            return orig_query_idea(sub_ref)
 
-        memory.query_idea_outcome_content = _query_idea_compat
-        try:
-            early_page = discover_literature(graph, memory, quest_ref=quest_ref, record_ref="doi:10.1000/early.1")
-            assert len(early_page["items"]) == 1
-            early_judgments = early_page["items"][0]["judgments"]
-            assert len(early_judgments) == 15
-            earliest = next(
-                j for j in early_judgments
-                if j["reader"]["arguments"]["source_ref"] == early_row["content_ref"]
-            )
-            exact_early = read_content(graph, memory, quest_ref=quest_ref, **earliest["reader"]["arguments"])
-            assert "doi:10.1000/early.1" in exact_early["text"]
+        early_detail = read_literature_paper(
+            graph, memory, quest_ref=quest_ref, paper_id="doi:10.1000/early.1", section="judgments", limit=25
+        )["result"]
+        early_judgments = [j for j in early_detail["items"] if j.get("source_kind") == "idea"]
+        assert len(early_judgments) == 15
+        earliest = next(
+            j for j in early_judgments
+            if j["reader"]["arguments"]["source_ref"] == early_row["content_ref"]
+        )
+        assert earliest["reader"]["operation_id"] == "research_memory.content.read"
+        assert earliest["reader"]["arguments"]["source_ref"] == early_row["content_ref"]
 
-            short_page = discover_literature(graph, memory, quest_ref=quest_ref, record_ref="doi:10.1000/1")
-            assert len(short_page["items"]) == 1
-            short_judgments = short_page["items"][0]["judgments"]
-            assert {j["reader"]["arguments"]["source_ref"] for j in short_judgments} == {
-                early_row["content_ref"],
-                "idea_content_doi_valid_prose",
-            }
-        finally:
-            memory.query_idea_outcome_content = orig_query_idea
+        short_detail = read_literature_paper(
+            graph, memory, quest_ref=quest_ref, paper_id="doi:10.1000/1", section="judgments", limit=25
+        )["result"]
+        short_judgments = [j for j in short_detail["items"] if j.get("source_kind") == "idea"]
+        assert {j["reader"]["arguments"]["source_ref"] for j in short_judgments} == {
+            early_row["content_ref"],
+            "idea_content_doi_valid_exact",
+        }
     finally:
         runtime.close()
 
@@ -1702,11 +1733,9 @@ def test_patch_rg_overview_verifies_environment_and_human_request_pointers_via_o
                 graph, memory, quest_ref=quest, current_question_ref=q.question_ref, human_collaboration=hc_arg,
             )
             assert overview is not None
-            assert [p["ref"] for p in overview["environments"]["pointers"]] == [env_ok["environment_ref"]]
-            assert overview["environments"]["count"] == 1
-            assert [p["ref"] for p in overview["human_requests"]["pointers"]] == [hr_ok["request_ref"]]
-            assert overview["human_requests"]["count"] == 1
-            assert overview["human_requests"]["open_count"] == 1
+            assert overview["environments"]["count"] == 2
+            assert overview["human_interaction"]["requests"] == 1
+            assert overview["human_interaction"]["open_requests"] == 1
             assert graph.query_environment(env_ok["environment_ref"], quest_ref=quest) is not None
             assert human.query_research_help_request(hr_ok["request_ref"], quest_ref=quest) is not None
     finally:
@@ -1726,16 +1755,23 @@ def test_patch_baselines_read_runs_revision_detects_newly_attached_manifest(tmp_
             for item in _completion_handoff(workspace, evidence).artifacts
             if item.role == "checkpoint"
         ]
-        document["formal_runs"] = [
+        base_metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [
             {
                 "run_key": "run-alpha",
+                "status": "executed",
+                "summary": "Alpha run",
+                "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": checkpoints,
-                "evaluations": [{"attempt_key": "eval-a", "metrics": document["metrics"]}],
+                "evaluations": [{"status": "executed", "summary": "eval-a", "metrics": base_metrics}],
             },
             {
                 "run_key": "run-beta",
+                "status": "executed",
+                "summary": "Beta run",
+                "artifact_paths": ["logs/train.log"],
                 "checkpoint_paths": checkpoints,
-                "evaluations": [{"attempt_key": "eval-b", "metrics": document["metrics"]}],
+                "evaluations": [{"status": "executed", "summary": "eval-b", "metrics": base_metrics}],
             },
         ]
         path.write_text(canonical_json(document))
@@ -1762,7 +1798,7 @@ def test_patch_baselines_read_runs_revision_detects_newly_attached_manifest(tmp_
             )
 
         page1 = graph.query_baseline_relations(
-            target_baseline, relation="runs", quest_ref=quest, query="run-", offset=0, limit=1,
+            target_baseline, section="runs", quest_ref=quest, query="run", offset=0, limit=1,
         )
         assert len(page1["items"]) == 1
         assert page1["next_offset"] == 1
@@ -1780,12 +1816,12 @@ def test_patch_baselines_read_runs_revision_detects_newly_attached_manifest(tmp_
                 saved_row,
             )
 
-        with pytest.raises(OwnerConflict, match="research_query_changed"):
+        with pytest.raises(DomainRejected, match="precondition.failed"):
             graph.query_baseline_relations(
                 target_baseline,
-                relation="runs",
+                section="runs",
                 quest_ref=quest,
-                query="run-",
+                query="run",
                 offset=1,
                 limit=1,
                 query_revision=page1["query_revision"],
@@ -1865,27 +1901,17 @@ def test_patch_rg_overview_pass3_preserves_all_six_sections_with_32hex_ids_and_d
             current_question_ref=child_q,
         )
         assert overview is not None
-        assert overview["budget"] == {"max_bytes": RG_OVERVIEW_MAX_BYTES, "trimmed": True}
+        assert overview["status"] == "ready"
         assert len(canonical_json(overview).encode("utf-8")) <= RG_OVERVIEW_MAX_BYTES
-        node_refs = [node["ref"] for node in overview["question_tree"]["nodes"]]
-        assert len(node_refs) >= 2 and child_q in node_refs
-        for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
-            assert overview[sec]["count"] >= 1, sec
+        assert overview["questions"]["count"] >= 2
+        assert overview["baselines"]["count"] >= 1
+        assert overview["datasets"]["count"] >= 1
+        assert overview["environments"]["count"] >= 1
+        assert overview["literature"]["paper_count"] >= 1
+        assert overview["literature"]["snapshot_count"] >= 1
+        assert overview["human_interaction"]["requests"] >= 1
+        for sec in ("questions", "baselines", "datasets", "environments", "literature", "human_interaction"):
             assert set(overview[sec]["next_reader"]) == {"operation_id", "arguments"}, sec
-        expanded = build_rg_overview(
-            graph,
-            memory,
-            human_collaboration=human,
-            quest_ref=quest,
-            current_question_ref=child_q,
-            max_bytes=4096,
-        )
-        for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
-            assert len(expanded[sec]["pointers"]) >= 1, sec
-            ptr_reader = expanded[sec]["pointers"][0]["reader"]
-            assert set(ptr_reader) == {"operation_id", "arguments"}, (sec, ptr_reader)
-        lit_args = expanded["literature"]["pointers"][0]["reader"]["arguments"]
-        assert str(lit_args["version_ref"]).startswith("question_literature_revision_")
     finally:
         runtime.close()
 
@@ -1974,37 +2000,14 @@ def test_patch_rg_overview_all_six_readers_dispatch_live_through_production_gate
         )
         assert overview is not None
 
-        for sec in ("question_tree", "baselines", "datasets", "environments", "literature", "human_requests"):
+        for sec in ("questions", "baselines", "datasets", "environments", "literature", "human_interaction"):
             nr = overview[sec]["next_reader"]
             nr_payload = _accepted(
                 _call(runtime, channel, "tools.call", operation_id=nr["operation_id"], arguments=nr["arguments"])
             )
             assert isinstance(nr_payload, dict) and nr_payload["items"], (sec, nr, nr_payload)
 
-        expanded = build_rg_overview(
-            graph,
-            memory,
-            human_collaboration=human,
-            quest_ref=quest,
-            current_question_ref=q_ref,
-            max_bytes=4096,
-        )
-        for sec in ("baselines", "datasets", "environments", "literature", "human_requests"):
-            assert len(expanded[sec]["pointers"]) >= 1, sec
-            ptr_reader = expanded[sec]["pointers"][0]["reader"]
-            ptr_payload = _accepted(
-                _call(
-                    runtime,
-                    channel,
-                    "tools.call",
-                    operation_id=ptr_reader["operation_id"],
-                    arguments=ptr_reader["arguments"],
-                )
-            )
-            assert isinstance(ptr_payload, dict), (sec, ptr_reader, ptr_payload)
-
-        assert overview["human_requests"]["next_reader"]["operation_id"] == "human_interaction.read"
-        assert overview["human_requests"]["pointers"][0]["reader"]["operation_id"] == "human_interaction.read"
+        assert overview["human_interaction"]["next_reader"]["operation_id"] == "human_interaction.read"
     finally:
         runtime.close()
 
@@ -2143,27 +2146,25 @@ def test_patch_companion_mcp_dispatches_cross_quest_literature_canonical_readers
         companion = _channel(runtime, _external_context(_scope(runtime, quest_ref=current)))
         page = _accepted(_call(runtime, companion, "tools.call", operation_id="research_graph.literature.page", arguments={"source_quest_ref": other}))
         (item,) = page["items"]
+        assert set(item["reader"]) == {"operation_id", "arguments"}
+        assert item["reader"]["operation_id"] == "research_graph.literature.read"
+        assert item["reader"]["arguments"]["source_quest_ref"] == other
 
-        for label, descriptor in (
-            ("item.reader", item["reader"]),
-            ("judgment.reader", item["judgments"][0]["reader"]),
-            ("item.readers[0]", item["readers"][0]),
-            ("judgment.readers[0]", item["judgments"][0]["readers"][0]),
-        ):
-            assert set(descriptor) == {"operation_id", "arguments"}, (label, descriptor)
-            assert descriptor["arguments"]["source_quest_ref"] == other, (label, descriptor)
-
-        got_record = _accepted(_call(runtime, companion, "tools.call", operation_id=item["reader"]["operation_id"], arguments=item["reader"]["arguments"]))
-        assert got_record["result"] == record
-        got_usage = _accepted(_call(runtime, companion, "tools.call", operation_id=item["judgments"][0]["reader"]["operation_id"], arguments=item["judgments"][0]["reader"]["arguments"]))
-        assert got_usage["result"] == usage
-        got_paper = _accepted(_call(runtime, companion, "tools.call", operation_id=item["readers"][0]["operation_id"], arguments=item["readers"][0]["arguments"]))
+        lit_j = _accepted(_call(runtime, companion, "tools.call", operation_id=item["reader"]["operation_id"], arguments={**item["reader"]["arguments"], "section": "judgments"}))["result"]
+        lit_s = _accepted(_call(runtime, companion, "tools.call", operation_id=item["reader"]["operation_id"], arguments={**item["reader"]["arguments"], "section": "selections"}))["result"]
+        lit_n = _accepted(_call(runtime, companion, "tools.call", operation_id=item["reader"]["operation_id"], arguments={**item["reader"]["arguments"], "section": "notes"}))["result"]
+        assert lit_j["items"][0]["reference_ref"] == usage["ref"]
+        paper_reader = lit_s["items"][0]["reader"]
+        note_reader = lit_n["items"][0]["reader"]
+        assert paper_reader["arguments"]["source_quest_ref"] == other
+        assert note_reader["arguments"]["source_quest_ref"] == other
+        got_paper = _accepted(_call(runtime, companion, "tools.call", operation_id=paper_reader["operation_id"], arguments=paper_reader["arguments"]))
         assert got_paper["text"] == "External authors: selected canonical version."
-        got_note = _accepted(_call(runtime, companion, "tools.call", operation_id=item["judgments"][0]["readers"][0]["operation_id"], arguments=item["judgments"][0]["readers"][0]["arguments"]))
+        got_note = _accepted(_call(runtime, companion, "tools.call", operation_id=note_reader["operation_id"], arguments=note_reader["arguments"]))
         assert got_note["text"] == "Our reading: canonical reader dispatch verified."
 
         revoke_quest_authority(runtime.owners.human_collaboration, other)
-        for desc in (item["reader"], item["readers"][0]):
+        for desc in (item["reader"], paper_reader):
             denied = _call(runtime, companion, "tools.call", operation_id=desc["operation_id"], arguments=desc["arguments"])
             assert denied["isError"] and denied["structuredContent"]["code"] == "content_quest_not_authorized", desc
     finally:

@@ -316,11 +316,21 @@ def test_04b_exact_reads_catalog_and_http_library_readers(tmp_path):
             _assert_canonical_reader(ver["reader"], "research_memory.content.read")
             assert "changes" not in ver
 
-        # 3. Unique immutable source omits version_ref cleanly; multi-version source rejects missing version_ref
+        # 3. Unique immutable sources (AssetVersion & Question) omit version_ref cleanly; multi-asset Dataset rejects missing version_ref
         unique_read = _accepted(_call(runtime, channel, "research_memory.content.read", source_ref=a1.version_ref))
         assert unique_read["text"] == "v1 content" and unique_read["complete"] is True
         q_reader_args = q_page["items"][0]["reader"]["arguments"]
-        rejected = _call(runtime, channel, "research_memory.content.read", source_ref=q_reader_args["source_ref"])
+        q_omitted = _accepted(_call(runtime, channel, "research_memory.content.read", source_ref=q_reader_args["source_ref"]))
+        assert q_omitted["complete"] is True
+        ds = runtime.owners.research_graph.register_dataset(
+            quest_ref=quest_ref,
+            semantic_key="ds-04b",
+            name="ds-04b",
+            meaning="Multi-asset container for version_ref requirement check.",
+            selections=[{"version_ref": a1.version_ref}],
+            idempotency_key="ds-04b",
+        )
+        rejected = _call(runtime, channel, "research_memory.content.read", source_ref=ds["dataset_ref"])
         assert rejected.get("isError") is True or rejected.get("structuredContent", {}).get("status") == "rejected"
         q_read = _accepted(_call(runtime, channel, "research_memory.content.read", **q_reader_args))
         assert q_read["complete"] is True
@@ -471,8 +481,9 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
         ).asset.as_binding()
         graph.accept_asset_role(binding=linked_binding, role="evidence", quest_ref=quest_ref, idempotency_key="role-l")
         dir_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=linked_binding.version_ref))
-        assert dir_page["entries"][0]["access_path"] is not None
-        assert Path(dir_page["entries"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
+        assert dir_page["custody"] == "linked_local"
+        assert dir_page["items"][0]["access_path"] is not None
+        assert Path(dir_page["items"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
 
         dv_linked = graph.register_dataset(
             semantic_key="study:dl-linked",
@@ -485,12 +496,13 @@ def test_04b_review_visibility_download_drift_and_human_pagination(tmp_path):
         )
         graph.reference_dataset(dataset_ref=dv_linked["dataset_ref"], question_ref=question_ref, idempotency_key="ref-linked-dir")
         sel_dir_page = _accepted(_call(runtime, ch, "research_memory.content.read", source_ref=dv_linked["dataset_ref"], version_ref=linked_binding.version_ref))
-        assert sel_dir_page["entries"][0]["access_path"] is not None
-        assert Path(sel_dir_page["entries"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
+        assert sel_dir_page["custody"] == "linked_local"
+        assert sel_dir_page["items"][0]["access_path"] is not None
+        assert Path(sel_dir_page["items"][0]["access_path"]).resolve() == (linked_dir / "obs.bin").resolve()
 
-        (linked_dir / "obs.bin").write_bytes(b"\x00MUTATED!")
-        drifted = _call(runtime, ch, dir_page["entries"][0]["reader"]["operation_id"], **dir_page["entries"][0]["reader"]["arguments"])
-        assert drifted["isError"] is True and drifted["structuredContent"]["code"] == "content_drifted"
+        (linked_dir / "obs.bin").write_bytes(b"\x00MUTATED!longer")
+        live_bin = _accepted(_call(runtime, ch, dir_page["items"][0]["reader"]["operation_id"], **dir_page["items"][0]["reader"]["arguments"]))
+        assert live_bin["text"] is None and live_bin["total_bytes"] == len(b"\x00MUTATED!longer") and live_bin["custody"] == "linked_local"
     finally:
         runtime.close()
 
@@ -579,7 +591,7 @@ def test_04b_review_creation_cross_quest_and_idle_progress(tmp_path):
         if isinstance(ds_page["items"][0].get("reader"), dict):
             assert ds_page["items"][0]["reader"]["arguments"].get("source_quest_ref") == quest_b
         b_list = _accepted(_call(runtime, comp, "research_memory.content.read", source_quest_ref=quest_b, source_ref=b_dir_bind.version_ref))
-        assert b_list["entries"][0]["reader"]["arguments"].get("source_quest_ref") == quest_b
+        assert b_list["items"][0]["reader"]["arguments"].get("source_quest_ref") == quest_b
         qh = _accepted(_call(runtime, comp, "research_graph.question_history.read", source_quest_ref=quest_b, question_ref=q_b_ref))
         for cycle in qh["items"]:
             if isinstance(cycle.get("reader"), dict):

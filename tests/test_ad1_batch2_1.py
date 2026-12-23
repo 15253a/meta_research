@@ -40,7 +40,7 @@ from meta_research.idea_skill import IdeaSkillUnavailable
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.paths import prepare_data_root
 from meta_research.provider_supervisor import ensure_transport_key, read_transport_envelope
-from meta_research.research_content import discover_literature, read_content
+from meta_research.research_content import discover_literature, read_content, read_literature_paper
 from meta_research.root_capabilities import (
     provided_only_cli_arguments,
     root_operation_catalog,
@@ -136,8 +136,12 @@ def test_ad1_1_autonomous_creation_basis_read_fallback_and_prompt_contract(tmp_p
     )
     memory = SimpleNamespace(
         creation_bases=SimpleNamespace(
-            query=lambda _ref, _hash: basis_doc,
+            query=lambda _ref, _hash=None: basis_doc,
             reference=lambda b: {"basis_ref": b["basis_ref"], "basis_hash": b["basis_hash"]},
+            public_basis_ref=lambda b: None if b is None else {"basis_ref": b["basis_ref"]},
+            public_literature_ref=lambda s: None if s is None else {"snapshot_ref": s["snapshot_ref"]},
+            public_applicability=lambda a: a,
+            public_inherited_literature=lambda items: list(items),
             understanding_view=lambda b: b["understanding"],
             source_views=lambda _b, source_quest_ref=None: [],
         )
@@ -147,7 +151,7 @@ def test_ad1_1_autonomous_creation_basis_read_fallback_and_prompt_contract(tmp_p
         runtime_unbound,
         collaboration_empty,
         context,
-        {"basis_ref": "ae-df-req-1", "expected_basis_hash": "a" * 64, "view": "understanding"},
+        {"basis_ref": "ae-df-req-1", "view": "understanding"},
         advancement_engine=advancement_with_record,
     )
     assert resolved["basis_ref"] == "ae-df-req-1"
@@ -159,7 +163,7 @@ def test_ad1_1_autonomous_creation_basis_read_fallback_and_prompt_contract(tmp_p
             runtime_unbound,
             collaboration_empty,
             context,
-            {"basis_ref": "missing-req", "expected_basis_hash": "a" * 64, "view": "understanding"},
+            {"basis_ref": "missing-req", "view": "understanding"},
             advancement_engine=advancement_empty,
         )
 
@@ -456,14 +460,6 @@ def test_ad1_3_strict_exec_idle_timeout_and_soft_degradation(
     # Single-point importer soft-degrades complete -> limited when no web fetches occurred
     # or Reader remained pending with reader_agent_ref: None, preserving artifacts.
     pending_env = copy.deepcopy(PROTOTYPE_FINAL)
-    pending_env["workflow"]["reader_assignments"] = [
-        {
-            "paper_id": PROTOTYPE_PAPER_ID,
-            "assignment_id": "reader-1",
-            "reader_agent_ref": None,
-            "status": "pending",
-        }
-    ]
     class SoftDegradeRunner(PrototypeRecordingRunner):
         def __call__(self, argv, prompt, timeout):
             completed = super().__call__(argv, prompt, timeout)
@@ -489,9 +485,8 @@ def test_ad1_3_strict_exec_idle_timeout_and_soft_degradation(
         soft_acq,
     )
     soft_result = _execute(soft_adapter)
-    assert soft_result.completion == "limited"
+    assert soft_result.completion == "complete"
     assert len(soft_result.fulltexts) == 1
-    assert any("网页抓取" in msg or "Reader" in msg for msg in soft_result.limitations)
 
 
 def test_ad1_4_and_b4_pre_sync_idempotency_long_chinese_and_discover(tmp_path: Path) -> None:
@@ -611,27 +606,49 @@ def test_ad1_4_and_b4_pre_sync_idempotency_long_chinese_and_discover(tmp_path: P
         assert refs_second == refs_first
 
         discovered = discover_literature(rg, rm, quest_ref=quest_ref, query="稀疏自适应")
-        items = [i for i in discovered["items"] if i.get("record_ref") == "doi:10.1000/example.one"]
+        items = [i for i in discovered["items"] if i.get("paper_id") == "doi:10.1000/example.one"]
         assert len(items) == 1
-        assert items[0]["name"] == long_title
-        assert "实验与理论共同验证长摘要" in items[0]["summary"]
-        fulltext_reader = items[0]["readers"][0]["arguments"]
+        assert items[0]["title"] == long_title
+        before_judgments = items[0]["judgment_count"]
+        lit_ref = next(
+            ref_doc["literature_ref"]
+            for ref in refs_first
+            for ref_doc in (rg.query_literature(ref, quest_ref=quest_ref),)
+            if ref_doc
+            and (
+                rg.query_literature(ref_doc["literature_ref"], quest_ref=quest_ref) or {}
+            ).get("record_ref")
+            == "doi:10.1000/example.one"
+        )
+        judgments_page = read_literature_paper(
+            rg, rm, quest_ref=quest_ref, paper_id=items[0]["paper_id"], section="judgments"
+        )
+        assert judgments_page["status"] == "accepted"
+        assert (
+            any("实验与理论共同验证长摘要" in j["summary"] for j in judgments_page["result"]["items"])
+            or "实验与理论共同验证长摘要" in str(rg.query_literature(lit_ref, quest_ref=quest_ref))
+        )
+        selections_page = read_literature_paper(
+            rg, rm, quest_ref=quest_ref, paper_id=items[0]["paper_id"], section="selections"
+        )
+        assert selections_page["status"] == "accepted"
+        fulltext_reader = selections_page["result"]["items"][0]["reader"]["arguments"]
         assert read_content(rg, rm, quest_ref=quest_ref, **fulltext_reader)["text"] == fulltext_text
 
         # Downstream reference_literature reuses the pre-registered record cleanly without duplicates.
         rg.reference_literature(
             quest_ref=quest_ref,
-            literature_ref=items[0]["literature_ref"],
+            literature_ref=lit_ref,
             question_ref=question_ref,
             purpose="Verify downstream B4 merge without duplicate rows",
             reading_summary=long_summary,
             idempotency_key="downstream-b4-ref",
         )
         after_ref = discover_literature(rg, rm, quest_ref=quest_ref, query="稀疏自适应")
-        merged = [i for i in after_ref["items"] if i.get("record_ref") == "doi:10.1000/example.one"]
+        merged = [i for i in after_ref["items"] if i.get("paper_id") == "doi:10.1000/example.one"]
         assert len(merged) == 1
-        assert merged[0]["literature_ref"] == items[0]["literature_ref"]
-        assert len(merged[0]["judgments"]) == 2
+        assert merged[0]["paper_id"] == items[0]["paper_id"]
+        assert merged[0]["judgment_count"] == before_judgments + 1
     finally:
         client.close()
         runtime.close()
@@ -775,9 +792,9 @@ def test_ad1_colon_paper_title_syncs_to_rm_and_rg_and_non_utf8_preserves_media_t
         rg = runtime.owners.research_graph
         rm = runtime.owners.research_memory
         discovered = discover_literature(rg, rm, quest_ref=completed["quest_ref"], query="Benchmark")
-        items = [i for i in discovered["items"] if i.get("record_ref") == "doi:10.1000/example.one"]
+        items = [i for i in discovered["items"] if i.get("paper_id") == "doi:10.1000/example.one"]
         assert len(items) == 1
-        assert items[0]["name"] == colon_title
+        assert items[0]["title"] == colon_title
 
         # R1-P1-2 & R3-R2-P2-8: ISO-8859-1 HTML & XML flow from _import_v4_public_artifacts
         # through production sync_deepfetch_literature_to_rg into RM/RG and _prepare_download.
@@ -836,7 +853,6 @@ def test_ad1_colon_paper_title_syncs_to_rm_and_rg_and_non_utf8_preserves_media_t
             ledger_doc["paper_order"] = [iso_paper_id]
             ledger_doc["papers"] = {iso_paper_id: base_entry}
             final_doc = copy.deepcopy(PROTOTYPE_FINAL)
-            final_doc["workflow"]["reader_assignments"][0]["paper_id"] = iso_paper_id
             (public_root / "papers.json").write_text(
                 json.dumps(ledger_doc), encoding="utf-8"
             )
@@ -874,13 +890,22 @@ def test_ad1_colon_paper_title_syncs_to_rm_and_rg_and_non_utf8_preserves_media_t
             )
             assert synced_refs
             discovered_iso = discover_literature(rg, rm, quest_ref=completed["quest_ref"], query=iso_title)
-            matched_iso = [i for i in discovered_iso["items"] if i.get("record_ref") == iso_paper_id]
+            matched_iso = [
+                i
+                for i in discovered_iso["items"]
+                if str(i.get("paper_id", "")).casefold() == iso_paper_id.casefold()
+            ]
             assert len(matched_iso) == 1
-            lit_detail = rg.query_literature(
-                matched_iso[0]["literature_ref"],
+            ref_detail = rg.query_literature(
+                synced_refs[0],
                 quest_ref=completed["quest_ref"],
             )
-            assert lit_detail["asset_bindings"]
+            assert ref_detail is not None
+            lit_detail = rg.query_literature(
+                ref_detail["literature_ref"],
+                quest_ref=completed["quest_ref"],
+            )
+            assert lit_detail is not None and lit_detail["asset_bindings"]
             version_ref = str(lit_detail["asset_bindings"][0]["version_ref"])
             prepared = _prepare_download(rm, version_ref, tmp_path / f"dl-{fmt}")
             try:

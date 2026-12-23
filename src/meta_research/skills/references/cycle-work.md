@@ -10,9 +10,9 @@
 | Plan | 判断已有支持与本轮投入，组织值得开展的工作及承诺，保留未安排缺口与理由。 |
 | Bundle | 在正式计划内安排并滚动协调 Target，结算后整理资源、独立审阅并汇总封口。 |
 | Target | 自主完成具体研究，交接实际工作、产物、定性/定量评价、限制与三类候选。 |
-| Reasoning | 综合本轮认识，反思问题与目标，安排后继研究或提交 `CandidateCompletion`。 |
+| Reasoning | 综合本轮认识，反思问题与目标，安排 `next_cycle` 或提交 `complete_quest`。 |
 
-Plan 正常接收本轮前一 Idea 接纳的一份完整 `IdeaSet`；跳过 Idea 时沿前驱 Reasoning 指定的 `reuse_idea_set_ref` 沿用既有集合（不因 Workspace 滑窗失去身份，也不继承旧 Plan 覆盖）。Plan 的 `experiment_briefs=[]` 时 AE 自动跳过 Bundle 交 Reasoning（具体路由见[Plan 合同](../plan_stage/references/contract.md)）。后继入口仅限 `idea | plan | reasoning`（不直接进 `bundle`）。
+Plan 正常接收本轮前一 Idea 接纳的一份完整 `IdeaSet`；跳过 Idea 时沿前驱 Reasoning 的 `reuse_idea_set_ref` 沿用既有集合（续推同题且本轮有已接纳 `IdeaSet` 时可省略由系统自动回填，跨题复用或指向 `"$new_question"` 须显式指定，不因 Workspace 滑窗失去身份，也不继承旧 Plan 覆盖）。Plan 的 `work_briefs=[]` 时 AE 自动跳过 Bundle 直交 Reasoning（`no_new_work_required`，具体路由见[Plan 合同](../plan_stage/references/contract.md)）。后继入口仅限 `idea | plan | reasoning`（不直接进 `bundle`）。时间预算仅作范围取舍的软估计（Appetite），不得机械截断高价值研究；优先采用成熟开源框架与基线，不重复造轮子。
 
 ## 本次阶段定位
 
@@ -20,13 +20,13 @@ Plan 正常接收本轮前一 Idea 接纳的一份完整 `IdeaSet`；跳过 Idea
 
 ## 本轮重心
 
-`cycle_focus` 是前驱 Reasoning 在 `NextCycleProposal` 给出的本轮粗粒度研究重心，同源传递给本轮各阶段与 Target，不改写 Question 六字段正文。首轮沿创建/启动起步意图（未提供时由首根记入既有 notes 前传），技术恢复沿原来源。
+`cycle_focus` 是前驱 Reasoning 在 `next_cycle` 中给出的本轮粗粒度研究重心，同源传递给本轮各阶段与 Target，不改写 Question 六字段正文。首轮沿创建/启动起步意图（未提供时由首根记入既有 notes 前传），技术恢复沿原来源。
 
 ## 新问题与后继 Cycle
 
-Question 承载需明确推进的研究议题或重要交付节点（可一轮完成或跨多轮推进）。结构固定为**四项核心 + 两项按需可空补充**：`title`、`unknown_statement`、`answer_shape`、`applicability_scope`（四项核心）与 `background_context`、`requirements_constraints`（两项按需补充，无实质内容可为空）。慎用硬约束，不预定正结果。
+Question 承载需明确推进的研究议题或重要交付节点（可一轮完成或跨多轮推进）。结构固定为**三项必填 + 两项选填**：`title`、`objective`、`completion_criteria`（必填）与 `background`、`scope_and_constraints`（选填，无实质内容可为空串 `""`）。慎用硬约束，不预定正结果。
 
-每个 Cycle 自主研究流程最多新建 0–1 个 Question（先判断已有题能否承载）；具体 DeepFetch 调查、`create | retry | decline` 与后继选题由[Reasoning Skill](../reasoning_stage/SKILL.md)判断。**建题与选题分别判断**：新题成立不自动使它成为下一轮重心。
+每个 Cycle 自主研究流程最多新建 0–1 个 Question（先判断已有题能否承载），可选 `direct`（原子直建）或 `deepfetch`（1 轮 DeepFetch 后直接 `create | retry | decline` 收口），具体由[Reasoning Skill](../reasoning_stage/SKILL.md)判断。**建题与选题分别判断**：新题成立不自动使它成为下一轮重心。
 
 ## 正式 Quest 目标演化
 

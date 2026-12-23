@@ -39,7 +39,6 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
     latest = None
     operations = []
     identity = _rolling_operation_identity(request)
-    initial_plan_hash = canonical_hash(request.initial_target_plan)
     proposals_by_generation = {}
     for proposal in verified_proposals:
         proposals_by_generation.setdefault(proposal.base_generation, []).append(proposal)
@@ -55,11 +54,7 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
                 or invocation.get("operation_name") != operation.name
                 or invocation.get("native_session_ref") != request.native_session_ref
                 or fields.get("base_generation") != generation - 1
-                or fields.get("formal_plan_ref") != request.formal_plan_ref
-                or fields.get("context_pack_ref") != request.context_pack_ref
-                or fields.get("context_pack_hash") != request.context_pack_hash
-                or fields.get("formal_plan") != request.plan_document
-                or fields.get("initial_target_plan_hash") != initial_plan_hash):
+                or fields.get("formal_plan_ref") != request.formal_plan_ref):
             raise ProviderOperationUnavailable("codex_operation_identity_conflict")
         output, _, _ = _read_completed_operation(operation, invocation_hash=digest,
                                                 native_session_ref=request.native_session_ref,
@@ -74,14 +69,33 @@ def verified_batch_delivery_baseline(adapter, request, *, verified_proposals=(),
                                                   request.job_ref, operation.name)
         output = _decode_codex_provider_output(_unwrap_codex_root_output(output, schema), schema)
         action = output.get("action", "propose_targets")
+        rationale = output.get("rationale") or output.get("notes")
+        raw_strategy = output.get("strategy_update")
+        close_briefs = None
+        close_escalation = None
+        if action == "close_bundle" and raw_strategy is None:
+            raw_briefs = output.get("brief_reports")
+            if isinstance(raw_briefs, list):
+                close_briefs = [
+                    {
+                        "brief_key": str(item["brief_key"]).strip(),
+                        "execution": str(item["execution"]),
+                        "note": str(item.get("note", "")),
+                    }
+                    for item in raw_briefs
+                    if isinstance(item, dict) and isinstance(item.get("brief_key"), str)
+                ]
+            close_escalation = output.get("escalation")
         try:
             strategy = assemble_target_batch_strategy_update(
                 action,
-                output.get("strategy_update"),
-                output.get("rationale"),
+                raw_strategy,
+                rationale,
                 request.plan_document,
                 revision=fields["base_generation"] + 2,
                 replan_basis=output.get("replan_basis"),
+                brief_reports=close_briefs,
+                escalation=close_escalation,
             )
         except BundleTargetContractError:
             return None

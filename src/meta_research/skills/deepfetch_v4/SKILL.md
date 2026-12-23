@@ -27,10 +27,10 @@ DeepFetch 按研究请求完成论文发现、台账维护、全文获取、独�
 
 - **Acquisition 获取全文**：通过原生 MCP 调用 `tools.call` 传入 `operation_id="agent_runtime.acquisition.request"` 请求获取全文，不传本地拼造路径或非契约字段；若 Acquisition 遇到登录/验证码等阻塞需用户处理，由 **Acquisition 根自身直接调用 `human_request.open`** 并返回 `waiting_user`，整条会话与 DeepFetch 将同步挂起等待恢复（不会跳过该项继续推进同会话其他论文）。获取成功后按 `obtained` / `missing` 如实回流，详见 [子代理分工与调用契约](references/agents.md) 与 [Nature 下载器](providers/nature-downloader/SKILL.md)。
 - **独立 Reader 负责全文科学阅读**：严禁主代理越过独立 Reader 直接充当全文精读结论生产者；每篇新分派论文按标准结构记录局部定位证据、材料声明、可信度评分（1–5 或 `null`）与失败说明。
-- **柔和降级不硬卡死**：若运行内确实无法取得全文（`not_read`）或部分篇目 Reader 超时/未完结（保持 `not_read`、允许 `pending` Reader 且 `reader_agent_ref: null`），须如实保留状态并在最终导入时柔和降级为 `completion="limited"`、写明缺口，禁止伪造 `complete` 或空白填充结论。
+- **柔和降级不硬卡死**：若运行内确实无法取得全文（`not_read`）或部分篇目 Reader 超时/未完结（`papers.py finalize` 会自动将仍有 active pending 任务的全文篇目落盘为 `reading.status="pending"`），须如实保留状态并在 `limitations` 写明缺口，禁止伪造 `complete` 或空白填充结论。
 
 ## 5. 综合并验证
 
 - 按 [综合输出规范](references/summary.md) 将 `summary.md` 写入 `public_output_root`（严禁写入 `$PWD`），清晰区分全文已验证结论、仅摘要/元数据线索、否定/相反证据、逐篇局限与未解决问题。
-- 运行结束前必须执行 `scripts/papers.py finalize --out-dir "<public_output_root>" --literature-access-mode <mode>` 完成台账确定性校验与收敛（宿主终态严禁携带 `--keep-debug-state`），并按终态封包契约输出 `{"action":"finalize","completion":...,"limitations":...,"workflow":{"main_agent_status":"complete","reader_assignments":[...],"finalize_status":"passed","finalized_at":...}}`（见 [论文台账契约](references/papers-json.md) 与 [子代理分工与调用契约](references/agents.md)）。
-- 仅在 `papers` 非空、每篇均取得全文且独立 Reader 均成功完成（`reading.status="complete"`）、运行级与封包 `limitations` 均为空（外部发现模式须完整记录全部 3 个 `dimensions_used`）时标记 `complete`；**严禁为凑 `complete` 而删除有价值的仅摘要相关文献**——当台账按预期同时包含“核心精读全文（≤10 篇）+ 仅摘要背景图景（`fulltext_path=null` / `not_read`）”时，按契约如实标记 `limited` 并在 `limitations` 中写明“已对核心篇目完成全文精读，其余相关文献保留摘要级图景覆盖”属完全正常行为；存在未读全文、`pending` Reader 或其他局限时同样如实标记 `limited`；0 篇有效论文时如实标记 `honest_empty` 并写明 `limitations`。
+- 运行结束前必须执行 `scripts/papers.py finalize --out-dir "<public_output_root>" --literature-access-mode <mode>` 完成台账确定性校验与阅读状态落盘（会自动把仍处于 pending 的全文篇目写入 `reading.status="pending"`；宿主终态严禁携带 `--keep-debug-state`），并按精简 3 字段终态封包契约输出 `{"action":"finalize","completion":...,"limitations":[...]}`（无 `workflow` 与手抄 `reader_assignments`，见 [论文台账契约](references/papers-json.md) 与 [子代理分工与调用契约](references/agents.md)）。
+- `completion` 语义判定归你（DeepFetch Agent）自主决定：仅拦显性事实造假（如 `complete` 时 0 篇论文、`honest_empty` 时有论文/全文或空 `limitations`、`limited` 时 0 篇论文或空 `limitations`）。两层策略下的 `abstract_only` 论文或未满 3 个 `dimensions_used` 不会再被系统机械覆写为 `limited`。**严禁为凑 `complete` 而删除有价值的仅摘要相关文献**；0 篇有效论文时如实标记 `honest_empty` 并写明 `limitations`。

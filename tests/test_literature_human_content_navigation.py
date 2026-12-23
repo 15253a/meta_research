@@ -56,7 +56,7 @@ def _directory_asset(runtime, tmp_path, quest, key):
 def _assert_directory_content(runtime, channel, reader):
     args = reader.get("arguments", reader)
     directory = _accepted(_call(runtime, channel, "research_memory.content.read", **args))
-    assert {entry["path"] for entry in directory["entries"]} == {"article.txt", "appendix.bin"}, directory
+    assert {entry["path"] for entry in directory["items"] if entry["kind"] == "file"} == {"article.txt", "appendix.bin"}, directory
     original = _accepted(_call(runtime, channel, "research_memory.content.read",
         **args, entry_path="article.txt"))
     assert original["text"] == "An original with a negative observation."
@@ -85,12 +85,15 @@ def test_literature_directory_original_and_reading_bindings_are_navigable(tmp_pa
         channel = _channel(runtime, _external_context(_scope(runtime, quest_ref=q.quest_ref)))
         page = _accepted(_call(runtime, channel, "research_graph.literature.page", query="multiple-files"))
         item, = page["items"]
-        for descriptor, expected in ((item["reader"], registered), (item["judgments"][0]["reader"], usage)):
-            op = descriptor["operation_id"]
-            args = descriptor["arguments"]
-            assert _accepted(_call(runtime, channel, op, **args))["result"] == expected
-        selected_item = item if selected == "original" else item["judgments"][0]
-        _assert_directory_content(runtime, channel, selected_item["readers"][0])
+        assert item["paper_id"] == "doi:10.1000/multiple-files"
+        assert item["judgment_count"] == 1
+        assert item["reader"]["operation_id"] == "research_graph.literature.read"
+        judgments = _accepted(_call(runtime, channel, item["reader"]["operation_id"], **item["reader"]["arguments"]))["result"]
+        assert judgments["items"][0]["reference_ref"] == usage["ref"]
+        section_name = "selections" if selected == "original" else "notes"
+        section_page = _accepted(_call(runtime, channel, "research_graph.literature.read",
+            paper_id=item["paper_id"], section=section_name))["result"]
+        _assert_directory_content(runtime, channel, section_page["items"][0]["reader"])
     finally:
         runtime.close()
 
@@ -175,8 +178,9 @@ def test_human_request_uploaded_reply_is_readable_by_a_later_history_reader(tmp_
         descriptor, = exact["upload_readers"]
         assert descriptor["path"] == "measurement.bin"
         assert _uploaded_bytes(runtime, channel, descriptor["reader"]) == literal
-        from meta_research.owners.common import canonical_hash
-        assert canonical_hash(exact["response"]) == reader["arguments"]["version_ref"]
+        assert "version_ref" not in reader["arguments"]
+        assert reader["arguments"]["response_ref"] == accepted["response_ref"]
+        assert exact["response"]["response_ref"] == accepted["response_ref"]
     finally:
         runtime.close()
 

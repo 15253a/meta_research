@@ -42,12 +42,12 @@ import test_target_run_contract as target_fixtures
 
 PLAN_PROSE = "研" * 8192
 LONG_NOTES = "研" * 1862  # 5586 UTF-8 bytes, like the accepted production notes.
-PROSE_FIELDS = ("goal", "characteristics", "boundary_constraints", "semantic_delta")
+PROSE_FIELDS = ("goal", "design_and_constraints")
 
 
 def _plan():
     value = deepcopy(plan_fixtures._plan())
-    value["experiment_briefs"][0]["experiment_key"] = "experiment-a"
+    value["work_briefs"][0]["key"] = "experiment-a"
     return value
 
 
@@ -105,35 +105,33 @@ def test_accepted_plan_long_notes_survive_completion_candidate_and_strategy():
 @pytest.mark.parametrize("field", PROSE_FIELDS)
 def test_each_accepted_plan_prose_field_survives_complete_bundle_chain(field):
     plan = _plan()
-    plan["experiment_briefs"][0][field] = PLAN_PROSE
+    plan["work_briefs"][0][field] = PLAN_PROSE
     assert len(PLAN_PROSE) == 8192 and len(PLAN_PROSE.encode("utf-8")) > 4096
     _round_trip(plan)
 
 
 def test_accepted_plan_metadata_and_evidence_prose_do_not_get_projection_short_limits():
     plan = _plan()
-    obligation = plan["answer_contract"]["obligations"][0]
+    plan["rationale"] = PLAN_PROSE
+    obligation = plan["obligations"][0]
     obligation["statement"] = PLAN_PROSE
     obligation["minimum_support"] = PLAN_PROSE
-    obligation["idea_relevance"][0]["rationale"] = PLAN_PROSE
-    contract_without_hash = {key: value for key, value in plan["answer_contract"].items()
-                             if key != "answer_contract_hash"}
-    plan["answer_contract"]["answer_contract_hash"] = canonical_hash(contract_without_hash)
-    plan["coverage"][0]["insufficiency"] = PLAN_PROSE
-    source_ref = "scientific-outcome:accepted-source"
-    use = {"obligation_key": "cross-device", "evidence_ref": source_ref,
-           "supported_claim": PLAN_PROSE, "support_boundary": PLAN_PROSE,
-           "contributing_idea_refs": ["topology"]}
-    plan["coverage"][0]["evidence_uses"] = [use]
-    plan["evidence_reuse_set"] = [deepcopy(use)]
-    from meta_research.research_content import adopted_source_binding
-    # This contract test supplies an accepted-source fixture. Use the same
-    # projection as its exact reader without inventing a second entry format.
-    leaf = {"kind": "ScientificOutcome", "ref": source_ref,
-            "source_subject_ref": "reasoning-content:accepted-source",
-            "owner_acceptance_receipt_ref": "reasoning-receipt:accepted-source"}
-    plan["source_bindings"]["selected_evidence_bindings"] = [
-        adopted_source_binding(None, quest_ref="quest:1", source_ref=source_ref, leaf=leaf)]
+    obligation["gap_reason"] = PLAN_PROSE
+    source_ref = "reasoning_outcome_accepted_src"
+    obligation["evidence_uses"] = [{"evidence_ref": source_ref, "claim": PLAN_PROSE}]
+    plan["selected_evidence_bindings"] = [
+        {
+            "entity_kind": "reasoning_outcome",
+            "category": "reasoning",
+            "canonical_ref": source_ref,
+            "quest_ref": "quest:1",
+            "reader": {
+                "operation_id": "research_memory.content.read",
+                "arguments": {"source_ref": "reasoning-content:accepted-source"},
+            },
+            "metadata": {"note": PLAN_PROSE},
+        }
+    ]
     _round_trip(plan)
 
 
@@ -141,7 +139,7 @@ def test_long_accepted_plan_semantics_and_hash_are_still_exact():
     plan = _plan()
     plan["notes"] = LONG_NOTES
     for field in PROSE_FIELDS:
-        plan["experiment_briefs"][0][field] = PLAN_PROSE
+        plan["work_briefs"][0][field] = PLAN_PROSE
     contract, candidate_value = _round_trip(plan)
     completion_value = normalized_completion_contract_to_dict(contract)
     changed_plan = deepcopy(plan)
@@ -209,7 +207,7 @@ def test_code_review_scope_retains_inherited_plan_prose_without_widening_refs():
 ], ids=["padded", "newline", "crlf"])
 def test_accepted_plan_prose_survives_real_protected_execution_preflight(delta):
     plan = _plan()
-    plan["experiment_briefs"][0]["semantic_delta"] = delta
+    plan["work_briefs"][0]["design_and_constraints"] = delta
     plan_hash = _validate_accepted_plan(plan)
     handle = target_fixtures._handle("plan-prose")
     revision = "implementation-plan-prose"
@@ -219,7 +217,7 @@ def test_accepted_plan_prose_survives_real_protected_execution_preflight(delta):
         formal_plan_binding=replace(base_scope.formal_plan_binding, content_hash_ref=plan_hash),
         formal_plan_acceptance_receipt=replace(base_scope.formal_plan_acceptance_receipt,
                                               subject_ref=plan_hash),
-        experiment_keys=(plan["experiment_briefs"][0]["experiment_key"],),
+        experiment_keys=(plan["work_briefs"][0]["key"],),
         semantic_deltas=(delta,),
     )
     preflight, actual_scope = target_fixtures._preflight(handle, revision, "plan-prose", scope=scope)
@@ -230,7 +228,7 @@ def test_accepted_plan_prose_survives_real_protected_execution_preflight(delta):
     with pytest.raises(TargetRunContractError, match="exact authoritative scope"):
         validate_protected_execution_admission(
             handle, preflight, **{**admission, "expected_review_scope": replace(scope, semantic_deltas=(delta + "变",))})
-    assert plan["experiment_briefs"][0]["semantic_delta"] == delta
+    assert plan["work_briefs"][0]["design_and_constraints"] == delta
     assert canonical_hash(plan) == plan_hash
 
 

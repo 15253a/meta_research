@@ -29,8 +29,14 @@ class _NoActionBundle(_CurrentBindingBundleSkill):
         self.new_work = False
 
     def _target_plan(self, request):
-        cells = {brief["experiment_key"]: ("preparation:" + brief["experiment_key"],
-                 "comparison:" + brief["experiment_key"]) for brief in request.plan_document["experiment_briefs"]}
+        briefs = request.plan_document.get("work_briefs") or request.plan_document["experiment_briefs"]
+        cells = {
+            (brief.get("key") or brief["experiment_key"]): (
+                "preparation:" + (brief.get("key") or brief["experiment_key"]),
+                "comparison:" + (brief.get("key") or brief["experiment_key"]),
+            )
+            for brief in briefs
+        }
         first = next(iter(cells))
         return _formal_target_plan(request, cells_by_experiment=cells,
             candidates=(("preparation-only", first, cells[first][0], (), "normal"),))
@@ -47,7 +53,8 @@ class _NoActionBundle(_CurrentBindingBundleSkill):
         self.batches.append(request)
         result = super().propose_target_batch(request)
         if self.new_work:
-            key = request.plan_document["experiment_briefs"][0]["experiment_key"]
+            briefs = request.plan_document.get("work_briefs") or request.plan_document["experiment_briefs"]
+            key = briefs[0].get("key") or briefs[0]["experiment_key"]
             candidate = _formal_candidate(completion_document=request.initial_target_plan["completion_contract"],
                 label="new-comparison", experiment_key=key, cell="comparison:" + key)
             self.valid_batch = replace(result, strategy_update={**result.strategy_update,

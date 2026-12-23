@@ -66,7 +66,7 @@ def test_new_registration_changes_contract_identity_and_rejects_old_pages_and_ch
     assert new_binding["input_schema_hash"] != old_binding["input_schema_hash"]
     assert new_binding["contract_documentation_hash"] != old_binding["contract_documentation_hash"]
     assert call(revised, new_channel, "tools.catalog.page", view="operations", offset=first["next_offset"],
-                catalog_hash=first["catalog_hash"], limit=1)["structuredContent"]["code"] == "tool_catalog_changed"
+                catalog_hash=first["catalog_hash"], limit=1)["structuredContent"]["code"] == "precondition.failed"
     assert revised.dispatch(channel.token, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0] == 401
     assert call(revised, new_channel, "example.read", path="x")["structuredContent"]["code"] == "semantic_input_schema_mismatch"
     assert call(gateway, channel, "example.read", path="x")["structuredContent"] == {"text": "x"}

@@ -216,9 +216,13 @@ def test_public_goal_history_preserves_conditions_and_supersession_review(
         assert current["conditions"]["runtime_conditions"] == stored_runtime
         superseded, = current["conditions"]["enduring"]
         superseding_source = superseded["superseding_source"]
-        superseding_row = runtime.owners.human_collaboration.query_active_guidance_bindings(
-            "quest:" + quest_ref
-        )[-1]
+        superseding_row = next(
+            row
+            for row in runtime.owners.human_collaboration.query_active_guidance_bindings(
+                "quest:" + quest_ref
+            )
+            if row["constraint_ref"] == submitted[-1]["constraint_ref"]
+        )
         assert superseded["status"] == "human_superseded"
         assert superseding_source["kind"] == "human_guidance"
         assert superseding_source["delivery_ref"] == observed[1]["decision"]["cause"]["delivery_ref"]

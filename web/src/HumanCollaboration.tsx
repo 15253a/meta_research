@@ -790,7 +790,7 @@ export function QuestCompanion({
                 </span>
               </summary>
               <div className="assistant-fold-body">
-                <p>{questionContext.unknown_statement ?? "这个问题暂时没有更多说明。"}</p>
+                <p>{questionContext.objective ?? "这个问题暂时没有更多说明。"}</p>
               </div>
             </details>
           </article>
@@ -3969,6 +3969,10 @@ function PermissionForm({
   const authorizationScope = isRecord(authorization.scope)
     ? authorization.scope
     : {};
+  const scopeSignature = stringify(authorizationScope);
+  const targetSpecHash = typeof authorizationScope.target_spec_hash === "string"
+    ? authorizationScope.target_spec_hash
+    : "";
   const capability = typeof authorization.capability === "string"
     ? authorization.capability
     : "";
@@ -4002,7 +4006,7 @@ function PermissionForm({
     setAuthorizationPending(false);
     setAuthorizationError(null);
     accepting.current = false;
-  }, [request.request_ref]);
+  }, [request.request_ref, scopeSignature, targetSpecHash]);
 
   const rememberCommand = (result: HumanCommand): HumanCommand => {
     if (
@@ -4057,7 +4061,14 @@ function PermissionForm({
       await submit({ authorization_receipt_ref: receipt.receipt_ref }, "provided", undefined, true);
     } catch (caught) {
       const code = reasonCode(caught);
-      setAuthorizationError(humanRequestScopeStale(code, caught)
+      const stale = humanRequestScopeStale(code, caught)
+        || code.includes("target_spec_hash")
+        || code === "capability_authorization_command_invalid";
+      if (stale) {
+        setRecordedCommand(null);
+        setRecordedAuthorization(null);
+      }
+      setAuthorizationError(stale
         ? "任务已更新，正在刷新当前待办，请在更新后重新选择。"
         : `接受未完成 · ${code}。可再次点击“接受”重试。`);
       onChanged();

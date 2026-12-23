@@ -90,13 +90,13 @@ def test_final_outcome_accepts_advisory_review(tmp_path: Path, monkeypatch):
 @pytest.mark.parametrize(
     "damage,expected",
     [
-        ("evidence", "scientific_outcome_evidence_invalid"),
+        ("outcome_shape", "scientific_outcome_invalid"),
         ("context_hash", "reasoning_scientific_candidate_lineage_invalid"),
         ("review_hash", "reasoning_review_binding_invalid"),
         ("review_schema", "reasoning_review_binding_invalid"),
         ("review_form", "reasoning_review_binding_invalid"),
         ("identity", "stage_run_request_receipt_invalid"),
-        ("fence", "reasoning_continuation_receipt_invalid"),
+        ("run_ref", "reasoning_continuation_receipt_invalid"),
         ("checkpoint_receipt", "reasoning_continuation_receipt_invalid"),
         ("draft_receipt", "reasoning_scientific_candidate_lineage_invalid"),
     ],
@@ -105,7 +105,7 @@ def test_advisory_review_does_not_bypass_rm_contracts(current_candidate, damage:
     runtime, values = current_candidate
     memory, graph = runtime.owners.research_memory, runtime.owners.research_graph
     outcome_ref = values["checkpoint"]["scientific_outcome"]["outcome_ref"]
-    if damage == "evidence":
+    if damage == "outcome_shape":
         values["checkpoint"]["scientific_outcome"]["evidence"] = [
             {"kind": "LiteratureRecord", "ref": "literature:unfrozen", "finding": "supporting"}
         ]
@@ -121,8 +121,8 @@ def test_advisory_review_does_not_bypass_rm_contracts(current_candidate, damage:
     elif damage == "identity":
         values["request_ref"] = "reasoning-request:wrong-owner"
         values["stage_request_receipt"] = replace(values["stage_request_receipt"], subject_ref=values["request_ref"])
-    elif damage == "fence":
-        values["fence_ref"] = "fence:forged"
+    elif damage == "run_ref":
+        values["run_ref"] = "run:forged"
     elif damage == "checkpoint_receipt":
         values["checkpoint_receipt"] = replace(values["checkpoint_receipt"], payload_hash="0" * 64)
     elif damage == "draft_receipt":

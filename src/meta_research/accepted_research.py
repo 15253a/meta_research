@@ -337,7 +337,9 @@ class AcceptedResearchReader:
                 report.formal_plan_projection_digest
             ),
             "formal_plan_projection_receipt": (
-                report.formal_plan_projection_receipt.as_public_dict()
+                None
+                if report.formal_plan_projection_receipt is None
+                else report.formal_plan_projection_receipt.as_public_dict()
             ),
             "completion_contract_hash": report.completion_contract_hash,
             "formal_plan_briefs_hash": report.formal_plan_briefs_hash,
@@ -345,7 +347,11 @@ class AcceptedResearchReader:
             "target_graph_generation": report.target_graph_generation,
             "target_set_hash": report.target_set_hash,
             "coverage_hash": report.coverage_hash,
-            "target_graph_receipt": report.target_graph_receipt.as_public_dict(),
+            "target_graph_receipt": (
+                None
+                if report.target_graph_receipt is None
+                else report.target_graph_receipt.as_public_dict()
+            ),
             "target_refs": list(report.target_refs),
             "notice_refs": list(report.notice_refs),
             "handoff_manifest_refs": list(report.handoff_manifest_refs),

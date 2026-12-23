@@ -30,16 +30,15 @@ from meta_research.bundle_target_contract import (
     BundleTargetContractError,
 )
 from meta_research.daemon import DAEMON_CONNECTION_DRAIN_SECONDS, DAEMON_STOP_DEADLINE_SECONDS
+from meta_research.errors import ContractViolation
+from meta_research.evidence_resolution import resolve_quest_evidence_ref
 from meta_research.feed import FeedPage
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.agent_runtime import _target_frontier_dispatch_lineage_is_current
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.paths import prepare_data_root, read_runtime_state
 from meta_research.plan_skill import CodexPlanSkillAdapter
-from meta_research.reasoning_contract import (
-    ReasoningContractError,
-    validate_scientific_evidence_selection,
-)
+from meta_research.reasoning_contract import validate_scientific_outcome
 from meta_research.reasoning_skill import CodexReasoningSkillAdapter
 from meta_research.web import (
     SESSION_COOKIE,
@@ -74,6 +73,7 @@ from test_public_plan_stage import (
     _finish_idea_stage as _finish_plan_idea_stage,
     _runtime as _plan_runtime,
 )
+from test_reasoning_contract import _research_context, _scientific_outcome
 from test_research_library_web import _asset as _library_asset
 from test_research_library_web import _quest as _library_quest
 from test_research_library_web import _runtime as _library_runtime
@@ -86,11 +86,12 @@ _SNAKE_CASE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
 
 def _r8_plan_document() -> dict[str, object]:
     plan = _plan_document()
+    plan["obligations"][0]["key"] = "gap:fold0"
     plan["gap_set"] = ["gap:fold0"]
-    brief = deepcopy(plan["experiment_briefs"][0])
-    brief["experiment_key"] = "fold0_baselines_and_structure_diagnosis"
-    brief["gap_obligation_keys"] = ["gap:fold0"]
-    plan["experiment_briefs"] = [brief]
+    brief = deepcopy(plan["work_briefs"][0])
+    brief["key"] = "fold0_baselines_and_structure_diagnosis"
+    brief["obligation_keys"] = ["gap:fold0"]
+    plan["work_briefs"] = [brief]
     return plan
 
 
@@ -511,22 +512,34 @@ def test_f8_a_reasoning_misspelled_and_foreign_asset_version_do_not_deadlock(tmp
             ref=foreign_asset.version_ref,
         ) is None
 
-        resolver = lambda ref: graph.resolve_reasoning_historical_evidence_leaf(
-            quest_ref=q1.quest_ref, ref=ref
-        )
+        def resolver(ref: str, path: str) -> object:
+            return resolve_quest_evidence_ref(
+                q1.quest_ref,
+                ref,
+                research_graph=graph,
+                research_memory=runtime.owners.research_memory,
+                path=path,
+            )
+
         for bad_ref in ("asset_version_misspelled_missing", foreign_asset.version_ref):
-            with pytest.raises(ReasoningContractError, match="scientific_outcome_evidence_invalid") as exc:
-                validate_scientific_evidence_selection(
-                    [{"kind": "AssetVersion", "ref": bad_ref, "finding": "supporting"}],
+            outcome = _scientific_outcome()
+            outcome["key_findings"][0]["evidence_refs"] = [bad_ref]
+            with pytest.raises(ContractViolation) as exc:
+                validate_scientific_outcome(
+                    outcome,
                     frozen_evidence_closure=[],
-                    historical_resolver=resolver,
+                    frozen_research_context=_research_context(),
+                    evidence_ref_resolver=resolver,
                 )
-            assert "$.scientific_outcome.evidence[0].ref" in exc.value.feedback
+            assert exc.value.code == "reference.invalid"
+            assert exc.value.path == "outcome.key_findings[0].evidence_refs[0]"
     finally:
         runtime.close()
 
 
-def test_f8_a_reject_stage_completion_candidate_closes_old_attempt_across_stages(tmp_path: Path) -> None:
+def test_f8_a_reject_stage_completion_candidate_closes_old_attempt_across_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 1. Idea local completion rejection
     idea_rt = _idea_runtime(tmp_path / "idea-reject", _DeterministicIdeaSkill())
     try:
@@ -609,6 +622,7 @@ def test_f8_a_reject_stage_completion_candidate_closes_old_attempt_across_stages
         plan_rt.close()
 
     # 3. Gen 2 attempt with predecessor_attempt_ref IS NOT NULL (after RG domain rejection)
+    monkeypatch.setenv("META_RESEARCH_REJECTION_BACKOFF_BASE_SECONDS", "0")
     plan_gen2_rt = _plan_runtime(
         tmp_path / "gen2-domain-then-completion-reject",
         idea_skill=_PlanIdeaSkill(),
@@ -617,7 +631,15 @@ def test_f8_a_reject_stage_completion_candidate_closes_old_attempt_across_stages
     try:
         _confirm_direct_quest(plan_gen2_rt)
         _finish_plan_idea_stage(plan_gen2_rt)
-        for _ in range(16):
+        with monkeypatch.context() as bypass:
+            bypass.setattr(plan_gen2_rt.plan_stage, "_assemble_plan_draft_evidence", lambda _req, draft: draft)
+            bypass.setattr(plan_gen2_rt.plan_stage, "_assemble_plan_result_evidence", lambda _req, result: result)
+            for _ in range(12):
+                plan_gen2_rt.plan_stage.process_once()
+                current = plan_gen2_rt.plan_stage.query_current()
+                if current["plan_acceptance"]["status"] == "rejected":
+                    break
+        for _ in range(12):
             plan_gen2_rt.plan_stage.process_once()
             current = plan_gen2_rt.plan_stage.query_current()
             if current["run"] is not None and current["run"]["attempt_generation"] == 3:

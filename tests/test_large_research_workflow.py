@@ -58,7 +58,7 @@ def test_bundle_completed_large_dataset_and_report_feed_dependent_target(tmp_pat
         )))
         result_path = workspace / "outputs/result.json"
         document = json.loads(result_path.read_text())
-        run = document["formal_runs"][0]
+        run = document["runs"][0]
         run["artifact_paths"] = [data_path]
         run["checkpoint_paths"] = [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                                    if artifact.role == "checkpoint"]

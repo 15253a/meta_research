@@ -20,7 +20,7 @@ def _work_items(runs):
         payload={'measurement_ref': 'measurement-current', 'variant_run_ref': 'run-primary',
                  'evaluation_attempt_ref': 'attempt-primary', 'metric_result_ref': 'metric-primary'},
         identities={'variant_ref': 'variant-1', 'evaluation_ref': 'evaluation-1'},
-        result_document={'metrics': {'quality': 1.0}, 'formal_runs': runs},
+        result_document={'runs': runs},
     )
 
 
@@ -55,12 +55,16 @@ def test_inventory_without_any_actual_execution_cannot_claim_execution():
 def _with_unassessed_runs(workspace):
     path = workspace / 'outputs/result.json'
     document = json.loads(path.read_text())
-    document['formal_runs'] = [
-        {'run_key': 'analysis-executed', 'checkpoint_paths': [], 'evaluations': [{'attempt_key': 'blocked', 'status': 'blocked'}]},
-        {'run_key': 'audit-measured', 'checkpoint_paths': ['outputs/final.ckpt'] if (workspace / 'outputs/final.ckpt').exists() else [],
-         'evaluations': [{'attempt_key': 'verified', 'metrics': document['metrics']}]},
-        {'run_key': 'proof-produced', 'checkpoint_paths': [], 'evaluations': []},
-        {'run_key': 'cancelled-before-execution', 'status': 'cancelled'},
+    metrics = document['runs'][0]['evaluations'][0]['metrics']
+    document['runs'] = [
+        {'run_key': 'analysis-executed', 'status': 'executed', 'summary': 'analysis executed',
+         'checkpoint_paths': [], 'evaluations': [{'status': 'not_executed'}]},
+        {'run_key': 'audit-measured', 'status': 'executed', 'summary': 'audit measured',
+         'checkpoint_paths': ['outputs/final.ckpt'] if (workspace / 'outputs/final.ckpt').exists() else [],
+         'evaluations': [{'status': 'executed', 'metrics': metrics}]},
+        {'run_key': 'proof-produced', 'status': 'executed', 'summary': 'proof produced',
+         'checkpoint_paths': [], 'evaluations': []},
+        {'run_key': 'cancelled-before-execution', 'status': 'not_executed', 'summary': 'not executed'},
     ]
     path.write_text(canonical_json(document))
 
@@ -105,7 +109,7 @@ def test_unassessed_run_still_requires_a_real_variant_and_rolls_back_all_entitie
         _with_unassessed_runs(workspace)
         path = workspace / 'outputs/result.json'
         document = json.loads(path.read_text())
-        document['formal_runs'][0]['variant_ref'] = 'variant-does-not-exist'
+        document['runs'][0]['variant_ref'] = 'variant-does-not-exist'
         path.write_text(canonical_json(document))
         rejected, _manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         assert type(rejected) is TargetRootOwnerRejection
@@ -123,17 +127,18 @@ def test_target_with_only_blocked_evaluation_commits_work_without_formal_result(
     try:
         path = workspace / 'outputs/result.json'
         document = json.loads(path.read_text())
-        document['formal_runs'] = [{'run_key': 'executed',
+        document['runs'] = [{'run_key': 'executed', 'status': 'executed', 'summary': 'executed without assessment',
             'checkpoint_paths': [artifact.relative_path for artifact in _completion_handoff(workspace, evidence).artifacts
                                  if artifact.role == 'checkpoint'],
-            'artifact_paths': ['logs/train.log'], 'evaluations': [{'status': 'blocked'}]}]
-        document['metrics'] = {}
+            'artifact_paths': ['logs/train.log'], 'evaluations': [{'status': 'not_executed'}]}]
         path.write_text(canonical_json(document))
         accepted, manifest = _accept(runtime, lifecycle, memory, handle, evidence)
         assert accepted.target_commit_ref
         facts = runtime.owners.research_graph.query_target_formal_results(handle.target_ref)
         assert facts[0]['evaluation_attempt'] is facts[0]['metric_result'] is None
-        assert facts[0]['run_artifacts'][0]['role'] in {'checkpoint_artifact', 'log_asset'}
+        run_roles = {role['role'] for role in facts[0]['run_artifacts']}
+        assert run_roles & {'checkpoint_artifact', 'log_asset'}
+        assert run_roles <= {'implementation_asset', 'checkpoint_artifact', 'log_asset'}
         closure = runtime.owners.research_graph.query_target_root_commit_transition(handle.target_ref).canonical_terminal
         assert closure.formal_measurement_accepted is False and closure.metric_values == ()
         replay, replay_manifest = _accept(runtime, lifecycle, memory, handle, evidence)

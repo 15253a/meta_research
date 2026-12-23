@@ -9,7 +9,7 @@ import tomllib
 import pytest
 
 from meta_research.plan_skill import CodexPlanSkillAdapter
-from test_plan_skill_adapter import _fake_codex, _plan, _request, _SequenceRunner
+from test_plan_skill_adapter import _fake_codex, _plan, _request, _SequenceRunner, _wire_plan
 
 
 SHARED_NAMES = (
@@ -60,7 +60,7 @@ class _ReadingRunner:
 
 
 def test_plan_provider_can_read_shared_references_without_inline_long_bodies(tmp_path):
-    runner = _ReadingRunner(_SequenceRunner([{"plan": _plan()}]))
+    runner = _ReadingRunner(_SequenceRunner([_wire_plan()]))
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     request = _request(runtime_binding=adapter.runtime_binding())
 
@@ -70,13 +70,13 @@ def test_plan_provider_can_read_shared_references_without_inline_long_bodies(tmp
     argv, user, schema = runner.calls[0]
     assert "哪种约束保留稀有形态？" in user
     assert "比较拓扑一致性与像素重建。" in user
-    assert "selected_evidence_bindings" in user
-    assert "answer_contract" in schema["properties"]["plan"]["properties"]
+    assert "obligations[].evidence_uses[].evidence_ref" in user
+    assert set(schema["properties"]) == {"rationale", "obligations", "work_briefs"}
     assert "mcp_servers={}" in argv
 
 
 def test_plan_revision_keeps_readable_references_and_exact_scientific_increment(tmp_path):
-    runner = _ReadingRunner(_SequenceRunner([{"plan": _plan()}, {"plan": _plan("Corrected device comparison")}]))
+    runner = _ReadingRunner(_SequenceRunner([_wire_plan(), _wire_plan(_plan("Corrected device comparison"))]))
     adapter = CodexPlanSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     request = _request(runtime_binding=adapter.runtime_binding())
     first = adapter.generate_draft(request)
@@ -105,13 +105,15 @@ def test_idea_provider_reads_shared_references_at_initial_delivery(tmp_path):
     result = adapter.generate_draft(request)
     assert result.primary_session_ref == "codex-primary:1"
     assert "accepted_question=" in runner.calls[0][1]
-    assert set(runner.calls[0][2]["properties"]) == {"outcome"}
+    assert set(runner.calls[0][2]["properties"]) == {
+        "kind", "candidates", "recommendation", "no_viable", "notes"
+    }
 
 
 def test_reasoning_provider_reads_shared_references_with_resident_authority(tmp_path):
     from meta_research.reasoning_skill import CodexReasoningSkillAdapter
-    from test_reasoning_skill_adapter import _request as reasoning_request, _stage_output, _SequenceRunner as ReasoningRunner, _FullConformanceAuthority
-    runner = _ReadingRunner(ReasoningRunner([_stage_output()]))
+    from test_reasoning_skill_adapter import _request as reasoning_request, _wire_stage_output, _SequenceRunner as ReasoningRunner, _FullConformanceAuthority
+    runner = _ReadingRunner(ReasoningRunner([_wire_stage_output()]))
     adapter = CodexReasoningSkillAdapter(tmp_path / "provider", executable=str(_fake_codex(tmp_path / "codex")), process_runner=runner)
     authority = _FullConformanceAuthority()
     adapter.bind_full_conformance_authority(authority)
@@ -119,7 +121,7 @@ def test_reasoning_provider_reads_shared_references_with_resident_authority(tmp_
     result = adapter.generate_draft(replace(reasoning_request(), runtime_binding=adapter.runtime_binding()))
     assert result.primary_session_ref == "provider-session:1"
     assert len(authority.issued) == len(authority.revoked) == 1
-    assert runner.calls[0][2]["required"] == ["provider_output"]
+    assert runner.calls[0][2]["required"] == ["outcome", "new_question", "transition"]
 
 
 def test_bundle_provider_reads_shared_references_with_complete_formal_plan(tmp_path):
@@ -150,7 +152,15 @@ def test_bundle_provider_reads_shared_references_with_complete_formal_plan(tmp_p
         inbox_checkpoint=_inbox_checkpoint(run_ref="bundle-run:1", attempt_ref="bundle-attempt:1", fence_ref="bundle-fence:1"),
     )
     adapter.execute(request)
-    assert canonical_json(plan) in runner.calls[0][1]
+    view = json.loads(next(
+        line.removeprefix("provider_context_view=")
+        for line in runner.calls[0][1].splitlines()
+        if line.startswith("provider_context_view=")
+    ))
+    assert view["section_delivery"]["accepted_formal_plan_binding"] == "complete"
+    delivered_plan = view["sections"]["accepted_formal_plan_binding"]["plan_document"]
+    for field in ("bundle_disposition", "gap_set", "obligations", "rationale", "work_briefs"):
+        assert delivered_plan[field] == plan[field]
     assert len(authority.issued) == len(authority.revoked) == 1
 
 

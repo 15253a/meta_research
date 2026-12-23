@@ -87,11 +87,10 @@ def test_signed_unsigned_and_100_bit_integers_survive_all_owners(tmp_path, monke
     runtime, _, _, _, _, workspace, _ = fixture
     try:
         document = json.loads((workspace / "outputs/result.json").read_bytes())
-        document["research_metadata"] = {"exact_integers": values}
-        document["metrics"] = deepcopy(metrics)
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = deepcopy(metrics)
+        document["runs"][0]["variant"] = {"exact_integers": values}
+        document["runs"][0]["evaluations"][0]["metrics"] = deepcopy(metrics)
         manifest, facts, reread = _accept_and_read(fixture, document, metrics)
-        for value in manifest.result_document.as_dict()["research_metadata"]["exact_integers"]:
+        for value in manifest.result_document.as_dict()["runs"][0]["variant"]["exact_integers"]:
             assert type(value) is int
         assert all(type(value) is int for value in facts[0]["metric_result"]["metrics"].values())
         assert all(type(value) is int for value in reread.terminal.metric_values)
@@ -106,8 +105,7 @@ def test_150_defined_metrics_and_5000_byte_text_survive_all_owners(tmp_path, mon
     runtime, _, _, _, _, workspace, _ = fixture
     try:
         document = json.loads((workspace / "outputs/result.json").read_bytes())
-        document["metrics"] = deepcopy(metrics)
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = deepcopy(metrics)
+        document["runs"][0]["evaluations"][0]["metrics"] = deepcopy(metrics)
         _, _, reread = _accept_and_read(fixture, document, metrics)
         assert len(reread.terminal.metric_values) == 150
         assert reread.terminal.metric_values[-1] == "x" * 5000
@@ -122,8 +120,7 @@ def test_1025_defined_metric_values_survive_all_owners_without_changing_control_
     runtime, _, _, _, _, workspace, _ = fixture
     try:
         document = json.loads((workspace / "outputs/result.json").read_bytes())
-        document["metrics"] = deepcopy(metrics)
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = deepcopy(metrics)
+        document["runs"][0]["evaluations"][0]["metrics"] = deepcopy(metrics)
         _, _, reread = _accept_and_read(fixture, document, metrics)
         assert len(reread.terminal.metric_values) == 1025
         assert reread.terminal.metric_values[-1] == 1024
@@ -131,20 +128,23 @@ def test_1025_defined_metric_values_survive_all_owners_without_changing_control_
         runtime.close()
 
 
-@pytest.mark.parametrize("summary", ["absent", "empty"])
-def test_formal_metrics_survive_without_a_summary_and_original_shape_is_preserved(tmp_path, monkeypatch, summary):
+@pytest.mark.parametrize("eval_summary", ["absent", "present"])
+def test_formal_metrics_survive_without_a_summary_and_original_shape_is_preserved(tmp_path, monkeypatch, eval_summary):
     metrics = {"seed": 14748774831839608929}
     fixture = _fixture(tmp_path, monkeypatch, metrics)
     runtime, _, _, _, _, workspace, _ = fixture
     try:
         document = json.loads((workspace / "outputs/result.json").read_bytes())
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = deepcopy(metrics)
-        if summary == "absent":
-            document.pop("metrics")
+        evaluation = document["runs"][0]["evaluations"][0]
+        evaluation["metrics"] = deepcopy(metrics)
+        if eval_summary == "absent":
+            evaluation.pop("summary", None)
         else:
-            document["metrics"] = {}
+            evaluation["summary"] = "Exact 64-bit unsigned seed preserved."
         manifest, _, reread = _accept_and_read(fixture, document, metrics)
-        assert ("metrics" in manifest.result_document.as_dict()) == (summary != "absent")
+        stored_eval = manifest.result_document.as_dict()["runs"][0]["evaluations"][0]
+        assert ("summary" in stored_eval) == (eval_summary == "present")
+        assert "metrics" not in manifest.result_document.as_dict()
         assert reread.terminal.metric_values == (14748774831839608929,)
         assert type(reread.terminal.metric_values[0]) is int
     finally:
@@ -157,8 +157,7 @@ def test_more_than_65536_scientific_nodes_survive_all_owners_within_total_budget
     runtime, _, _, _, _, workspace, _ = fixture
     try:
         document = json.loads((workspace / "outputs/result.json").read_bytes())
-        document.pop("metrics")
-        document["formal_runs"][0]["evaluations"][0]["metrics"] = metrics
+        document["runs"][0]["evaluations"][0]["metrics"] = metrics
         _, _, reread = _accept_and_read(fixture, document, metrics)
         assert len(reread.terminal.metric_values[0]) == 65_537
         assert reread.terminal.metric_values[0][-1] == 0

@@ -26,14 +26,14 @@ from test_public_reasoning_stage import (
 
 
 NOTES = "上一轮的完整交接：保留不确定性、反例和未完成观察。α\n" * 1300 + "备注末尾：先核实缺失样本。"
-LIMITATIONS = [f"边界 {index}：" + "独立队列尚未验证；" * 80 for index in range(20)]
+ESSENCE = "核心边界：" + "独立队列尚未验证；" * 200
 
 
 class _MarkedReasoningSkill(_DeterministicReasoningSkill):
     def _result_parts(self, request):
         outcome, proposal = super()._result_parts(request)
-        outcome["notes"] = NOTES
-        outcome["limitations"] = LIMITATIONS
+        outcome["big_picture"] = NOTES
+        outcome["essence"] = ESSENCE
         if self.entry_stage == "plan":
             idea = next(item for item in request.context_pack["upstream_stage_closure"]
                         if item["stage"] == "idea")
@@ -108,13 +108,12 @@ def _assert_handoff(runtime, stage, cycle_ref, source):
     assert prior["outcome_ref"] == source.outcome_ref
     assert prior["closure_hash"] == canonical_hash(source.closure)
     assert prior["scientific_summary"] == source.closure["scientific_summary"]
-    assert prior["handoff_notes"] == {
-        "text": NOTES, "source_utf8_bytes": len(NOTES.encode()), "truncated": False,
-    }
+    assert prior["scientific_summary"]["big_picture"] == NOTES
+    assert prior["scientific_summary"]["essence"] == ESSENCE
     if stage == "plan":
         owner = runtime.owners.advancement_engine
         forged = deepcopy(request.context_pack)
-        forged["prior_accepted_bindings"][0]["handoff_notes"]["text"] = "Caller-authored replacement"
+        forged["prior_accepted_bindings"][0]["scientific_summary"]["big_picture"] = "Caller-authored replacement"
         for index, value in enumerate((forged["prior_accepted_bindings"], [])):
             with pytest.raises(OwnerConflict, match="plan_reasoning_handoff_invalid"):
                 owner.ensure_plan_stage_request(
@@ -131,7 +130,12 @@ def _assert_handoff(runtime, stage, cycle_ref, source):
     view = stage_context_view(stage, request.context_pack,
         context_pack_ref=request.context_pack_ref, context_pack_hash=request.context_pack_hash)
     expected_prior = {
-        k: v for k, v in prior.items()
+        k: (
+            {sk: sv for sk, sv in v.items() if sk != "schema_ref"}
+            if k == "scientific_summary" and isinstance(v, dict)
+            else v
+        )
+        for k, v in prior.items()
         if k not in {"closure_hash", "receipt", "outcome_receipt"}
     }
     assert view["section_delivery"]["prior_accepted_bindings"] == "complete"
@@ -143,12 +147,13 @@ def _assert_handoff(runtime, stage, cycle_ref, source):
     _read_exact(runtime, context,
         {**base, "source": "predecessor_closure", "source_ref": source.commit_ref},
         source.closure)
-    scientific = {**source.closure["scientific_summary"], "notes": NOTES}
+    scientific = source.closure["scientific_summary"]
     _read_exact(runtime, context,
         {**base, "source": "scientific_outcome", "source_ref": source.outcome_ref}, scientific)
     pointer, = view["predecessor_research_notes_readers"]
-    assert pointer["predecessor_ref"] == source.commit_ref
-    args = {key: value for key, value in pointer.items() if key != "operation"}
+    assert pointer["operation_id"] == "research_memory.research_notes.read"
+    assert pointer["arguments"]["predecessor_ref"] == source.commit_ref
+    args = dict(pointer["arguments"])
     notes = runtime.owners.research_memory.query_question_research_notes(
         quest_ref=request.accepted_question.quest_ref,
         question_ref=source.closure["transition"]["source_question_ref"], offset=0)
@@ -179,8 +184,8 @@ def test_complete_accepted_reasoning_reaches_successor_and_later_stages(tmp_path
         _finish_stage(runtime, "bundle", quest["cycle_ref"])
         source = _finish_stage(runtime, "reasoning", quest["cycle_ref"])
         assert source.disposition == "completed"
-        assert source.closure["notes"] == NOTES
-        assert source.closure["scientific_summary"]["limitations"] == LIMITATIONS
+        assert source.closure["scientific_summary"]["big_picture"] == NOTES
+        assert source.closure["scientific_summary"]["essence"] == ESSENCE
         owner = runtime.owners.advancement_engine
         successor = owner.query_foreground(quest["quest_ref"])
         assert successor["cycle_ref"] != source.cycle_ref
@@ -237,11 +242,13 @@ def test_actual_primary_prompt_keeps_complete_predecessor_science_and_notes(tmp_
     import test_reasoning_skill_adapter as reasoning_fixtures
 
     scientific = deepcopy(reasoning_fixtures._stage_output()["scientific_outcome"])
-    scientific.pop("notes")
-    scientific.update(outcome_ref="outcome:previous", cycle_ref="cycle:previous",
-                      stage_run_request_ref="stage-request:previous")
-    scientific["research_synthesis"]["cycle"]["cycle_ref"] = "cycle:previous"
-    scientific["limitations"] = LIMITATIONS
+    scientific.update(
+        outcome_ref="outcome:previous",
+        cycle_ref="cycle:previous",
+        stage_run_request_ref="stage-request:previous",
+        essence=ESSENCE,
+        big_picture=NOTES,
+    )
     prior = reasoning_handoff_reference({
         "cycle_ref": "cycle:previous", "commit_ref": "commit:previous",
         "outcome_ref": "outcome:previous",
@@ -253,13 +260,13 @@ def test_actual_primary_prompt_keeps_complete_predecessor_science_and_notes(tmp_
     })
     if stage == "plan":
         request = plan_fixtures._request()
-        output = {"plan": plan_fixtures._plan()}
+        output = plan_fixtures._wire_plan()
         runner = plan_fixtures._SequenceRunner([output])
         adapter = CodexPlanSkillAdapter(tmp_path / "provider",
             executable=str(plan_fixtures._fake_codex(tmp_path / "codex")), process_runner=runner)
     else:
         request = reasoning_fixtures._request()
-        output = reasoning_fixtures._stage_output()
+        output = reasoning_fixtures._wire_stage_output()
         runner = reasoning_fixtures._SequenceRunner([output])
         adapter = CodexReasoningSkillAdapter(tmp_path / "provider",
             executable=str(reasoning_fixtures._fake_codex(tmp_path / "codex")), process_runner=runner)
@@ -268,18 +275,23 @@ def test_actual_primary_prompt_keeps_complete_predecessor_science_and_notes(tmp_
     pack = {**deepcopy(request.context_pack), "prior_accepted_bindings": [prior]}
     request = replace(request, runtime_binding=adapter.runtime_binding(),
         context_pack=pack, context_pack_hash=canonical_hash(pack))
-    if stage == "plan":
-        output["plan"]["source_bindings"]["context_pack_hash"] = request.context_pack_hash
     adapter.generate_draft(request)
     prompt = runner.calls[0][1]
     line, = [line for line in prompt.splitlines() if line.startswith("provider_context_view=")]
     view = json.loads(line.split("=", 1)[1])
-    assert view["source_context_pack_hash"] == request.context_pack_hash
+    assert "source_context_pack_hash" not in view
+    assert view["source_context_pack_ref"] == request.context_pack_ref
+    expected_scientific = {k: v for k, v in scientific.items() if k != "schema_ref"}
     expected_prior = {
-        k: v for k, v in prior.items()
+        k: (
+            {sk: sv for sk, sv in v.items() if sk != "schema_ref"}
+            if k == "scientific_summary" and isinstance(v, dict)
+            else v
+        )
+        for k, v in prior.items()
         if k not in {"closure_hash", "receipt", "outcome_receipt"}
     }
     assert view["section_delivery"]["prior_accepted_bindings"] == "complete"
     assert view["sections"]["prior_accepted_bindings"] == [expected_prior]
     assert view["sections"]["prior_accepted_bindings"][0]["handoff_notes"]["text"] == NOTES
-    assert view["sections"]["prior_accepted_bindings"][0]["scientific_summary"] == scientific
+    assert view["sections"]["prior_accepted_bindings"][0]["scientific_summary"] == expected_scientific

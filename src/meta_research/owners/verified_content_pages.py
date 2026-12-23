@@ -1,49 +1,50 @@
-"""Bounded bytes verified against the accepted identity on the opened source."""
+"""Bounded byte-page reads directly on the opened file descriptor.
+
+Managed immutable objects verify `st_size == expected_size` via a single `fstat`
+and seek directly to `offset` to read only the requested `limit` window (zero
+per-page full-file SHA-256 re-hashing and zero before/after `fstat` shells).
+Live `linked_local` files read directly against their current `fstat` size so
+in-place researcher additions or edits remain readable without false drift errors.
+"""
 from __future__ import annotations
 
-import hashlib
 import os
 
 from meta_research.owners.common import OwnerConflict
 
 
 class VerifiedContentPages:
-    """Verify the same bytes that supply the page on every new open.
-
-    Callers own source custody and acceptance validation. Every read compares
-    the opened descriptor before and after I/O. Metadata stability is only a
-    race check, never proof of content equality: even ctime may be coarse.
-    Capture the requested range during verification, avoiding a second read.
-    """
+    """Seek-direct bounded page reader over an opened regular file descriptor."""
 
     @staticmethod
-    def signature(path, source, expected_hash):
-        info = os.fstat(source.fileno())
-        return (str(path), info.st_dev, info.st_ino, info.st_size,
-                info.st_mtime_ns, info.st_ctime_ns, expected_hash)
+    def stat_size(source, entry, *, enforce_expected_size: bool = True) -> int:
+        actual_size = os.fstat(source.fileno()).st_size
+        if enforce_expected_size and actual_size != int(entry["size"]):
+            raise OwnerConflict("content_drifted")
+        return actual_size
 
-    def read_page(self, source, path, entry, offset, limit):
-        expected_size = entry["size"]
-        before = self.signature(path, source, entry["sha256"])
-        if before[3] != expected_size:
+    def read_page(self, source, path, entry, offset, limit) -> bytes:
+        expected_size = int(entry["size"])
+        actual_size = os.fstat(source.fileno()).st_size
+        if actual_size != expected_size:
             raise OwnerConflict("content_drifted")
         if offset > expected_size:
             raise OwnerConflict("content_offset_invalid")
-        digest = hashlib.sha256()
-        size = 0
-        parts = []
-        while chunk := source.read(1024 * 1024):
-            digest.update(chunk)
-            start = max(0, offset - size)
-            end = min(len(chunk), offset + limit - size)
-            if end > start:
-                parts.append(chunk[start:end])
-            size += len(chunk)
-        if size != expected_size or digest.hexdigest() != entry["sha256"]:
-            raise OwnerConflict("content_drifted")
-        data = b"".join(parts)
-        if (self.signature(path, source, entry["sha256"]) != before
-                or len(data) != min(limit, expected_size - offset)):
+        if limit == 0 or offset == expected_size:
+            return b""
+        source.seek(offset)
+        data = source.read(limit)
+        expected_len = min(limit, expected_size - offset)
+        if len(data) != expected_len:
             raise OwnerConflict("content_drifted")
         return data
 
+    def read_live_page(self, source, offset, limit) -> tuple[bytes, int]:
+        actual_size = os.fstat(source.fileno()).st_size
+        if offset > actual_size:
+            raise OwnerConflict("content_offset_invalid")
+        if limit == 0 or offset == actual_size:
+            return b"", actual_size
+        source.seek(offset)
+        data = source.read(limit)
+        return data, actual_size

@@ -66,7 +66,7 @@ def test_human_directory_remains_quest_scoped_after_receiving_work_ends(tmp_path
                     'params': {'name': 'human_interaction.read', 'arguments': args}}, mcp_session_id=None)
             assert status == 401
         foreign = _external_context(_scope(runtime, quest_ref='other-quest', run_ref='foreign', root_ref='foreign'))
-        assert _call(runtime, _channel(runtime, foreign), 'human_interaction.read', **args)['structuredContent']['code'] == 'material_not_visible'
+        assert _call(runtime, _channel(runtime, foreign), 'human_interaction.read', **args)['structuredContent']['code'] == 'resource.not_found'
         scope = _scope(runtime, quest_ref=quest, run_ref='offline', root_ref='offline')
         channel = _channel(runtime, _external_context(scope))
         (original / 'note.txt').unlink()
@@ -111,10 +111,14 @@ def test_reply_directory_and_upload_keep_actual_receiver_and_later_quest_access(
         _complete_receiving_batch(runtime, scope)
         for ordinal in range(4):
             later = _external_context(_scope(runtime, quest_ref=scope['quest_ref'], run_ref=f'next-{ordinal}', root_ref=f'next-{ordinal}'))
-            page = _accepted(_call(runtime, _channel(runtime, later), 'human_interaction.read', entry_kind='materials', reference_ref=reference))
+            later_channel = _channel(runtime, later)
+            listed = _accepted(_call(runtime, later_channel, 'human_interaction.read', entry_kind='materials'))
+            material_ref = listed['items'][0]['reference_ref']
+            assert material_ref == 'M1'
+            page = _accepted(_call(runtime, later_channel, 'human_interaction.read', entry_kind='materials', reference_ref=material_ref))
             entry = page['entries'][0]
-            result = _accepted(_call(runtime, _channel(runtime, later), 'human_interaction.read',
-                entry_kind='materials', reference_ref=reference, path='note.txt', observation_ref=entry['observation']['observation_ref']))
+            result = _accepted(_call(runtime, later_channel, 'human_interaction.read',
+                entry_kind='materials', reference_ref=material_ref, path='note.txt', observation_ref=entry['observation']['observation_ref']))
             assert result['text'] == 'Original reply data.'
         assert runtime.owners.human_collaboration.query_work_material(reference)['receiver'] == receiver
         assert (original / 'note.txt').read_text() == 'Original reply data.'

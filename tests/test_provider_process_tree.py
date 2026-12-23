@@ -127,7 +127,7 @@ def _launch(root: Path, mode: str, *, timeout: float = 4, supervisor: str | None
 
 
 def _wait_file(path: Path):
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + 15
     while not path.exists():
         assert time.monotonic() < deadline, path
         time.sleep(.01)

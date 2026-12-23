@@ -306,6 +306,7 @@ class IdeaStageWorker:
                 question_content=question_content,
                 content=content,
                 execution_receipt=execution.receipt,
+                research_memory=self._research_memory,
             )
             return _CycleStep(True)
 
@@ -430,9 +431,10 @@ class IdeaStageWorker:
         }
         for field in (
             "title",
-            "unknown_statement",
-            "answer_shape",
-            "applicability_scope",
+            "objective",
+            "completion_criteria",
+            "background",
+            "scope_and_constraints",
         ):
             value = content.get(field)
             if isinstance(value, str):
@@ -530,15 +532,6 @@ class IdeaStageWorker:
                 {"invocation_ref": invocation.invocation_ref, "job_ref": job_ref}
             )[:64]
         )
-        creation_understanding = None
-        creation_binding = request.context_pack.get("creation_basis")
-        creation_bases = getattr(self._research_memory, "creation_bases", None)
-        if isinstance(creation_binding, dict) and creation_bases is not None:
-            basis = creation_bases.for_question(
-                current.question.question_ref, current.question.quest_ref
-            )
-            if basis is not None and creation_bases.reference(basis) == creation_binding:
-                creation_understanding = creation_bases.understanding_view(basis)
         from meta_research.rg_overview import build_rg_overview
         rg_overview = build_rg_overview(
             self._research_graph,
@@ -599,7 +592,6 @@ class IdeaStageWorker:
             replayable_primary_attempts=(
                 run.replayable_primary_attempts if job_ref == base_job_ref else ()
             ),
-            creation_understanding=creation_understanding,
             rg_overview=rg_overview,
             provider_feedback=(
                 query_provider_feedback(

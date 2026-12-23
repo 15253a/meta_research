@@ -125,6 +125,6 @@
 
 ## 终态输出封包与不变量
 
-主智能体拥有任务、运行、排序、身份、元数据、预理解、全文选择和运行限制；Acquisition 返回文件和简短状态，确定性工具登记路径；Reader patch 只拥有所分配论文的 `reading`，错文隔离及清路径由合并工具完成。终态回传封包仅包含 `action`（`"finalize"`）、`completion`（`complete | limited | honest_empty`）、`limitations` 与 `workflow`（`main_agent_status`、`reader_assignments`、`finalize_status`、`finalized_at`），不含已废弃的 `acquisition_request` 或 `prototype_commit`。
+主智能体拥有任务、运行、排序、身份、元数据、预理解、全文选择和运行限制；Acquisition 返回文件和简短状态，确定性工具登记路径；Reader patch 只拥有所分配论文的 `reading`，错文隔离及清路径由合并工具完成。终态回传封包仅包含 3 个字段：`action`（`"finalize"`）、`completion`（`complete | limited | honest_empty`，由 DeepFetch Agent 自主判定）与 `limitations`（不含 `workflow`、`reader_assignments`、已废弃的 `acquisition_request` 或 `prototype_commit`；`papers.py finalize` 自动落盘 `pending` 阅读状态）。
 
 运行内最多 10 个不同 `paper_id` 首次分配 Reader，同文重试不新增，首次分配后的失败仍占名额。无全文论文终态必为 `not_read`；有路径论文正常终态为 `complete` 或 `failed`，若因超时或未完结而保持 `not_read`（含 `pending` Reader），须如实保留并在导入时柔和降级为 `limited`、写明缺口。元数据预理解可贡献文献图景，不能建立全文实验细节、材料事实、内部支持或可信度。

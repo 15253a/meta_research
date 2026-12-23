@@ -44,9 +44,9 @@ def test_actual_bundle_target_batch_has_its_own_cut_on_the_same_rolling_job(tmp_
             assert runtime.bundle_stage.process_once(), runtime.bundle_stage.observation.code
         seals = _seals(provider)
         batch = next(item for item in seals if item["operation_name"] == "target-batch-1")
-        dispatch = next(item for item in seals if item["operation_name"] == "dispatch-1")
-        assert batch["job_ref"] == dispatch["job_ref"]
-        assert batch["guidance_binding"]["snapshot_ref"] != dispatch["guidance_binding"]["snapshot_ref"]
+        primary = next(item for item in seals if item["operation_name"] == "primary")
+        assert batch["guidance_binding"]["identity"]["run_ref"] == primary["guidance_binding"]["identity"]["run_ref"]
+        assert batch["guidance_binding"]["snapshot_ref"] != primary["guidance_binding"]["snapshot_ref"]
         assert runner.inboxes[-1]["deliveries"][0]["needs_treatment"] is True
         assert len(runner.receipts) == 1
     finally:
@@ -61,16 +61,6 @@ class _AutonomousTransport(_ReasoningTransport):
     def generate_draft(self, request):
         native = self.call(request, "primary")
         draft = self.delegate.generate_draft(request)
-        scope = draft.draft.get("autonomous_scope")
-        if (
-            request.research_time_budget_revision not in (None, "unknown")
-            and isinstance(scope, dict)
-            and "research_time_basis" not in scope
-        ):
-            scope["research_time_basis"] = {
-                "decision": "continue",
-                "decision_rationale": "Remaining budget supports the autonomous creation checkpoint.",
-            }
         return replace(draft, primary_session_ref=native)
 
     def finalize_draft(self, request, draft):
@@ -81,23 +71,6 @@ class _AutonomousTransport(_ReasoningTransport):
     def decide_after_deepfetch(self, request, checkpoint, facts, summary):
         self.call(request, "autonomous-resume")
         return self.delegate.decide_after_deepfetch(request, checkpoint, facts, summary)
-
-    def resume_after_autonomous_creation(self, request, checkpoint, creation_result):
-        self.call(request, "autonomous-resume")
-        result = self.delegate.resume_after_autonomous_creation(
-            request, checkpoint, creation_result
-        )
-        transition = result.next_cycle_proposal
-        if (
-            request.research_time_budget_revision not in (None, "unknown")
-            and isinstance(transition, dict)
-            and "research_time_basis" not in transition
-        ):
-            transition["research_time_basis"] = {
-                "decision": "continue",
-                "decision_rationale": "Remaining budget supports the next bounded cycle.",
-            }
-        return result
 
 
 def test_actual_reasoning_summary_and_creation_resumes_keep_distinct_exact_jobs(tmp_path):
@@ -110,14 +83,15 @@ def test_actual_reasoning_summary_and_creation_resumes_keep_distinct_exact_jobs(
         _submit(runtime, quest["quest_ref"])
         _drive_autonomous_creation_ready(runtime, checkpoint, key="guidance-autonomous")
         _finish_reasoning_after_creation(runtime)
-        resumed = [item for item in _seals(provider) if item["operation_name"] == "autonomous-resume"]
-        assert len(resumed) == 2
-        assert len({item["job_ref"] for item in resumed}) == 2
-        assert len({item["guidance_binding"]["snapshot_ref"] for item in resumed}) == 2
-        assert len({item["guidance_binding"]["identity"]["run_ref"] for item in resumed}) == 1
+        seals = _seals(provider)
+        primary = next(item for item in seals if item["operation_name"] == "primary")
+        resumed = [item for item in seals if item["operation_name"] == "autonomous-resume"]
+        assert len(resumed) == 1
+        assert resumed[0]["job_ref"] != primary["job_ref"]
+        assert resumed[0]["guidance_binding"]["snapshot_ref"] != primary["guidance_binding"]["snapshot_ref"]
+        assert resumed[0]["guidance_binding"]["identity"]["run_ref"] == primary["guidance_binding"]["identity"]["run_ref"]
         assert len(runner.receipts) == 1
-        assert runner.inboxes[-2]["deliveries"][0]["needs_treatment"] is True
-        assert runner.inboxes[-1]["deliveries"][0]["needs_treatment"] is False
+        assert runner.inboxes[-1]["deliveries"][0]["needs_treatment"] is True
     finally:
         runtime.close()
 
@@ -193,9 +167,10 @@ def test_two_active_target_roots_treat_independently_and_cannot_read_each_others
             prompt="Audit the first independent Target.", mcp_base_url="http://127.0.0.1:8999")
         assert len(observed) == 2
         assert len(set(native_sessions)) == 2
-        assert len({item["binding"]["identity"]["run_ref"] for item in observed}) == 2
+        assert len({item["deliveries"][0]["delivery_ref"] for item in observed}) == 2
         rows = runtime.owners.human_collaboration.query_guidance_deliveries(guide["constraint_ref"])
         assert len(rows) == 2
+        assert len({row["run_ref"] for row in rows}) == 2
         assert all(row["treatment"]["declared_by_root"] for row in rows)
     finally:
         runtime.close()

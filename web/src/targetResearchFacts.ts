@@ -82,7 +82,6 @@ export type OverviewCycleTarget = {
   commit_ref?: string | null;
   target_run_ref?: string | null;
   root_session_ref?: string | null;
-  result_disposition?: string | null;
   metrics_rows?: OverviewTargetMetricRow[];
   metrics_rows_total?: number;
   metrics_rows_truncated?: boolean;
@@ -236,7 +235,10 @@ export function mergeOverviewTimelineTargets(params: {
     const liveCommit = liveTarget && commitList.find(item => item.target_ref === targetRef && item.target_spec_hash === liveTarget.spec_hash
       && (!liveTarget.target_run_ref || item.target_run_ref === liveTarget.target_run_ref));
     const isCommitted = Boolean(liveCommit || ov?.status === "committed" || ov?.commit_ref);
-    const isBlocked = !isCommitted && Boolean(
+    const isSemanticBarrier = !isCommitted && ov?.status === "semantic_barrier";
+    const isTechnicalBlocker = !isCommitted && ov?.status === "technical_blocker";
+    const isCancelled = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && ov?.status === "cancelled";
+    const isBlocked = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && !isCancelled && Boolean(
       liveTarget?.blocker
       || ov?.blocker
       || ov?.status === "blocked"
@@ -246,12 +248,14 @@ export function mergeOverviewTimelineTargets(params: {
     );
     const hasSettledSummary = nodesList.some(node => node.kind === "target" && node.target_ref === targetRef && node.cycle_ref === cycleRef && Boolean(node.summary?.trim()));
     const status = isCommitted ? "结果已接纳"
+      : isSemanticBarrier ? "遇到科学障碍"
+      : isTechnicalBlocker ? "执行遇阻"
+      : isCancelled ? "已取消"
       : isBlocked ? "受阻"
       : unavailable && !ov ? "状态待确认"
       : paused && currentSession?.is_executing ? "已暂停"
       : currentSession && !unavailable ? (resolveSessionStatus ? resolveSessionStatus(currentSession) : (currentSession.activity_label || "执行中"))
       : ov?.status === "running" ? "执行中"
-      : ov?.status === "cancelled" ? "已取消"
       : ov?.status === "completed" ? "已结束"
       : !liveTarget && !ov ? (hasSettledSummary ? "已形成记录" : "状态待确认")
       : liveTarget?.status === "running" ? "等待执行记录"
@@ -262,7 +266,7 @@ export function mergeOverviewTimelineTargets(params: {
       label,
       status,
       blocked: isBlocked,
-      executing: !unavailable && !paused && !isCommitted && !isBlocked && Boolean(currentSession?.is_executing),
+      executing: !unavailable && !paused && !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && !isCancelled && !isBlocked && Boolean(currentSession?.is_executing),
       session: currentSession,
       sessionRef: currentSession?.session_ref ?? ov?.drilldown?.session_ref ?? ov?.root_session_ref ?? null,
       runRef: liveTarget?.target_run_ref ?? ov?.drilldown?.run_ref ?? ov?.target_run_ref ?? session?.run_ref ?? null,
@@ -318,10 +322,8 @@ export function targetResearchFacts(target: BundleTargetProjection, candidate?: 
   const retrySummary = runtimeFailure && retry?.target_ref === target.target_ref && retry.run_ref === target.target_run_ref ? retry.summary : null;
   const execution = exactTargetExecution(target);
   const technicalFailure = !commit && execution?.status === "failed" || Boolean(runtimeFailure) || !commit && (["failed", "fenced"].includes(target.status) || Boolean(blockerCode && !coordination && !blockerCode.startsWith("target_high_risk_authorization")));
-  const dispositions: Record<string, string> = { positive: "正面结果", negative: "负面结果", uncertain: "结果不确定", rejected: "方案已否定", inconclusive: "尚无确定结论", insufficient_evidence: "证据不足" };
-  const disposition = ref(commit?.result_disposition);
-  const result = commit ? disposition ? dispositions[disposition] ?? disposition : null : "研究结果尚未接纳";
-  const acceptance = result ? `研究记录已接纳 · ${result}` : "研究记录已接纳";
+  const result = commit ? null : "研究结果尚未接纳";
+  const acceptance = "研究记录已接纳";
   const summary = runtimePaused ? "研究已暂停，保留 Target 记录" : retrySummary || (runtimeFailure ? "Target 推进受阻" : openRequests.length ? "有待人类答复的求助" : technicalFailure ? "技术执行受阻" : coordination ? "等待研究调整" : commit ? acceptance : (execution?.status === "running" && executionConfirmed !== false || target.current_execution === undefined && executionConfirmed === true) ? "Target 正在开展工作" : execution?.status === "stopped" ? "Target 执行已停止，研究结果尚未接纳" : execution?.status === "completed" ? "Target 执行已结束，研究结果尚未接纳" : target.status === "running" ? "Target 执行状态待确认" : "等待研究工作接续");
   const resultAsset = sourceIdentity(measurement.result_asset);
   const artifactRefs = [...new Set([...refs(measurement.checkpoint_refs), ...records(manifest.entries).map(item => ref(record(item.binding).version_ref)).filter((item): item is string => Boolean(item)), ...refs([resultAsset.version_ref])])];

@@ -15,22 +15,9 @@ from meta_research.target_result_summary import project_target_display_summary
 STAGES = ("idea", "plan", "bundle", "reasoning")
 SCHEMA = "meta-research/research-overview/v1"
 
-_REASONING_DISPOSITION_LABELS: dict[str, str] = {
-    "affirmed": "已证实",
-    "supported": "已证实",
-    "answered": "已形成回答",
-    "denied": "已否定",
-    "refuted": "已否定",
-    "uncertain": "不确定",
-    "inconclusive": "不确定",
-    "insufficient_evidence": "证据不足",
-    "insufficient": "证据不足",
-}
-
 _TRANSITION_KIND_LABELS: dict[str, str] = {
-    "next_cycle_proposal": "建议进入下一轮",
-    "candidate_completion": "达到结题候选条件",
-    "autonomous_scope": "建议衍生子问题",
+    "next_cycle": "建议进入下一轮",
+    "complete_quest": "建议结题确认",
     "replan_required": "需要调整方案",
 }
 
@@ -52,7 +39,7 @@ def _extract_idea_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
         None,
     )
     if latest is None:
-        return {"candidates": [], "recommendation": None}
+        return {"kind": None, "candidates": [], "recommendation": None, "no_viable": None}
     content = latest["content"]
     candidates: list[dict[str, Any]] = []
     raw_candidates = content.get("candidates")
@@ -60,25 +47,38 @@ def _extract_idea_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
         for idx, item in enumerate(raw_candidates[:12], start=1):
             if not isinstance(item, dict):
                 continue
-            title = (
-                _trim_text(item.get("title"), 140)
-                or _trim_text(item.get("direction"), 140)
-                or _trim_text(item.get("candidate_key"), 120)
-                or f"候选方向 {idx}"
-            )
-            summary = (
-                _trim_text(item.get("summary"), 240)
-                or _trim_text(item.get("rationale"), 240)
-                or None
-            )
+            key = str(item.get("key") or f"C{idx}")
+            title = _trim_text(item.get("direction"), 140) or key
+            summary = _trim_text(item.get("rationale"), 240) or None
             candidates.append({
-                "candidate_key": str(item.get("candidate_key") or f"C{idx}"),
+                "key": key,
                 "title": title,
                 "summary": summary,
+                "unknowns": _trim_text(item.get("unknowns"), 240) or "",
             })
     rec = content.get("recommendation")
-    recommendation = _trim_text(rec.get("note"), 260) if isinstance(rec, dict) else None
-    return {"candidates": candidates, "recommendation": recommendation}
+    recommendation = _trim_text(rec, 260) if isinstance(rec, str) else None
+    raw_nv = content.get("no_viable")
+    no_viable = None
+    if isinstance(raw_nv, dict):
+        considered = [
+            {
+                "approach": _trim_text(c.get("approach"), 140) or "",
+                "why_unviable": _trim_text(c.get("why_unviable"), 200) or "",
+            }
+            for c in (raw_nv.get("considered") if isinstance(raw_nv.get("considered"), list) else [])[:8]
+            if isinstance(c, dict)
+        ]
+        no_viable = {
+            "summary": _trim_text(raw_nv.get("summary"), 260) or "",
+            "considered": considered,
+        }
+    return {
+        "kind": content.get("kind"),
+        "candidates": candidates,
+        "recommendation": recommendation,
+        "no_viable": no_viable,
+    }
 
 
 def _extract_metric_keys_from_brief(brief: dict[str, Any]) -> list[str]:
@@ -119,26 +119,40 @@ def _extract_plan_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, Any]:
         None,
     )
     if latest is None:
-        return {"experiment_briefs": [], "bundle_disposition": None}
+        return {"rationale": None, "obligations": [], "work_briefs": [], "bundle_disposition": None}
     content = latest["content"]
+    obligations: list[dict[str, Any]] = []
+    raw_obs = content.get("obligations")
+    if isinstance(raw_obs, list):
+        for item in raw_obs[:16]:
+            if not isinstance(item, dict):
+                continue
+            obligations.append({
+                "key": str(item.get("key") or ""),
+                "statement": _trim_text(item.get("statement"), 200) or "",
+                "status": item.get("status"),
+            })
     briefs: list[dict[str, Any]] = []
-    raw_briefs = content.get("experiment_briefs")
+    raw_briefs = content.get("work_briefs")
     if isinstance(raw_briefs, list):
         for idx, item in enumerate(raw_briefs[:16], start=1):
             if not isinstance(item, dict):
                 continue
-            exp_key = str(item.get("experiment_key") or f"E{idx}")
-            title = _trim_text(item.get("title"), 140) or _trim_text(item.get("goal"), 140) or exp_key
+            brief_key = str(item.get("key") or f"W{idx}")
+            title = _trim_text(item.get("goal"), 140) or brief_key
             goal = _trim_text(item.get("goal"), 240)
             briefs.append({
-                "experiment_key": exp_key,
+                "key": brief_key,
                 "title": title,
                 "goal": goal,
+                "obligation_keys": list(item.get("obligation_keys") or [])[:8],
                 "metric_keys": _extract_metric_keys_from_brief(item),
             })
     disp = content.get("bundle_disposition")
     return {
-        "experiment_briefs": briefs,
+        "rationale": _trim_text(content.get("rationale"), 260),
+        "obligations": obligations,
+        "work_briefs": briefs,
         "bundle_disposition": str(disp) if isinstance(disp, str) and disp else None,
     }
 
@@ -150,27 +164,26 @@ def _extract_reasoning_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, An
     )
     if latest is None:
         return {
-            "disposition": None,
-            "disposition_label": None,
-            "claim": None,
-            "cycle_impact": None,
+            "essence": None,
+            "big_picture": None,
+            "key_findings_count": 0,
+            "cruxes_count": 0,
+            "reframing": None,
             "transition_kind": None,
             "transition_label": None,
         }
     content = latest["content"]
-    disp = content.get("disposition") if isinstance(content.get("disposition"), str) else None
-    synthesis = content.get("research_synthesis")
-    cycle_block = synthesis.get("cycle") if isinstance(synthesis, dict) else None
-    cycle_impact = _trim_text(cycle_block.get("impact"), 320) if isinstance(cycle_block, dict) else None
-    claim = _trim_text(content.get("claim"), 320)
+    key_findings = content.get("key_findings")
+    cruxes = content.get("cruxes")
     transition = latest.get("transition") if isinstance(latest.get("transition"), dict) else {}
     t_kind = transition.get("transition_kind") or transition.get("kind")
     t_kind_str = str(t_kind) if isinstance(t_kind, str) and t_kind else None
     return {
-        "disposition": disp,
-        "disposition_label": _REASONING_DISPOSITION_LABELS.get(disp, disp) if disp else None,
-        "claim": claim,
-        "cycle_impact": cycle_impact,
+        "essence": _trim_text(content.get("essence"), 320),
+        "big_picture": _trim_text(content.get("big_picture"), 320),
+        "key_findings_count": len(key_findings) if isinstance(key_findings, list) else 0,
+        "cruxes_count": len(cruxes) if isinstance(cruxes, list) else 0,
+        "reframing": _trim_text(content.get("reframing"), 320),
         "transition_kind": t_kind_str,
         "transition_label": _TRANSITION_KIND_LABELS.get(t_kind_str, t_kind_str) if t_kind_str else None,
     }
@@ -249,17 +262,21 @@ class ResearchOverviewReader(AcceptedResearchReader):
         # Bundle's accepted report is retained in its immutable StageCommit
         # closure; Plan and Reasoning already have exact RM content readers.
         from meta_research.research_pagination import canonical_reader
-        result["reader"] = canonical_reader("research_memory.content.read", {
+        reader_args = {
             "source_ref": commit.commit_ref if artifact["stage"] == "bundle" else source["content_ref"],
-            "version_ref": commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"],
-        })
+        }
+        if artifact["stage"] != "plan" and not str(reader_args["source_ref"]).startswith(("idea_content_", "plan_content_")):
+            reader_args["version_ref"] = (
+                commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"]
+            )
+        result["reader"] = canonical_reader("research_memory.content.read", reader_args)
         fields = {
-            "plan": ("bundle_disposition", "source_bindings", "selected_evidence_bindings",
-                     "evidence_reuse_set", "coverage", "gap_set", "experiment_briefs"),
-            "bundle": ("disposition", "target_outcomes", "realized_experiment_keys", "blocker_refs",
+            "plan": ("bundle_disposition", "rationale", "obligations", "gap_set",
+                     "work_briefs", "selected_evidence_bindings"),
+            "bundle": ("disposition", "formal_plan_ref", "brief_reports", "notes", "escalation",
+                "target_outcomes", "realized_experiment_keys", "blocker_refs",
                 "replan_synthesis", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
-            "reasoning": ("disposition", "claim", "support_scope", "limitations", "missing_evidence",
-                "uncertainty_basis", "causal_interpretation", "research_synthesis", "evidence"),
+            "reasoning": ("essence", "key_findings", "cruxes", "big_picture", "reframing", "question_impacts"),
         }[artifact["stage"]]
         result.update(scientific_fields={}, deferred_fields=[], content_delivery="selected_fields")
         # A display budget never rejects an accepted scientific record or cuts
@@ -444,7 +461,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
             if "rg_target_commits" in tables:
                 for row in connection.execute(
                     text(
-                        "SELECT tc.target_ref, tc.commit_ref, tc.target_run_ref, tc.result_disposition "
+                        "SELECT tc.target_ref, tc.commit_ref, tc.target_run_ref "
                         "FROM rg_target_commits tc "
                         "JOIN rg_targets t ON t.target_ref = tc.target_ref "
                         "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
@@ -527,22 +544,44 @@ class ResearchOverviewReader(AcceptedResearchReader):
                             term_summary = _trim_text(term.get("summary") or term.get("reason"), 200)
                     except (TypeError, ValueError):
                         pass
-                    if handoff_info.get("semantic_barrier_fact_ref") or term_kind == "semantic_barrier":
+                    if (
+                        handoff_info.get("semantic_barrier_fact_ref")
+                        or term_kind in {"semantic_barrier", "SemanticBarrier"}
+                        or (isinstance(term, dict) and "route_dispositions" in term)
+                    ):
                         blocker = {
                             "code": "semantic_barrier",
                             "summary_zh": term_summary or "遇到科学或数据障碍，需调整方案",
                         }
-                    elif term_kind == "goal_work_disposition":
+                    elif (
+                        term_kind in {"technical_blocker", "TechnicalBlocker"}
+                        or (isinstance(term, dict) and "blocker_ref" in term)
+                    ):
                         blocker = {
-                            "code": "goal_work_disposition",
-                            "summary_zh": term_summary or "已按研究目标调整停机",
+                            "code": "technical_blocker",
+                            "summary_zh": term_summary or "执行遇到局部故障已终止",
+                        }
+                    elif (
+                        term_kind in {"goal_work_disposition", "GoalWorkDisposition", "UnlaunchedTargetCancellation"}
+                        or (isinstance(term, dict) and ("goal_work_intent_ref" in term or "barrier_kind" in term))
+                    ):
+                        blocker = {
+                            "code": str(term.get("barrier_kind") or "goal_work_disposition") if isinstance(term, dict) else "goal_work_disposition",
+                            "summary_zh": term_summary or "已按研究目标或授权决定取消",
                         }
 
                 lc_status = str(lifecycle_info.get("status") or "").lower() if lifecycle_info else ""
                 if commit_ref is not None:
                     status = "committed"
                 elif blocker is not None:
-                    status = "blocked"
+                    if blocker["code"] == "semantic_barrier":
+                        status = "semantic_barrier"
+                    elif blocker["code"] == "technical_blocker":
+                        status = "technical_blocker"
+                    elif blocker["code"] in {"authorization_declined", "dependency_cancelled", "goal_cancelled", "goal_work_disposition"}:
+                        status = "cancelled"
+                    else:
+                        status = "blocked"
                 elif lc_status in {"running", "finalizing"}:
                     status = "running"
                 elif lc_status in {"failed", "interrupted"}:
@@ -574,11 +613,6 @@ class ResearchOverviewReader(AcceptedResearchReader):
                     "commit_ref": commit_ref,
                     "target_run_ref": target_run_ref,
                     "root_session_ref": root_session_ref,
-                    "result_disposition": display.get("result_disposition") or (
-                        str(commit_info["result_disposition"])
-                        if commit_info and commit_info.get("result_disposition")
-                        else None
-                    ),
                     "metrics_rows": display.get("metrics_rows", []),
                     "metrics_rows_total": int(display.get("metrics_rows_total", 0)),
                     "metrics_rows_truncated": bool(display.get("metrics_rows_truncated", False)),
@@ -670,14 +704,19 @@ class ResearchOverviewReader(AcceptedResearchReader):
         if not isinstance(transition, dict):
             return None
         summary: dict[str, Any] = {}
-        for key in ("kind", "transition_kind", "research_time_basis", "rationale", "summary", "deliverables"):
+        for key in (
+            "kind",
+            "transition_kind",
+            "rationale",
+            "deliverables",
+            "created_question_ref",
+            "cycle_focus",
+            "entry_stage",
+            "target_question_ref",
+            "reuse_idea_set_ref",
+        ):
             if key in transition and transition[key] is not None:
                 summary[key] = transition[key]
-        candidate = transition.get("candidate_completion")
-        if isinstance(candidate, dict):
-            for key in ("deliverables", "research_time_basis", "rationale", "summary"):
-                if key in candidate and candidate[key] is not None and key not in summary:
-                    summary[key] = candidate[key]
         db = getattr(self._research_graph, "_database", None)
         if db is not None:
             with db.read() as connection:
@@ -770,8 +809,8 @@ class ResearchOverviewReader(AcceptedResearchReader):
                         or accepted.formal_plan_receipt != commit.outcome_receipt
                         or not isinstance(commit.closure, dict)
                         or commit.closure.get("formal_plan_ref") != accepted.formal_plan_ref
-                        or accepted.plan_document.get("experiment_briefs") != []
-                        or accepted.plan_document.get("bundle_disposition") != "no_new_experiment_required"
+                        or accepted.plan_document.get("work_briefs") != []
+                        or accepted.plan_document.get("bundle_disposition") != "no_new_work_required"
                     ):
                         raise OwnerConflict("research_overview_bundle_skip_binding_invalid")
                     # Link to the exact accepted Plan artifact already exposed
@@ -831,26 +870,24 @@ class ResearchOverviewReader(AcceptedResearchReader):
     @staticmethod
     def _finding(quest_ref: str, cycle: Any, ordinal: int, artifact: dict[str, Any], scope: str) -> dict[str, Any] | None:
         content = artifact["content"]
-        synthesis = content.get("research_synthesis")
-        section_name, field, identity_name, identity = {
-            "quest": ("quest", "impact", "quest_ref", quest_ref),
-            "question": ("current_question", "progress", "question_ref", cycle.question_ref),
-            "cycle": ("cycle", "impact", "cycle_ref", cycle.cycle_ref),
-        }[scope]
-        section = synthesis.get(section_name) if isinstance(synthesis, dict) else None
-        text_field = "claim"
-        text = content.get("claim")
-        if isinstance(section, dict):
-            if section.get(identity_name) != identity:
-                return None
-            if isinstance(section.get(field), str) and section[field].strip():
-                text = section[field]
-                text_field = f"research_synthesis.{section_name}.{field}"
+        if scope == "quest":
+            if isinstance(content.get("big_picture"), str) and content["big_picture"].strip():
+                text_field = "big_picture"
+                text = content["big_picture"]
+            else:
+                text_field = "essence"
+                text = content.get("essence")
+        else:
+            if isinstance(content.get("essence"), str) and content["essence"].strip():
+                text_field = "essence"
+                text = content["essence"]
+            else:
+                text_field = "big_picture"
+                text = content.get("big_picture")
         if not isinstance(text, str) or not text.strip():
             return None
         return {
             "text": text, "text_field": text_field,
-            "disposition": content["disposition"],
             "quest_ref": quest_ref, "question_ref": cycle.question_ref,
             "cycle_ref": cycle.cycle_ref, "cycle_ordinal": ordinal,
             "stage": "reasoning", "epoch": artifact["epoch"],

@@ -30,6 +30,7 @@ _ORIGINAL_FIELDS = {
     "schema_ref", "termination_reason", "invocation_hash", "prompt_hash",
     "output_schema_hash", "stdout_hash", "result_file_hash", "supervisor_receipt_hash",
     "contract_failure_code", "contract_failure_detail_code",
+    "contract_failure_detail_path", "contract_failure_diagnostic",
 }
 _SERVER = r'''
 import json,sys
@@ -371,7 +372,15 @@ def test_immediate_initial_primary_terminal_keeps_verified_native_and_original_s
     assert proof["supervisor_receipt_hash"] == canonical_hash(json.loads(original["supervisor-exit.json"]))
     assert proof["termination_reason"] == receipt["termination_reason"]
     assert proof["schema_ref"] == "meta-research/provider-native-turn-terminal/v1"
-    assert set(proof) == (_ORIGINAL_FIELDS - {"contract_failure_code", "contract_failure_detail_code"}) | {
+    assert set(proof) == (
+        _ORIGINAL_FIELDS
+        - {
+            "contract_failure_code",
+            "contract_failure_detail_code",
+            "contract_failure_detail_path",
+            "contract_failure_diagnostic",
+        }
+    ) | {
         "native_session_ref", "supervisor_invocation_hash", "native_start_hash",
         "native_reconciliation_hash", "native_turn_ref", "native_turn_status", "native_error",
     }

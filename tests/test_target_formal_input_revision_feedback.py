@@ -18,14 +18,13 @@ def test_invalid_formal_input_is_rejected_and_revised_in_same_root(tmp_path, ass
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text(encoding="utf-8"))
-        metrics = document["metrics"]
-        runs = [{"run_key": "actual-run-" + str(index), "input_refs": [],
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        runs = [{"run_key": "actual-run-" + str(index), "status": "executed", "input_refs": [],
                  "checkpoint_paths": [], "artifact_paths": [],
-                 "evaluations": [{"attempt_key": "actual-assessment", "metrics": metrics}] if assessed else []}
+                 "evaluations": [{"status": "executed", "metrics": metrics}] if assessed else []}
                 for index in range(bad_run_ordinal + 1)]
         runs[bad_run_ordinal]["input_refs"] = ["asset_not_admitted_to_this_target"]
-        document.update(metrics=metrics if assessed else {}, result_disposition="positive" if assessed else "uncertain",
-                        formal_runs=runs)
+        document["runs"] = runs
         path.write_text(canonical_json(document), encoding="utf-8")
         graph = runtime.owners.research_graph
         finalizer = TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
@@ -45,7 +44,7 @@ def test_invalid_formal_input_is_rejected_and_revised_in_same_root(tmp_path, ass
         assert original_rejection.code == "target_formal_input_reference_invalid"
         assert original_rejection.receipt.subject_ref == original.completion_ref
         assert original_rejection.manifest_ref == rejected.manifest_ref
-        assert memory.query(rejected.manifest_ref).result_document.as_dict()["formal_runs"][bad_run_ordinal]["input_refs"] == ["asset_not_admitted_to_this_target"]
+        assert memory.query(rejected.manifest_ref).result_document.as_dict()["runs"][bad_run_ordinal]["input_refs"] == ["asset_not_admitted_to_this_target"]
         assert lifecycle.query(handle.target_ref).status == "running"
         assert lifecycle.query(handle.target_ref).completion_ref is None
         assert finalizer.finalize(handle=handle, evidence=evidence) == rejected
@@ -57,7 +56,7 @@ def test_invalid_formal_input_is_rejected_and_revised_in_same_root(tmp_path, ass
 
         # The root corrects its declaration without rotating native scope or losing
         # the frozen rejected artifacts. Only a new completion generation is made.
-        document["formal_runs"][bad_run_ordinal]["input_refs"] = []
+        document["runs"][bad_run_ordinal]["input_refs"] = []
         path.write_text(canonical_json(document), encoding="utf-8")
         successor = _replace_completion_evidence(workspace, evidence,
             operation_ref="actual-root-input-correction", operation_generation=evidence.operation_generation + 1,
@@ -75,7 +74,7 @@ def test_invalid_formal_input_is_rejected_and_revised_in_same_root(tmp_path, ass
         assert revised.predecessor_rejection_ref == original_rejection.rejection_ref
         assert lifecycle.query_completion_by_ref(original.completion_ref) == original
         assert lifecycle.query_completion_rejection(original.completion_ref) == original_rejection
-        assert memory.query(rejected.manifest_ref).result_document.as_dict()["formal_runs"][bad_run_ordinal]["input_refs"] == ["asset_not_admitted_to_this_target"]
+        assert memory.query(rejected.manifest_ref).result_document.as_dict()["runs"][bad_run_ordinal]["input_refs"] == ["asset_not_admitted_to_this_target"]
         assert revising.finalize(handle=handle, evidence=successor) == completed
         facts = graph.query_target_formal_results(handle.target_ref)
         assert len(facts) == bad_run_ordinal + 1
@@ -89,9 +88,10 @@ def test_unrelated_formal_domain_error_still_rolls_back_entire_acceptance(tmp_pa
     try:
         path = workspace / "outputs/result.json"
         document = json.loads(path.read_text(encoding="utf-8"))
-        document["formal_runs"] = [{"run_key": "actual", "input_refs": [], "evaluations": [
-            {"attempt_key": "valid", "metrics": document["metrics"]},
-            {"attempt_key": "invalid", "evaluation_ref": "does-not-exist", "metrics": document["metrics"]}]}]
+        metrics = document["runs"][0]["evaluations"][0]["metrics"]
+        document["runs"] = [{"run_key": "actual", "status": "executed", "input_refs": [], "evaluations": [
+            {"status": "executed", "metrics": metrics},
+            {"status": "executed", "evaluation_attempt_ref": "evaluation_attempt_nonexistent"}]}]
         path.write_text(canonical_json(document), encoding="utf-8")
         graph = runtime.owners.research_graph
         finalizer = TargetRunFinalizer(lifecycle=lifecycle, memory=memory,
@@ -101,7 +101,7 @@ def test_unrelated_formal_domain_error_still_rolls_back_entire_acceptance(tmp_pa
             graph_state = dict(connection.execute(text("SELECT * FROM research_graph_state")).mappings().one())
         rejected = finalizer.finalize(handle=handle, evidence=evidence)
         assert rejected.status == "revision_required"
-        assert rejected.pending_code == "target_formal_evaluation_definition_invalid"
+        assert rejected.pending_code == "target_formal_reused_evaluation_invalid"
         with runtime._database.read() as connection:
             for table in ("rg_variant_runs", "rg_evaluation_attempts", "rg_metric_results",
                           "rg_target_root_measurements", "rg_target_commits"):
@@ -111,7 +111,7 @@ def test_unrelated_formal_domain_error_still_rolls_back_entire_acceptance(tmp_pa
         original = lifecycle.query_completion(handle.target_ref)
         assert original is not None
         rejection = lifecycle.query_completion_rejection(original.completion_ref)
-        assert rejection is not None and rejection.code == "target_formal_evaluation_definition_invalid"
+        assert rejection is not None and rejection.code == "target_formal_reused_evaluation_invalid"
         assert memory.query_for_completion(original.completion_ref) is not None
     finally:
         runtime.close()

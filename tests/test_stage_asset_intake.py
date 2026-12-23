@@ -138,7 +138,8 @@ def test_selected_workspace_binary_or_directory_has_exact_reader_and_replay(tmp_
         args_read = dict(reader['arguments'])
         if directory:
             manifest = call(reader['operation_id'], **args_read)['structuredContent']
-            assert {entry['path'] for entry in manifest['entries']} == {'data.bin', 'notes.txt'}
+            assert {entry['path'] for entry in manifest['items'] if entry['kind'] == 'file'} == {'data.bin', 'notes.txt'}
+            assert {entry['path'] for entry in manifest['items'] if entry['kind'] == 'directory'} == {'empty'}
             args_read['entry_path'] = 'data.bin'
         page = call(reader['operation_id'], **args_read)
         assert not page['isError'], page
@@ -399,8 +400,9 @@ def test_lost_intake_ack_reconciles_exact_operation_while_suspended_without_orig
             original.unlink()
         reconciled = _call(runtime, resident, 'effects.reconcile', operation_id='research_memory.assets.intake', effect_id='lost-ack')
         assert not reconciled['isError'], reconciled
+        from meta_research.asset_lifecycle_operations import _public_intake_result
         expected_reconcile_status = 'waiting' if expected_status == 'queued' else expected_status
-        assert reconciled['structuredContent'] == {'status':expected_reconcile_status, 'result':committed[0]}
+        assert reconciled['structuredContent'] == {'status':expected_reconcile_status, 'result':_public_intake_result(committed[0])}
         new_work = _call(runtime, resident, 'research_memory.assets.intake', **{**args, 'effect_id':'new-work'})
         assert new_work['isError']
         assert new_work['structuredContent']['code'] == 'runtime_run_suspended'

@@ -16,10 +16,13 @@ def test_nested_fold_checkpoints_remain_individually_addressable(tmp_path):
         (directory / 'state.json').write_text('{"completed": true}')
     sibling = tmp_path / 'outputs/checkpoints/ahepa_pair/README.txt'
     sibling.write_text('Shared provenance, not one fold checkpoint.')
-    document = {'metrics': {}, 'formal_runs': [
-        {'run_key': f'fold-{index}', 'checkpoint_paths': [path]}
-        for index, path in enumerate(paths)
-    ]}
+    document = {
+        'notes': 'Nested fold checkpoints.',
+        'runs': [
+            {'run_key': f'fold-{index}', 'status': 'executed', 'checkpoint_paths': [path], 'evaluations': []}
+            for index, path in enumerate(paths)
+        ],
+    }
 
     handoff = _discover(tmp_path, document)
 
@@ -41,7 +44,10 @@ def test_unselected_checkpoint_collection_retains_existing_boundary(tmp_path):
     directory = tmp_path / 'outputs/checkpoints/collection'
     directory.mkdir(parents=True)
     (directory / 'model.bin').write_bytes(b'checkpoint')
-    document = {'metrics': {}, 'formal_runs': [{'run_key': 'stateless', 'checkpoint_paths': []}]}
+    document = {
+        'notes': 'Stateless run with existing checkpoint collection.',
+        'runs': [{'run_key': 'stateless', 'status': 'executed', 'checkpoint_paths': [], 'evaluations': []}],
+    }
 
     handoff = _discover(tmp_path, document)
 

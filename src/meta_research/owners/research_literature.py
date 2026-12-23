@@ -10,8 +10,18 @@ from typing import Protocol
 from sqlalchemy import text
 from meta_research.dataset_contract import dataset_asset_binding, dataset_metadata, dataset_text
 from meta_research.owners.common import AcceptanceReceipt, OwnerConflict, canonical_hash, canonical_json, new_ref
+from meta_research.resource_selections import (
+    index_resource_selections,
+    resolve_selection_inputs,
+    resource_selections,
+    verify_resource_selections,
+)
 from meta_research.target_run_runtime_contract import receipt_proof
 from meta_research.owners.asset_lifecycle import assert_asset_usable
+
+
+def _canonical_paper_id(value: str) -> str:
+    return " ".join(value.strip().lower().split())
 
 
 def _receipt(ref, kind, digest, receipt_ref, accepted_at):
@@ -28,27 +38,66 @@ class ResearchLiteratureOwnerInterface(Protocol):
 
 class ResearchLiteratureOwnerMixin:
     def register_literature(self, *, quest_ref, record_ref, title, source, fulltext_status,
-                            asset_bindings=(), metadata=None, idempotency_key, effect_scope=None):
+                            asset_bindings=(), selections=None, metadata=None, idempotency_key, effect_scope=None):
         payload = {k: dataset_text(v, k) for k, v in dict(quest_ref=quest_ref,
             record_ref=record_ref, title=title, source=source).items()}
-        if fulltext_status not in {"obtained", "missing", "waiting_user"}:
+        payload["record_ref"] = _canonical_paper_id(payload["record_ref"])
+        if fulltext_status not in {"obtained", "abstract_only", "missing"}:
             raise OwnerConflict("literature_fulltext_status_invalid")
-        payload.update(fulltext_status=fulltext_status, asset_bindings=self._literature_bindings(asset_bindings),
-                       metadata=dataset_metadata(metadata))
+        if selections is not None:
+            if selections and isinstance(selections[0], dict) and "version_ref" in selections[0] and "asset_binding" not in selections[0]:
+                norm_sels, norm_bindings = resolve_selection_inputs(
+                    self, selections, quest_ref=quest_ref, min_items=0, max_items=256
+                )
+            else:
+                norm_sels, norm_bindings = resource_selections(
+                    selections,
+                    asset_bindings=list(asset_bindings) if asset_bindings else None,
+                )
+            sel_dicts = [item.as_dict() for item in norm_sels]
+            binding_dicts = [item.as_dict() for item in sorted(norm_bindings, key=lambda b: b.version_ref)]
+        else:
+            binding_dicts = self._literature_bindings(asset_bindings)
+            sel_dicts = [{"asset_binding": b, "path": None} for b in binding_dicts]
+        payload.update(
+            fulltext_status=fulltext_status,
+            asset_bindings=binding_dicts,
+            selections=sel_dicts,
+            metadata=dataset_metadata(metadata),
+        )
         if (fulltext_status == "obtained") != bool(payload["asset_bindings"]):
             raise OwnerConflict("literature_fulltext_binding_required", {
-                "path": ["asset_bindings"],
-                "message": "asset_bindings must be nonempty exactly when fulltext_status=obtained.",
-                "correction": "Make status and bindings match the full text actually available; do not invent acquisition."})
+                "path": ["selections"],
+                "message": "selections must be nonempty exactly when fulltext_status=obtained.",
+                "correction": "Make fulltext_status and selections match the full text actually available; do not invent acquisition."})
         return self._accept_literature("register", payload, idempotency_key, effect_scope)
 
     def reference_literature(self, *, quest_ref, literature_ref, question_ref, purpose,
                              research_ref=None, reading_summary="", reading_bindings=(),
-                             idempotency_key, effect_scope=None):
+                             selections=None, idempotency_key, effect_scope=None):
         payload = {k: dataset_text(v, k) for k, v in dict(quest_ref=quest_ref,
             literature_ref=literature_ref, question_ref=question_ref, purpose=purpose).items()}
-        payload.update(research_ref=research_ref, reading_summary=dataset_text(reading_summary, "reading_summary", optional=True),
-                       reading_bindings=self._literature_bindings(reading_bindings))
+        if selections is not None:
+            if selections and isinstance(selections[0], dict) and "version_ref" in selections[0] and "asset_binding" not in selections[0]:
+                norm_sels, norm_bindings = resolve_selection_inputs(
+                    self, selections, quest_ref=quest_ref, min_items=0, max_items=256
+                )
+            else:
+                norm_sels, norm_bindings = resource_selections(
+                    selections,
+                    asset_bindings=list(reading_bindings) if reading_bindings else None,
+                )
+            binding_dicts = [item.as_dict() for item in sorted(norm_bindings, key=lambda b: b.version_ref)]
+            sel_dicts = [item.as_dict() for item in norm_sels]
+        else:
+            binding_dicts = self._literature_bindings(reading_bindings)
+            sel_dicts = [{"asset_binding": b, "path": None} for b in binding_dicts]
+        payload.update(
+            research_ref=research_ref,
+            reading_summary=dataset_text(reading_summary, "reading_summary", optional=True),
+            reading_bindings=binding_dicts,
+            selections=sel_dicts,
+        )
         return self._accept_literature("reference", payload, idempotency_key, effect_scope)
 
     @staticmethod
@@ -82,6 +131,20 @@ class ResearchLiteratureOwnerMixin:
             if current:
                 with self._database.read() as c:
                     assert_asset_usable(c, binding.version_ref)
+        if kind == "register" and payload.get("selections"):
+            verify_resource_selections(
+                self._asset_verifier,
+                payload["selections"],
+                asset_bindings=payload["asset_bindings"],
+                current=current,
+            )
+        elif kind == "reference" and current and payload.get("selections"):
+            verify_resource_selections(
+                self._asset_verifier,
+                payload["selections"],
+                asset_bindings=payload["reading_bindings"],
+                current=False,
+            )
         # A Target relationship must identify that Target's actual accepted note,
         # not merely an unrelated note in the same Quest.
         target = self.literature_reading_target(payload.get("research_ref")) if kind == "reference" else None
@@ -137,6 +200,8 @@ class ResearchLiteratureOwnerMixin:
                 c.execute(text("INSERT INTO rg_literature_facts VALUES (:ref,:kind,:quest,:payload,:hash,:receipt,:receipt_hash,:now)"),
                     dict(ref=ref,kind=kind,quest=payload["quest_ref"],payload=canonical_json(payload),hash=digest,
                          receipt=receipt_ref,receipt_hash=receipt["payload_hash"],now=now))
+                if kind == "register" and payload.get("selections"):
+                    index_resource_selections(c, "literature", ref, payload["selections"])
                 c.execute(text("UPDATE research_graph_state SET revision=revision+1 WHERE singleton='owner'"))
                 self._feed.record(c, "research_graph.literature_" + kind + "_accepted", {"ref":ref,"payload_hash":digest})
             else:

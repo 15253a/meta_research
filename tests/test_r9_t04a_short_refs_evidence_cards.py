@@ -811,20 +811,15 @@ def test_a5_mounted_materials_stable_m1_m2_chronological_and_hidden_stability(tm
             m3 = resolve_quest_material_ref(conn, quest_ref, "M3", require_visible=True)
             assert m3 is not None and m3.reference_ref == ref3
 
-            # rg_overview materials pointers expose M2/M3 (NOT raw material:<64hex>!)
+            # rg_overview human_interaction counts ONLY visible ready materials (M2/M3 = 2, hidden M1 excluded)
             ov = build_rg_overview(
                 research_graph=runtime.owners.research_graph,
                 research_memory=runtime.owners.research_memory,
                 human_collaboration=runtime.owners.human_collaboration,
                 quest_ref=quest_ref,
             )
-        pointers = ov["materials"]["pointers"]
-        assert pointers
-        for ptr in pointers:
-            assert re.fullmatch(r"M[1-9]\d*", str(ptr["ref"])), ptr
-            assert not str(ptr["ref"]).startswith("material:")
-            assert ptr["reader"]["operation_id"] == "human_interaction.read"
-            assert ptr["reader"]["arguments"]["reference_ref"] == ptr["ref"]
+        assert ov["human_interaction"]["materials"] == 2
+        assert ov["human_interaction"]["next_reader"]["operation_id"] == "human_interaction.read"
     finally:
         client.close()
         runtime.close()
@@ -963,7 +958,7 @@ def test_b1_resolve_quest_evidence_ref_all_categories_and_anti_oracle(tmp_path: 
             quest_a, lit_reg["ref"], research_graph=graph, research_memory=memory, human_collaboration=human
         )
         assert res_lit.entity_kind == "literature"
-        assert res_lit.reader == {"operation_id": "research_graph.literature.read", "arguments": {"literature_ref": lit_reg["ref"]}}
+        assert res_lit.reader == {"operation_id": "research_graph.literature.read", "arguments": {"paper_id": "doi:10.1000/test-paper"}}
 
         res_lit_ref = resolve_quest_evidence_ref(
             quest_a, lit_ref_rec["ref"], research_graph=graph, research_memory=memory, human_collaboration=human
@@ -971,7 +966,7 @@ def test_b1_resolve_quest_evidence_ref_all_categories_and_anti_oracle(tmp_path: 
         assert res_lit_ref.entity_kind == "literature_reference"
         assert res_lit_ref.reader == {
             "operation_id": "research_graph.literature.read",
-            "arguments": {"literature_ref": lit_ref_rec["ref"]},
+            "arguments": {"paper_id": "doi:10.1000/test-paper"},
         }
 
         # Clean paper_id (case-insensitive DOI)
@@ -1150,16 +1145,17 @@ def test_c1_target_outcome_card_committed_exact_metrics_neutral_label_and_budget
 
     def mutate(doc: dict[str, object]) -> None:
         doc["notes"] = "Run r1 outperforms baseline on AUR with lower ECE."
-        doc["summary"] = "Multi-run evaluation completed cleanly."
-        doc["formal_runs"] = [
+        doc["runs"] = [
             {
                 "run_key": "spectral-norm-resnet",
+                "status": "executed",
+                "summary": "Multi-run evaluation completed cleanly.",
                 "implementation_paths": ["implementation/v1"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run1.txt", "outputs/analysis/research-note.md"],
                 "evaluations": [
                     {
-                        "attempt_key": "primary",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.4998},
                         "summary": "Held-out fold 1",
                         "verdict": "improved",
@@ -1168,12 +1164,14 @@ def test_c1_target_outcome_card_committed_exact_metrics_neutral_label_and_budget
             },
             {
                 "run_key": "baseline-mlp",
+                "status": "executed",
+                "summary": "Baseline MLP evaluation.",
                 "implementation_paths": ["implementation/v2"],
                 "checkpoint_paths": [],
                 "artifact_paths": ["outputs/data/run2.txt"],
                 "evaluations": [
                     {
-                        "attempt_key": "primary",
+                        "status": "executed",
                         "metrics": {"metric:effect": 0.41},
                         "summary": "Held-out fold 2",
                         "verdict": "baseline_verified",
@@ -1181,13 +1179,15 @@ def test_c1_target_outcome_card_committed_exact_metrics_neutral_label_and_budget
                 ],
             },
         ]
-        doc["dataset_candidates"] = [
-            {
-                "name": "Clean EEG v2",
-                "artifact_path": "outputs/data/run1.txt",
-                "purpose": "Cleaned epochs",
-            }
-        ]
+        doc["candidates"] = {
+            "datasets": [
+                {
+                    "path": "outputs/data/run1.txt",
+                    "summary": "Cleaned epochs",
+                    "semantic_key": "dataset:clean-eeg-v2",
+                }
+            ]
+        }
 
     runtime, lifecycle, memory, handle, evidence, finalizer = _scenario(tmp_path / "card-real", mutate)
     try:
@@ -1612,12 +1612,12 @@ def test_d2_persisted_auth_declined_and_unbounded_blocked_runs_card_projection(t
 
         # P1-14: 1 executed run (with 1 blocked evaluation) + 25 blocked runs -> runs_total == 26, runs_truncated == True
         blocked_doc = {
-            "formal_runs": [
+            "runs": [
                 {
                     "run_key": "primary",
                     "status": "executed",
                     "evaluations": [
-                        {"attempt_key": "blocked_eval", "status": "blocked", "reason": "Missing GPU memory"}
+                        {"status": "blocked", "reason": "Missing GPU memory"}
                     ],
                 },
                 *[
@@ -1630,7 +1630,6 @@ def test_d2_persisted_auth_declined_and_unbounded_blocked_runs_card_projection(t
             commit_ref=new_ref("target_commit"),
             target_ref="target_many_blocked",
             evaluation_attempt_ref=None,
-            result_disposition="confirmed",
             closure={
                 "formal_metric": {"metrics": {"AUR": 0.45}},
                 "result_content": {"content": blocked_doc},
@@ -1648,7 +1647,7 @@ def test_d2_persisted_auth_declined_and_unbounded_blocked_runs_card_projection(t
         assert len(many_card["runs"]) == 25
         # Blocked evaluation on executed run 'primary' was attached, NOT dropped!
         primary_evals = many_card["runs"][0]["evaluations"]
-        assert any(ev.get("attempt_key") == "blocked_eval" and ev.get("status") == "not_executed" for ev in primary_evals)
+        assert any(ev.get("attempt_key") == "eval_0" and ev.get("status") == "not_executed" for ev in primary_evals)
     finally:
         runtime.close()
 

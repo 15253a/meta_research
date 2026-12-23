@@ -54,20 +54,34 @@ def test_next_cycle_assembly_expands_plan_reuse_idea_set_ref() -> None:
     from meta_research.reasoning_contract import (
         assemble_reasoning_authoritative_metadata,
     )
-    from test_reasoning_contract import _research_context, _stage_output
+    from test_reasoning_contract import _research_context
 
-    output = _stage_output()
-    proposal = output["next_cycle_proposal"]
-    assert isinstance(proposal, dict)
-    del proposal["target_question_anchor_ref"]
-    del proposal["typed_skip_basis_refs_by_stage"]
-    proposal["entry_stage"] = "plan"
-    proposal["reuse_idea_set_ref"] = "idea_outcome_48e40766007b43a381dacbaf1d906a92"
     context = _research_context()
     context["schema_ref"] = "meta-research/reasoning-research-context/v3"
-
+    wire = {
+        "outcome": {
+            "essence": "Bounded evidence supports reusing the accepted IdeaSet.",
+            "key_findings": [
+                {"statement": "Supported by literature.", "evidence_refs": ["literature-record:1"]}
+            ],
+            "cruxes": [{"problem": "Unverified transfer", "why_critical": "Guides next plan."}],
+            "big_picture": "Continue with a tighter plan.",
+            "reframing": None,
+            "question_impacts": [],
+        },
+        "new_question": None,
+        "transition": {
+            "kind": "next_cycle",
+            "cycle_focus": "Reuse accepted IdeaSet in next plan.",
+            "entry_stage": "plan",
+            "target_question_ref": None,
+            "reuse_idea_set_ref": "idea_outcome_48e40766007b43a381dacbaf1d906a92",
+        },
+    }
     assembled = assemble_reasoning_authoritative_metadata(
-        output, frozen_research_context=context,
+        wire,
+        frozen_research_context=context,
+        stage_run_request_ref="stage-run-request:reasoning:1",
     )
     assert assembled["next_cycle_proposal"]["typed_skip_basis_refs_by_stage"] == {
         "idea": ["idea_outcome_48e40766007b43a381dacbaf1d906a92"]

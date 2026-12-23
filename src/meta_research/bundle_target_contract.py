@@ -29,6 +29,8 @@ from meta_research.bundle_protocol import (
     BUNDLE_PROJECTION_STRING_MAX_UTF8_BYTES,
     BUNDLE_ROOT_MAX_NODES,
     BUNDLE_ROOT_MAX_SERIALIZED_BYTES,
+    BundleBriefReport,
+    BundleEscalation,
     BundleProtocolError,
     ExperimentBrief,
     HeldFixedBinding,
@@ -333,6 +335,8 @@ class FormalStrategyUpdate:
     candidates: tuple[FormalTargetCandidate, ...]
     schema_ref: str = FORMAL_STRATEGY_UPDATE_SCHEMA_REF
     notes: str | None = None
+    brief_reports: tuple[BundleBriefReport, ...] | None = None
+    escalation: BundleEscalation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -800,6 +804,54 @@ def formal_target_candidate_to_dict(
     return value
 
 
+def _parse_strategy_brief_reports(
+    raw: object,
+) -> tuple[BundleBriefReport, ...]:
+    if type(raw) is not list:
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    parsed: list[BundleBriefReport] = []
+    for item in raw:
+        if type(item) is not dict or set(item) != {"brief_key", "execution", "note"}:
+            raise BundleTargetContractError("formal_strategy_update_invalid")
+        brief_key = item["brief_key"]
+        execution = item["execution"]
+        note = item["note"]
+        if (
+            type(brief_key) is not str
+            or not brief_key.strip()
+            or execution not in {"full", "partial", "none"}
+            or type(note) is not str
+        ):
+            raise BundleTargetContractError("formal_strategy_update_invalid")
+        parsed.append(
+            BundleBriefReport(
+                brief_key=brief_key.strip(),
+                execution=str(execution),
+                note=note,
+            )
+        )
+    return tuple(parsed)
+
+
+def _parse_strategy_escalation(raw: object) -> BundleEscalation | None:
+    if raw is None:
+        return None
+    if type(raw) is not dict or not set(raw).issubset({"kind", "reason", "details"}):
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    kind = raw.get("kind")
+    reason = raw.get("reason")
+    details = raw.get("details", "")
+    if (
+        type(kind) is not str
+        or not kind.strip()
+        or type(reason) is not str
+        or not reason.strip()
+        or type(details) is not str
+    ):
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    return BundleEscalation(kind=kind.strip(), reason=reason.strip(), details=details)
+
+
 def strategy_update_from_dict(
     value: object,
     *,
@@ -807,7 +859,8 @@ def strategy_update_from_dict(
 ) -> FormalStrategyUpdate:
     document = _exact_object(value, "formal_strategy_update_invalid")
     required = {"schema_ref", "revision", "candidates", "requires_accepted_labels", "strategy_complete"}
-    if set(document) not in (required, required | {"notes"}):
+    optional = {"notes", "brief_reports", "escalation"}
+    if not required <= set(document) or not set(document) <= (required | optional):
         raise BundleTargetContractError("formal_strategy_update_invalid")
     if "notes" in document and type(document["notes"]) is not str:
         raise BundleTargetContractError("formal_strategy_update_notes_invalid")
@@ -815,6 +868,18 @@ def strategy_update_from_dict(
         raise BundleTargetContractError("formal_strategy_update_schema_invalid")
     revision = _positive_int(document["revision"], "strategy revision")
     complete = _exact_bool(document["strategy_complete"], "strategy complete")
+    if not complete and ("brief_reports" in document or "escalation" in document):
+        raise BundleTargetContractError("formal_strategy_update_invalid")
+    parsed_brief_reports = (
+        _parse_strategy_brief_reports(document["brief_reports"])
+        if "brief_reports" in document
+        else None
+    )
+    parsed_escalation = (
+        _parse_strategy_escalation(document["escalation"])
+        if "escalation" in document
+        else None
+    )
     parsed_candidates = []
     items = _object_list(document["candidates"], "formal_strategy_update_invalid")
     for index, item in enumerate(items):
@@ -838,9 +903,17 @@ def strategy_update_from_dict(
         strategy_complete=complete,
     )
     _validate_projection(update, "StrategyUpdate")
-    result = FormalStrategyUpdate(update=update, candidates=candidates, notes=document.get("notes"))
+    result = FormalStrategyUpdate(
+        update=update,
+        candidates=candidates,
+        notes=document.get("notes"),
+        brief_reports=parsed_brief_reports,
+        escalation=parsed_escalation,
+    )
     _validate_json_root(
-        value, "FormalStrategyUpdate", free_text_fields=frozenset({"notes"}),
+        value,
+        "FormalStrategyUpdate",
+        free_text_fields=frozenset({"notes", "brief_reports", "escalation"}),
         plan_projection=True,
     )
     return result
@@ -866,8 +939,25 @@ def strategy_update_to_dict(
     }
     if update.notes is not None:
         value["notes"] = update.notes
+    if update.brief_reports is not None:
+        value["brief_reports"] = [
+            {
+                "brief_key": item.brief_key,
+                "execution": item.execution,
+                "note": item.note,
+            }
+            for item in update.brief_reports
+        ]
+    if update.escalation is not None:
+        value["escalation"] = {
+            "kind": update.escalation.kind,
+            "reason": update.escalation.reason,
+            "details": update.escalation.details,
+        }
     _validate_json_root(
-        value, "FormalStrategyUpdate", free_text_fields=frozenset({"notes"}),
+        value,
+        "FormalStrategyUpdate",
+        free_text_fields=frozenset({"notes", "brief_reports", "escalation"}),
         plan_projection=True,
     )
     return value
@@ -1555,36 +1645,43 @@ def _plan_briefs(
     if (
         plan_document.get("schema_ref") != PLAN_DOCUMENT_SCHEMA_REF
         or plan_document.get("kind") != "PlanDocument"
-        or plan_document.get("bundle_disposition") != "experiments_required"
+        or plan_document.get("bundle_disposition") != "work_required"
     ):
         raise BundleTargetContractError("completion_contract_plan_invalid")
     gaps_value = plan_document.get("gap_set")
-    briefs_value = plan_document.get("experiment_briefs")
+    briefs_value = plan_document.get("work_briefs")
     gaps = set(_string_list(gaps_value, "Plan gap_set"))
     if not gaps or type(briefs_value) is not list or not briefs_value:
         raise BundleTargetContractError("completion_contract_plan_has_no_work")
     result: dict[str, dict[str, object]] = {}
     for value in briefs_value:
-        fields = set(_PLAN_BRIEF_FIELDS)
-        if isinstance(value, dict) and "reuse_material_refs" in value:
-            fields.add("reuse_material_refs")
-        brief = _exact_dict(value, fields, "plan_brief_invalid")
-        key = _ref(brief["experiment_key"], "ExperimentKey")
+        brief = _exact_dict(
+            value,
+            {"key", "obligation_keys", "goal", "design_and_constraints", "idea_refs"},
+            "plan_brief_invalid",
+        )
+        key = _ref(brief["key"], "ExperimentKey")
         if key in result:
             raise BundleTargetContractError("plan_brief_duplicate")
-        brief_gaps = set(_string_list(brief["gap_obligation_keys"], "brief gaps"))
-        if not brief_gaps or not brief_gaps <= gaps:
+        brief_gaps = _string_list(brief["obligation_keys"], "brief gaps")
+        if not brief_gaps or not set(brief_gaps) <= gaps:
             raise BundleTargetContractError("plan_brief_gap_invalid")
-        for field in _PLAN_PROSE_FIELDS:
-            _plan_text(brief[field], field)
-        _string_list(
-            brief["contributing_idea_refs"],
+        goal = _plan_text(brief["goal"], "goal")
+        design = _plan_text(brief["design_and_constraints"], "design_and_constraints")
+        idea_refs = _string_list(
+            brief["idea_refs"],
             "contributing idea refs",
             allow_empty=True,
         )
-        if "reuse_material_refs" in brief:
-            _string_list(brief["reuse_material_refs"], "reuse material refs", allow_empty=True)
-        result[key] = brief
+        result[key] = {
+            "experiment_key": key,
+            "gap_obligation_keys": brief_gaps,
+            "goal": goal,
+            "characteristics": design,
+            "boundary_constraints": design,
+            "semantic_delta": design,
+            "contributing_idea_refs": idea_refs,
+        }
     return plan_hash, result
 
 
@@ -2053,3 +2150,167 @@ def _positive_int(value: object, name: str) -> int:
     if result < 1:
         raise BundleTargetContractError(f"{name}_invalid")
     return result
+
+
+# ---------------------------------------------------------------------------
+# r9 Ticket #09: Simplified 8-key Bundle TargetSpec contract
+# ---------------------------------------------------------------------------
+
+BUNDLE_TARGET_SPEC_KEYS: frozenset[str] = frozenset(
+    {
+        "label",
+        "brief_keys",
+        "depends_on",
+        "input_refs",
+        "reference_baseline_refs",
+        "risk_class",
+        "evaluation_protocol",
+        "guidance",
+    }
+)
+
+_MOUNTED_MATERIAL_RE = re.compile(r"^M[1-9][0-9]*$")
+_CONTENT_SELECTION_RE = re.compile(r"^content_selection_[0-9a-z]{12}$")
+_ACCEPTED_INPUT_PREFIXES = (
+    "dataset_",
+    "environment_",
+    "asset_version_",
+    "target_commit_",
+)
+
+
+def _validate_target_input_ref_r9(value: object) -> str:
+    if not isinstance(value, str):
+        raise BundleTargetContractError(
+            "target_input_ref_invalid",
+            code="target_input_ref_invalid",
+            detail_path="input_refs",
+            diagnostic="Each entry in input_refs must be a non-empty string.",
+        )
+    ref = value.strip()
+    if not ref or "\x00" in ref or "\n" in ref or "\r" in ref:
+        raise BundleTargetContractError(
+            "target_input_ref_invalid",
+            code="target_input_ref_invalid",
+            detail_path="input_refs",
+            diagnostic="input_refs entry must be a non-empty single-line identifier.",
+        )
+    _legacy_prefix = "dataset_" + "version_"
+    if ref.startswith(_legacy_prefix):
+        raise BundleTargetContractError(
+            "deprecated_legacy_dataset_ref: use unified single-layer dataset_*",
+            code="deprecated_legacy_dataset_ref",
+            detail_path="input_refs",
+            diagnostic="Legacy versioned dataset identifiers are removed in r9; pass unified single-layer dataset_*.",
+        )
+    if (
+        _MOUNTED_MATERIAL_RE.fullmatch(ref)
+        or _CONTENT_SELECTION_RE.fullmatch(ref)
+        or any(ref.startswith(prefix) and len(ref) > len(prefix) for prefix in _ACCEPTED_INPUT_PREFIXES)
+    ):
+        return ref
+    raise BundleTargetContractError(
+        f"target_input_ref_unsupported: {ref!r}",
+        code="target_input_ref_unsupported",
+        detail_path="input_refs",
+        diagnostic=(
+            "input_refs accepts dataset_*, environment_*, asset_version_*, "
+            "target_commit_*, mounted materials (M1/M2), and content_selection_<12b36>."
+        ),
+    )
+
+
+def validate_bundle_target_spec_8(spec: object) -> dict[str, object]:
+    """Validate and normalize the r9 #09 8-key Bundle TargetSpec."""
+    if not isinstance(spec, Mapping):
+        raise BundleTargetContractError(
+            "target_spec_not_object",
+            code="target_spec_not_object",
+            diagnostic="TargetSpec must be a JSON object with the 8 r9 keys.",
+        )
+    keys = set(spec.keys())
+    if "routes" in keys:
+        raise BundleTargetContractError(
+            "target_spec_routes_removed: routes[] is removed in r9 #09",
+            code="target_spec_routes_removed",
+            detail_path="routes",
+            diagnostic="Remove routes[]; Bundle TargetSpec uses the 8-key contract.",
+        )
+    extra = sorted(keys - BUNDLE_TARGET_SPEC_KEYS)
+    missing = sorted(BUNDLE_TARGET_SPEC_KEYS - keys)
+    if extra or missing:
+        raise BundleTargetContractError(
+            f"target_spec_keys_invalid: missing={missing}, extra={extra}",
+            code="target_spec_keys_invalid",
+            diagnostic=f"TargetSpec requires exact 8 keys {sorted(BUNDLE_TARGET_SPEC_KEYS)}; missing={missing}, extra={extra}.",
+        )
+    label = _ref(spec["label"], "label")
+    brief_keys_raw = spec["brief_keys"]
+    if not isinstance(brief_keys_raw, (list, tuple)) or not brief_keys_raw:
+        raise BundleTargetContractError(
+            "target_spec_brief_keys_invalid",
+            code="target_spec_brief_keys_invalid",
+            detail_path="brief_keys",
+            diagnostic="brief_keys must be a non-empty list of unique brief_key strings.",
+        )
+    brief_keys = [_ref(item, "brief_key") for item in brief_keys_raw]
+    if len(brief_keys) != len(set(brief_keys)):
+        raise BundleTargetContractError(
+            "target_spec_brief_keys_duplicate",
+            code="target_spec_brief_keys_duplicate",
+            detail_path="brief_keys",
+        )
+
+    depends_raw = spec["depends_on"]
+    if not isinstance(depends_raw, (list, tuple)):
+        raise BundleTargetContractError(
+            "target_spec_depends_on_invalid",
+            code="target_spec_depends_on_invalid",
+            detail_path="depends_on",
+        )
+    depends_on = [_ref(item, "depends_on") for item in depends_raw]
+    if len(depends_on) != len(set(depends_on)):
+        raise BundleTargetContractError(
+            "target_spec_depends_on_duplicate",
+            code="target_spec_depends_on_duplicate",
+            detail_path="depends_on",
+        )
+
+    inputs_raw = spec["input_refs"]
+    if not isinstance(inputs_raw, (list, tuple)):
+        raise BundleTargetContractError(
+            "target_spec_input_refs_invalid",
+            code="target_spec_input_refs_invalid",
+            detail_path="input_refs",
+        )
+    input_refs = [_validate_target_input_ref_r9(item) for item in inputs_raw]
+    if len(input_refs) != len(set(input_refs)):
+        raise BundleTargetContractError(
+            "target_spec_input_refs_duplicate",
+            code="target_spec_input_refs_duplicate",
+            detail_path="input_refs",
+        )
+
+    baselines_raw = spec["reference_baseline_refs"]
+    if not isinstance(baselines_raw, (list, tuple)):
+        raise BundleTargetContractError(
+            "reference_baseline_refs_invalid",
+            code="reference_baseline_refs_invalid",
+            detail_path="reference_baseline_refs",
+        )
+    reference_baseline_refs = list(_validate_reference_baseline_refs_items(list(baselines_raw)))
+
+    risk_class = _risk_class(spec["risk_class"])
+    evaluation_protocol = _text(spec["evaluation_protocol"], "evaluation_protocol")
+    guidance = _text(spec["guidance"], "guidance")
+
+    return {
+        "label": label,
+        "brief_keys": brief_keys,
+        "depends_on": depends_on,
+        "input_refs": input_refs,
+        "reference_baseline_refs": reference_baseline_refs,
+        "risk_class": risk_class,
+        "evaluation_protocol": evaluation_protocol,
+        "guidance": guidance,
+    }

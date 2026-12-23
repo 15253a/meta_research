@@ -67,11 +67,10 @@ from meta_research.web import create_app
 
 QUESTION = {
     "title": "低照度显微图像中的稀有形态保真",
-    "unknown_statement": "尚不明确哪种自监督去噪条件能保留稀有形态。",
-    "answer_shape": "形成带反例和证据边界的比较结论。",
-    "applicability_scope": "低照度荧光显微公开数据。",
-    "background_context": "研究稀有细胞形态。",
-    "requirements_constraints": "两周内，使用获准 GPU。",
+    "objective": "尚不明确哪种自监督去噪条件能保留稀有形态。",
+    "completion_criteria": "形成带反例和证据边界的比较结论。",
+    "background": "研究稀有细胞形态。",
+    "scope_and_constraints": "低照度荧光显微公开数据。 两周内，使用获准 GPU。",
 }
 
 
@@ -498,11 +497,10 @@ def _seed_value(*, deepfetch_preference: str) -> dict[str, object]:
         "intent": "我想知道压缩推理轨迹是否会遗忘前面的关键信息。",
         "fields": {
             "title": "",
-            "unknown_statement": "压缩后是否遗忘关键前文？",
-            "answer_shape": "",
-            "applicability_scope": "",
-            "background_context": "显存有限。",
-            "requirements_constraints": "",
+            "objective": "压缩后是否遗忘关键前文？",
+            "completion_criteria": "",
+            "background": "显存有限。",
+            "scope_and_constraints": "",
         },
         "accepted_material_bindings": [],
         "deepfetch_preference": deepfetch_preference,

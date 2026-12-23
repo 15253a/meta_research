@@ -36,7 +36,7 @@ def test_live_disabled_dependency_invalidates_page_and_contract_without_granting
     service["enabled"] = False
     later = call(gateway, channel, "tools.catalog.page", view="operations", offset=first["next_offset"],
                  catalog_hash=first["catalog_hash"], limit=1)
-    assert later["structuredContent"]["code"] == "tool_catalog_changed"
+    assert later["structuredContent"]["code"] == "precondition.failed"
     for name, args in (("tools.contracts.read", {"operation_id": "test.reader"}), ("test.reader", {})):
         result = call(gateway, channel, name, **args)
         assert result["isError"] is True
@@ -51,7 +51,7 @@ def test_live_disabled_dependency_invalidates_page_and_contract_without_granting
     assert call(gateway, restricted, "tools.contracts.read", operation_id="not.registered")["structuredContent"]["details"]["reason"] == "not_registered"
     assert call(gateway, restricted, "test.reader")["isError"] is True
     assert call(gateway, restricted, "tools.catalog.page", view="operations", offset=first["next_offset"],
-                catalog_hash=first["catalog_hash"])["structuredContent"]["code"] == "tool_catalog_changed"
+                catalog_hash=first["catalog_hash"])["structuredContent"]["code"] == "precondition.failed"
 
 
 def test_catalog_filters_and_cursor_parameters_are_validated():

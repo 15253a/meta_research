@@ -170,18 +170,15 @@ def _outcome() -> dict[str, object]:
         "context_pack_ref": "context-1",
         "candidates": [
             {
-                "candidate_key": "topology",
+                "key": "topology",
                 "direction": "比较拓扑一致性与像素重建。",
                 "rationale": "两类目标函数具有不同的结构偏置。",
-                "evidence_boundary": {
-                    "accepted_evidence_refs": ["asset-1"],
-                    "supported": "材料限定了低照度场景。",
-                    "inferred": "拓扑约束可能改善形态保真。",
-                    "unknown": "跨设备稳健性未知。",
-                },
+                "unknowns": "跨设备稳健性未知。",
+                "evidence_refs": ["asset-1"],
             }
         ],
         "recommendation": None,
+        "no_viable": None,
     }
 
 
@@ -279,7 +276,7 @@ def _bound_outcome(question_ref: str, context_pack_ref: str) -> dict[str, object
     outcome["question_ref"] = question_ref
     outcome["context_pack_ref"] = context_pack_ref
     candidate = outcome["candidates"][0]  # type: ignore[index]
-    candidate["evidence_boundary"]["accepted_evidence_refs"] = []  # type: ignore[index]
+    candidate["evidence_refs"] = []  # type: ignore[index]
     return outcome
 
 
@@ -291,22 +288,19 @@ def _no_viable_outcome(
         "kind": "NoViableCandidate",
         "question_ref": question_ref,
         "context_pack_ref": context_pack_ref,
-        "exploration_scope": "当前 accepted Question 与空 Evidence closure。",
-        "candidate_families_considered": [
-            {
-                "family": "拓扑一致性自监督",
-                "why_not_viable": "当前 closure 无法支持可证伪机制差异。",
-                "evidence_refs": [],
-            }
-        ],
-        "evidence_boundary": {
-            "accepted_evidence_refs": [],
-            "supported": "仅支持 Question 所声明的研究范围。",
-            "inferred": "现有 closure 不足以形成候选。",
-            "unknown": "新增 accepted Evidence 后是否可形成候选未知。",
+        "candidates": None,
+        "recommendation": None,
+        "no_viable": {
+            "summary": "没有可供 Plan 消费的研究方向。",
+            "considered": [
+                {
+                    "approach": "拓扑一致性自监督",
+                    "why_unviable": "当前 closure 无法支持可证伪机制差异。",
+                }
+            ],
+            "overturn_conditions": ["接纳能区分机制的新 Evidence。"],
+            "evidence_refs": [],
         },
-        "overturn_conditions": ["接纳能区分机制的新 Evidence。"],
-        "why_plan_cannot_proceed": "没有可供 Plan 消费的研究方向。",
     }
 
 
@@ -453,6 +447,7 @@ def test_research_memory_rejects_malformed_execution_content_before_signing(
             "context_pack_ref": request.context_pack_ref,
             "candidates": [],
             "recommendation": None,
+            "no_viable": None,
         }
         execution = _record_direct_execution(
             runtime,
@@ -1002,7 +997,7 @@ def test_research_graph_rejects_question_restatement_with_unicode_punctuation(
             question.content_hash,
         )
         outcome = _bound_outcome(question.question_ref, request.context_pack_ref)
-        outcome["candidates"][0]["candidate_key"] = "cosmetic-key"  # type: ignore[index]
+        outcome["candidates"][0]["key"] = "cosmetic-key"  # type: ignore[index]
         outcome["candidates"][0]["direction"] = (  # type: ignore[index]
             f"  {question_content['title']}！？ "
         )
@@ -1059,7 +1054,7 @@ def test_research_graph_rejects_question_restatement_with_unicode_punctuation(
             v4_question.content_hash,
         )
         bad_outcome = _bound_outcome(v4_question.question_ref, v4_request.context_pack_ref)
-        bad_outcome["candidates"][0]["evidence_boundary"]["accepted_evidence_refs"] = [  # type: ignore[index]
+        bad_outcome["candidates"][0]["evidence_refs"] = [  # type: ignore[index]
             "asset_version_unresolved_rg_check"
         ]
         bad_execution = _record_direct_execution(
@@ -1093,7 +1088,7 @@ def test_research_graph_rejects_question_restatement_with_unicode_punctuation(
             execution_receipt=bad_execution.receipt,
         )
         assert bad_decision.decision == "rejected"
-        assert bad_decision.reason_code == "asset_quest_scope_invalid"
+        assert bad_decision.reason_code == "reference.invalid"
     finally:
         runtime.close()
 
@@ -1324,7 +1319,7 @@ def test_owner_command_ledgers_capture_natural_key_replays(
         runtime.close()
 
 
-@pytest.mark.parametrize("successor_kind", ["identical", "punctuation", "recommendation"])
+@pytest.mark.parametrize("successor_kind", ["identical", "whitespace_and_key", "notes"])
 def test_rejection_successor_requires_materially_changed_outcome(
     tmp_path: Path,
     successor_kind: str,
@@ -1347,12 +1342,12 @@ def test_rejection_successor_requires_materially_changed_outcome(
         assert run.rejection_receipt is not None
 
         successor = deepcopy(run.predecessor_execution.outcome)
-        if successor_kind == "punctuation":
+        if successor_kind == "whitespace_and_key":
             candidate = successor["candidates"][0]  # type: ignore[index]
-            candidate["candidate_key"] = "cosmetic-new-identity"  # type: ignore[index]
-            candidate["direction"] = f"{candidate['direction']} ！？"  # type: ignore[index]
-        elif successor_kind == "recommendation":
-            successor["recommendation"] = "只改变 advisory recommendation 文本。"
+            candidate["key"] = "cosmetic-new-identity"  # type: ignore[index]
+            candidate["direction"] = f"  {candidate['direction']}  \n\t "  # type: ignore[index]
+        elif successor_kind == "notes":
+            successor["notes"] = "仅更改非实质性的 handoff notes。"
         with pytest.raises(
             OwnerConflict,
             match="attempt_successor_outcome_unchanged",

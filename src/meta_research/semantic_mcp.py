@@ -102,6 +102,25 @@ _READER_DRIVEN_EXACT_READERS: dict[str, str] = {
     "research_memory.assets.lifecycle": "research_memory.assets.page",
 }
 
+_MIGRATED_INPUT_INVALID_OPERATIONS: frozenset[str] = frozenset({
+    "research_graph.quest_goal.read",
+    "research_graph.questions.page",
+    "research_graph.question_history.read",
+    "research_graph.baselines.page",
+    "research_graph.baselines.read",
+    "research_graph.target_formal_results.read",
+    "research_graph.formal_results.read",
+    "research_graph.datasets.page",
+    "research_graph.datasets.read",
+    "research_graph.environments.page",
+    "research_graph.environments.read",
+    "research_graph.literature.page",
+    "research_graph.literature.read",
+    "research_memory.assets.page",
+    "research_memory.assets.lifecycle",
+    "human_interaction.read",
+})
+
 _CATALOG_DEFAULT_HIDDEN_OPERATION_IDS: frozenset[str] = frozenset(
     {
         # Harness conformance snapshot & host-probe tools (never granted to business roles)
@@ -636,7 +655,10 @@ class SemanticMcpGateway:
                          "result": _tool_error("capability_unavailable", {"reason": unavailable})}
         problem = _schema_problem(arguments, operation.input_schema)
         if problem is not None:
-            if operation_id == "research_graph.quest_goal.read":
+            if operation_id in _MIGRATED_INPUT_INVALID_OPERATIONS:
+                message = "Input violates this field constraint; this call did not run."
+                if problem.get("expected") == "exactly_one_matching_variant" or problem.get("constraint") in {"oneOf", "not"}:
+                    message = "Mutually exclusive or incomplete argument combination; check the allowed branch fields for this operation."
                 return 200, {
                     "jsonrpc": "2.0",
                     "id": request_id,
@@ -645,7 +667,7 @@ class SemanticMcpGateway:
                             "input.invalid",
                             path=problem.get("path"),
                             expected=problem.get("expected"),
-                            message="Input violates this field constraint; this call did not run.",
+                            message=message,
                             legacy_code="semantic_input_schema_mismatch",
                         ),
                         context=replace(context, operation_id=operation_id),
@@ -949,13 +971,23 @@ class SemanticMcpGateway:
                 if inner_effect_id is not None and inner_effect_id != effect_id:
                     return None
             schema = operation.output_schema
-            props = schema.get("properties") if isinstance(schema, dict) else None
-            required_fields = (
-                set(schema.get("required", ())) if isinstance(schema, dict) else set()
+            branch_schemas: list[dict[str, object]] = (
+                [schema] if isinstance(schema, dict) else []
             )
-            expects_result_envelope = (
-                "result" in required_fields
-                or (isinstance(props, dict) and "result" in props)
+            if isinstance(schema, dict):
+                for kw in ("oneOf", "anyOf"):
+                    branches = schema.get(kw)
+                    if isinstance(branches, list):
+                        branch_schemas.extend(
+                            branch for branch in branches if isinstance(branch, dict)
+                        )
+            expects_result_envelope = any(
+                "result" in set(branch.get("required", ()))
+                or (
+                    isinstance(branch.get("properties"), dict)
+                    and "result" in branch["properties"]
+                )
+                for branch in branch_schemas
             )
             candidates: list[dict[str, object]] = []
             # 1. If the operation returns an unwrapped record (schema does not define a
@@ -975,25 +1007,33 @@ class SemanticMcpGateway:
                     top_candidate["status"] = batch_status
                 if _schema_problem(top_candidate, schema) is None:
                     candidates.append(top_candidate)
-                elif rec_status == "accepted" and isinstance(props, dict):
-                    status_schema = props.get("status")
-                    status_const = (
-                        status_schema.get("const")
-                        if isinstance(status_schema, dict)
-                        else None
-                    )
-                    if not isinstance(status_const, str) and isinstance(status_schema, dict):
-                        status_enum = status_schema.get("enum")
+                elif rec_status == "accepted":
+                    seen_status_consts: set[str] = set()
+                    for branch in branch_schemas:
+                        branch_props = branch.get("properties")
+                        if not isinstance(branch_props, dict):
+                            continue
+                        status_schema = branch_props.get("status")
+                        if not isinstance(status_schema, dict):
+                            continue
+                        status_const = status_schema.get("const")
+                        if not isinstance(status_const, str):
+                            status_enum = status_schema.get("enum")
+                            if (
+                                isinstance(status_enum, (list, tuple))
+                                and len(status_enum) == 1
+                                and isinstance(status_enum[0], str)
+                            ):
+                                status_const = status_enum[0]
                         if (
-                            isinstance(status_enum, (list, tuple))
-                            and len(status_enum) == 1
-                            and isinstance(status_enum[0], str)
+                            isinstance(status_const, str)
+                            and status_const not in seen_status_consts
                         ):
-                            status_const = status_enum[0]
-                    if isinstance(status_const, str):
-                        restored = {**top_candidate, "status": status_const}
-                        if _schema_problem(restored, schema) is None:
-                            candidates.append(restored)
+                            seen_status_consts.add(status_const)
+                            restored = {**top_candidate, "status": status_const}
+                            if _schema_problem(restored, schema) is None:
+                                candidates.append(restored)
+                                break
             if not candidates:
                 return None
             chosen = candidates[0]

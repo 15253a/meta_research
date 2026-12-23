@@ -642,9 +642,22 @@ def test_d7_target_continuation_uses_lightweight_delta_not_initial_packet(
             def issue_channel(self, *args, guidance_binding=None, **kwargs):
                 return super().issue_channel(*args, **kwargs)
 
+        class _RootWorkspacesStub:
+            def target_delivery_scope(self, _target_ref, _ws_ref, _directory):
+                return {
+                    "work_directories": [
+                        {"workspace_ref": "ws:1", "root_kind": "target", "target_ref": target_request.target_ref,
+                         "directory": "/tmp/w1", "access": "read_write"},
+                    ],
+                    "mounted_materials": [],
+                    "mounted_materials_query_revision": None,
+                    "is_cycle": True,
+                }
+
         adapter = _TargetRootAdapter("codex")
         runtime = HarnessRuntime(owner, _GuidanceGateway(), (adapter,))
         runtime.bind_target_workspace_resolver(_WorkspaceResolver(tmp_path))
+        runtime._root_workspaces = _RootWorkspacesStub()
 
         runtime.run_or_resume_target_root(
             target_request.request_ref,
@@ -787,15 +800,6 @@ def test_d7_turn5_preserves_baseline_handles_turn1_removals_and_goal_evolution(
                 rc_mod._RESEARCH_TIME_GUIDANCE.rstrip(),
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             ]
-            # Turn 5 removes Turn 1's directory and mounted material
-            if turn < 5:
-                lines.append('Work directories: [{"workspace_ref":"ws:turn1","directory":"/tmp/w1","access":"read_write"}]')
-                lines.append(
-                    rc_mod._MOUNTED_MATERIALS_MARKER
-                    + '[{"reference_ref":"ref:turn1","path":"/tmp/m1.pdf","mode":"read_only"}]'
-                )
-            else:
-                lines.append("Work directories: []")
             return "\n".join(lines)
 
         class _GuidanceStub:
@@ -867,9 +871,31 @@ def test_d7_turn5_preserves_baseline_handles_turn1_removals_and_goal_evolution(
             def issue_channel(self, *args, guidance_binding=None, **kwargs):
                 return super().issue_channel(*args, **kwargs)
 
+        class _RootWorkspacesStub:
+            def target_delivery_scope(self, _target_ref, _ws_ref, _directory):
+                if turn_counter[0] < 5:
+                    return {
+                        "work_directories": [
+                            {"workspace_ref": "ws:turn1", "root_kind": "target",
+                             "target_ref": target_request.target_ref, "directory": "/tmp/w1", "access": "read_write"},
+                        ],
+                        "mounted_materials": [
+                            {"reference_ref": "ref:turn1", "absolute_path": "/tmp/m1.pdf", "kind": "file", "access": "read_only"},
+                        ],
+                        "mounted_materials_query_revision": "qrev_000000000001",
+                        "is_cycle": True,
+                    }
+                return {
+                    "work_directories": [],
+                    "mounted_materials": [],
+                    "mounted_materials_query_revision": "qrev_000000000002",
+                    "is_cycle": True,
+                }
+
         adapter = _TargetRootAdapter("codex")
         runtime = HarnessRuntime(owner, _GuidanceGateway(), (adapter,))
         runtime.bind_target_workspace_resolver(_WorkspaceResolver(tmp_path))
+        runtime._root_workspaces = _RootWorkspacesStub()
         runtime._human_guidance_authority = _GuidanceStub()
         runtime._external_mcp = _ExternalMcpStub()
         from types import SimpleNamespace
@@ -903,9 +929,10 @@ def test_d7_turn5_preserves_baseline_handles_turn1_removals_and_goal_evolution(
         assert '"research_style"' not in t5_prompt
         t5_conditions = rc_mod.runtime_conditions_from_prompt(t5_prompt)
         assert "工作目录授权更新=" in t5_conditions
-        assert '"removed_workspace_refs":["ws:turn1"]' in t5_conditions
+        assert '"mode":"delta"' in t5_conditions
+        assert '"removed":["ws:turn1"]' in t5_conditions
         assert "挂载材料授权更新=" in t5_conditions
-        assert '"removed_reference_refs":["ref:turn1"]' in t5_conditions
+        assert '"removed":["ref:turn1"]' in t5_conditions
 
         # External MCP: Turn 2-4 omitted unchanged svc-turn1; Turn 5 emits removed_service_ids=["svc-turn1"]
         assert split_external_mcp_prompt(prompts[1])[0] == ""

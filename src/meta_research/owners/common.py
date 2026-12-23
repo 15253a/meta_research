@@ -86,15 +86,15 @@ class VerifiedBundleReportReceipt:
     formal_plan_ref: str
     plan_document_hash: str
     formal_plan_content_receipt: AcceptanceReceipt
-    formal_plan_projection_digest: str
-    formal_plan_projection_receipt: AcceptanceReceipt
-    completion_contract_hash: str
-    formal_plan_briefs_hash: str
-    target_graph_ref: str
-    target_graph_generation: int
-    target_set_hash: str
-    coverage_hash: str
-    target_graph_receipt: AcceptanceReceipt
+    formal_plan_projection_digest: str | None
+    formal_plan_projection_receipt: AcceptanceReceipt | None
+    completion_contract_hash: str | None
+    formal_plan_briefs_hash: str | None
+    target_graph_ref: str | None
+    target_graph_generation: int | None
+    target_set_hash: str | None
+    coverage_hash: str | None
+    target_graph_receipt: AcceptanceReceipt | None
     target_refs: tuple[str, ...]
     notice_refs: tuple[str, ...]
     handoff_manifest_refs: tuple[str, ...]
@@ -324,12 +324,12 @@ class AcceptedFormalPlanBinding:
     formal_plan_ref: str
     content_ref: str
     plan_document_hash: str
-    answer_contract_hash: str
-    content_receipt: AcceptanceReceipt
-    formal_plan_receipt: AcceptanceReceipt
-    stage_commit_ref: str
-    stage_commit_receipt: AcceptanceReceipt
-    plan_document: dict[str, object]
+    answer_contract_hash: str | None = None
+    content_receipt: AcceptanceReceipt = None  # type: ignore[assignment]
+    formal_plan_receipt: AcceptanceReceipt = None  # type: ignore[assignment]
+    stage_commit_ref: str = ""
+    stage_commit_receipt: AcceptanceReceipt = None  # type: ignore[assignment]
+    plan_document: dict[str, object] = None  # type: ignore[assignment]
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -657,7 +657,7 @@ class PlanContentReceiptVerifier(Protocol):
 
 class IdeaOutcomeDecisionVerifier(Protocol):
     def verify_accepted_idea_set_binding(
-        self, binding: AcceptedIdeaSetBinding
+        self, binding: AcceptedIdeaSetBinding, *, quest_ref: str | None = None
     ) -> None: ...
 
     def verify_idea_outcome_decision(
@@ -974,6 +974,22 @@ def deterministic_short_ref(
 ) -> str:
     """Deterministically derive a replay-stable `<prefix>_<12 lowercase base36>` ref."""
     return short_ref_from_hash(prefix, canonical_hash(value), width=width)
+
+
+def is_safe_workspace_dirname(name: object) -> bool:
+    """Minimal path-safety guard for single-segment workspace directory names."""
+    from pathlib import Path
+
+    return (
+        isinstance(name, str)
+        and 1 <= len(name) <= 96
+        and name != "."
+        and ".." not in name
+        and "/" not in name
+        and "\\" not in name
+        and "\x00" not in name
+        and Path(name).name == name
+    )
 
 
 def new_ref(prefix: str) -> str:

@@ -141,7 +141,7 @@ def test_guidance_read_names_missing_selection_before_effect_and_same_operation_
         assert observed["reconcile_missing"]["structuredContent"]["code"] == "semantic_input_schema_mismatch"
         assert all(item["read_at"] is None for item in observed["before"])
         assert not observed["corrected"]["isError"]
-        assert observed["corrected"]["structuredContent"]["original_text"] == "Preserve the independent audit."
+        assert json.loads(observed["corrected"]["structuredContent"]["text"])["text"] == "Preserve the independent audit."
         assert observed["reconciled"]["structuredContent"] == observed["corrected"]["structuredContent"]
     finally:
         runtime.close()
@@ -177,7 +177,7 @@ def test_human_request_conditions_and_reader_selectors_explain_fields_on_same_ta
                 ({"entry_kind": "responses"}, "research_help_selection_invalid", "request_ref"),
                 ({"constraint_ref": "guidance", "request_ref": request_ref}, "research_help_selection_invalid", "request"),
                 ({"constraint_ref": "guidance", "response_ref": "response"}, "research_help_selection_invalid", "request"),
-                ({"entry_kind": "guidance", "constraint_ref": "guidance", "cursor": "cursor"}, "research_help_selection_invalid", "version_ref"),
+                ({"entry_kind": "guidance", "constraint_ref": "guidance", "cursor": "cursor"}, "research_help_selection_invalid", "constraint_ref"),
                 ({"entry_kind": "requests", "request_ref": request_ref, "cursor": "cursor"}, "research_help_cursor_invalid", "cursor")):
             rejected = _call(gateway, channel, "human_interaction.read", **arguments)
             assert rejected["isError"]
@@ -224,9 +224,9 @@ def test_human_reader_reports_public_index_aliases_and_continues_exact_revision(
                              limit=12, cursor=stale_cursor)
             assert rejected["isError"]
             error = rejected["structuredContent"]
-            assert error["code"] == "research_query_changed"
-            assert error["details"]["path"] == ["cursor"]
-            assert error["details"]["correction"]
+            assert error["code"] == "precondition.failed"
+            assert error["path"] == "query_revision"
+            assert error["message"]
             continued = _call(gateway, channel, "human_interaction.read", entry_kind=entry_kind,
                               limit=12, cursor=page["next_cursor"])
             assert not continued["isError"], continued

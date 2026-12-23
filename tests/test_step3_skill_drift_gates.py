@@ -199,8 +199,6 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "research_graph.quest_goal.evolve",
             "research_graph.quest_goal.read",
             "research_graph.question_history.read",
-            "research_graph.question_relations.read",
-            "research_graph.question_relations.record",
             "research_graph.questions.page",
             "research_graph.target_formal_results.read",
             "research_memory.assets.intake",
@@ -216,7 +214,7 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "tools.catalog.page",
             "tools.contracts.read",
         })
-        assert len(expected_live_47) == 46
+        assert len(expected_live_47) == 44
         assert live_47 == expected_live_47, f"Unexpected live business ops diff: {live_47 ^ expected_live_47}"
 
         grants = _ten_role_grants(runtime)
@@ -227,7 +225,6 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             "human_guidance.read",
             "human_guidance.feedback",
             "research_graph.quest_goal.evolve",
-            "research_graph.question_relations.record",
             "research_graph.candidates.promote",
             "research_memory.assets.intake",
             "research_workspace.materials.copy",
@@ -244,7 +241,6 @@ def test_gate_b1_production_composition_and_role_permission_redlines(tmp_path: P
             *_RESEARCH_GRAPH_WRITE_OPERATION_IDS,
             "research_graph.candidates.promote",
             "research_memory.assets.intake",
-            "research_graph.question_relations.record",
             "research_memory.stage_context.read",
         }
         assert grants["target"].isdisjoint(target_forbidden)
@@ -372,28 +368,25 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Idea
+    # 1. Idea (flat single-level r9 Ticket #06 contract)
     idea_raw = _extract_gate_c_example("idea")
     idea_schema = idea_skill._compile_codex_output_schema(
         idea_skill._outcome_envelope_schema("q:1", "cp:1")
     )
     Draft202012Validator(idea_schema).validate(idea_raw)
-    outcome_env = idea_raw["outcome"]
-    assert isinstance(outcome_env, dict)
     idea_assembled = {
-        "kind": outcome_env["kind"],
+        **idea_raw,
         "question_ref": "q:1",
         "context_pack_ref": "cp:1",
-        **outcome_env["payload"],
     }
     idea_contract.validate_idea_outcome(
         idea_assembled,
         question_ref="q:1",
         context_pack_ref="cp:1",
-        accepted_evidence_refs=set(),
+        accepted_evidence_refs=None,
     )
 
-    # 2. Plan
+    # 2. Plan (flat 3-block r9 Ticket #06 contract)
     plan_raw = _extract_gate_c_example("plan")
     base_plan_req = plan_skill._schema_template_request()
     plan_req = replace(
@@ -402,14 +395,14 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         accepted_idea_set={
             "kind": "IdeaSet",
             "question_ref": base_plan_req.question_ref,
-            "candidates": [{"candidate_key": "__idea_ref__"}],
+            "candidates": [{"key": "__idea_ref__"}],
         },
     )
     plan_schema = plan_skill._compile_codex_output_schema(
         plan_skill._plan_envelope_schema(plan_req)
     )
     Draft202012Validator(plan_schema).validate(plan_raw)
-    plan_assembled = plan_skill._with_derived_answer_contract_hash(plan_raw["plan"], plan_req)
+    plan_assembled = plan_skill._normalize_plan_document(plan_raw, plan_req)
     plan_contract.validate_plan_document(
         plan_assembled,
         question_ref=plan_req.question_ref,
@@ -421,97 +414,13 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         evidence_reference_revision=0,
     )
 
-    # P2-10 / P0-11: Non-empty evidence_uses without wire obligation_key passes schema, backfill, and validator.
-    plan_with_uses = json.loads(json.dumps(plan_raw))
-    ev_ref = "evidence_" + ("a" * 32)
-    tc_ref = "target_commit_" + ("b" * 32)
-    av_ref = "asset_version_" + ("c" * 32)
-    plan_with_uses["plan"]["selected_evidence_bindings"] = [
-        {"evidence_ref": ev_ref}
-    ]
-    plan_with_uses["plan"]["coverage"][0]["disposition"] = "gap"
-    plan_with_uses["plan"]["coverage"][0]["evidence_uses"] = [
-        {
-            "evidence_ref": ev_ref,
-            "supported_claim": "Baseline commit supports primary check.",
-            "support_boundary": "Single dataset split only.",
-            "contributing_idea_refs": ["__idea_ref__"],
-        }
-    ]
-    ev_catalog_entry = {
-        "schema_ref": "meta-research/evidence-ref/v1",
-        "evidence_ref": ev_ref,
-        "asset_version_ref": av_ref,
-        "asset_ref": "asset_" + ("d" * 32),
-        "content_hash": "1" * 64,
-        "manifest_hash": "2" * 64,
-        "target_commit_root_ref": tc_ref,
-        "provenance_closure_refs": ["t-1", "run-1", "ea-1"],
-        "capabilities": ["result"],
-        "eligibility_token_ref": "cur:1",
-        "integrity_receipt_ref": "int:1",
-        "availability_receipt_ref": "int:1",
-        "currentness_receipt_ref": "cur:1",
-        "asset_receipt": {
-            "status": "accepted",
-            "issuer": "research_memory",
-            "kind": "asset_acceptance",
-            "receipt_ref": "int:1",
-            "subject_ref": av_ref,
-            "payload_hash": "3" * 64,
-        },
-        "role_ref": f"role:{tc_ref}",
-        "role_receipt": {
-            "status": "accepted",
-            "issuer": "research_graph",
-            "kind": "asset_role_acceptance",
-            "receipt_ref": "cur:1",
-            "subject_ref": f"role:{tc_ref}",
-            "payload_hash": "4" * 64,
-        },
-    }
-    plan_req_with_ev = replace(
-        plan_req,
-        context_pack={
-            **plan_req.context_pack,
-            "evidence_catalog": [ev_catalog_entry],
-        },
-        context_pack_hash=canonical_hash(
-            {
-                **plan_req.context_pack,
-                "evidence_catalog": [ev_catalog_entry],
-            }
-        ),
-    )
-    plan_schema_with_ev = plan_skill._compile_codex_output_schema(
-        plan_skill._plan_envelope_schema(plan_req_with_ev)
-    )
-    Draft202012Validator(plan_schema_with_ev).validate(plan_with_uses)
-    plan_assembled_with_ev = plan_skill._with_derived_answer_contract_hash(
-        plan_with_uses["plan"], plan_req_with_ev
-    )
-    assert (
-        plan_assembled_with_ev["coverage"][0]["evidence_uses"][0]["obligation_key"]
-        == plan_assembled_with_ev["coverage"][0]["obligation_key"]
-    )
-    plan_contract.validate_plan_document(
-        plan_assembled_with_ev,
-        question_ref=plan_req_with_ev.question_ref,
-        idea_set_ref=plan_req_with_ev.idea_set_ref,
-        context_pack_ref=plan_req_with_ev.context_pack_ref,
-        context_pack_hash=plan_req_with_ev.context_pack_hash,
-        accepted_idea_set=plan_req_with_ev.accepted_idea_set,
-        evidence_by_ref={ev_ref: ev_catalog_entry},
-        evidence_reference_revision=0,
-    )
-
     # 3. Bundle
     bundle_raw = _extract_gate_c_example("bundle")
     base_bundle_req = bundle_skill._schema_template_request()
     bundle_plan_doc = {
         **plan_assembled,
-        "experiment_briefs": [
-            {**plan_assembled["experiment_briefs"][0], "experiment_key": "__experiment__"}
+        "work_briefs": [
+            {**plan_assembled["work_briefs"][0], "key": "__experiment__"}
         ],
     }
     bundle_ctx = {
@@ -556,8 +465,8 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
     target_ws = tmp_path / "target-ws"
     (target_ws / "implementation").mkdir(parents=True, exist_ok=True)
     (target_ws / "outputs/literature").mkdir(parents=True, exist_ok=True)
-    (target_ws / "outputs/literature/sample-paper.txt").write_text(
-        "Sample Paper Title\nExact baseline bound proof text.\n", encoding="utf-8"
+    (target_ws / "outputs/literature/sample-paper.pdf").write_bytes(
+        b"%PDF-1.4 sample paper\n"
     )
     (target_ws / "outputs/result.json").write_text(json.dumps(target_raw), encoding="utf-8")
     monkeypatch.chdir(target_ws)
@@ -583,7 +492,6 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         max_document_bytes=target_run_finalizer.TARGET_ROOT_MAX_RESULT_DOCUMENT_BYTES,
     )
     assert target_validation.issues == ()
-    assert target_validation.copied_identity_mismatch is None
 
     from test_target_root_finalizer import (
         _CurrentBindingBundleSkill,
@@ -610,8 +518,8 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         )
         try:
             (fin_ws / "outputs/literature").mkdir(parents=True, exist_ok=True)
-            (fin_ws / "outputs/literature/sample-paper.txt").write_text(
-                "Sample Paper Title\nExact baseline bound proof text.\n", encoding="utf-8"
+            (fin_ws / "outputs/literature/sample-paper.pdf").write_bytes(
+                b"%PDF-1.4 sample paper\n"
             )
             (fin_ws / "outputs/result.json").write_text(json.dumps(target_raw), encoding="utf-8")
             finalized = target_run_finalizer.TargetRunFinalizer(
@@ -628,24 +536,9 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         finally:
             fin_runtime.close()
 
-    # 5. Reasoning
+    # 5. Reasoning (r9 #10 flat {outcome, new_question, transition} contract)
     reasoning_raw = _extract_gate_c_example("reasoning")
-    budget_rev = "a" * 64
-    reasoning_req = replace(
-        reasoning_skill._schema_template_request(),
-        research_time_budget_revision=budget_rev,
-        research_time_snapshot={
-            "quest_ref": "__quest_ref__",
-            "budget_revision": budget_rev,
-            "observed_at": 120.0,
-            "status": "running",
-            "accuracy": "exact",
-            "used_seconds": 60.0,
-            "remaining_seconds": 540.0,
-            "overrun_seconds": None,
-            "unknown_intervals": [],
-        },
-    )
+    reasoning_req = reasoning_skill._schema_template_request()
     raw_reasoning_schema = reasoning_skill._reasoning_primary_output_schema(reasoning_req)
     reasoning_schema = reasoning_skill._compile_codex_output_schema(raw_reasoning_schema)
     Draft202012Validator(reasoning_schema).validate(reasoning_raw)
@@ -662,24 +555,6 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
         frozen_research_context=reasoning_req.context_pack["research_context"],
     )
 
-    # P2-10 / P0-21: insufficient_evidence permits support_scope: [] through wire schema + contract.
-    reasoning_empty_scope = json.loads(json.dumps(reasoning_raw))
-    if "provider_output" in reasoning_empty_scope:
-        reasoning_empty_scope["provider_output"]["scientific_outcome"]["disposition"] = "insufficient_evidence"
-        reasoning_empty_scope["provider_output"]["scientific_outcome"]["support_scope"] = []
-    else:
-        reasoning_empty_scope["scientific_outcome"]["disposition"] = "insufficient_evidence"
-        reasoning_empty_scope["scientific_outcome"]["support_scope"] = []
-    Draft202012Validator(reasoning_schema).validate(reasoning_empty_scope)
-    r_unwrapped = idea_skill._unwrap_codex_root_output(reasoning_empty_scope, raw_reasoning_schema)
-    r_decoded = idea_skill._decode_codex_provider_output(r_unwrapped, raw_reasoning_schema)
-    r_assembled = reasoning_skill._assemble_reasoning_output(reasoning_req, r_decoded)
-    reasoning_contract.validate_reasoning_stage_output(
-        r_assembled,
-        frozen_evidence_closure=list(reasoning_req.frozen_evidence_closure),
-        frozen_research_context=reasoning_req.context_pack["research_context"],
-    )
-
     # 6. P2-10: First Creation Gate C examples (lightweight understanding, reassessment, lightweight revision).
     Draft202012Validator(
         creation_basis.understanding_schema(references=True, lightweight=True)
@@ -692,20 +567,12 @@ def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(
     ).validate(_extract_gate_c_example("first_creation_revision"))
 
 
-def test_gate_c_reasoning_turn1_developer_instructions_include_d25_s11() -> None:
+def test_gate_c_reasoning_turn1_developer_instructions_include_r9_t10_contract() -> None:
     reasoning_skill_md = (SKILLS_ROOT / "reasoning_stage/SKILL.md").read_text(encoding="utf-8")
-    disposition_lines = [
-        line.strip()
-        for line in reasoning_skill_md.splitlines()
-        if line.strip().startswith(("- `affirmed`：", "- `denied`：", "- `uncertain`：", "- `insufficient_evidence`："))
-    ]
-    assert len(disposition_lines) == 4
-    assert {line.split("`")[1] for line in disposition_lines} == {
-        "affirmed",
-        "denied",
-        "uncertain",
-        "insufficient_evidence",
-    }
+    for token in ("outcome", "new_question", "transition", "complete_quest", "human_request.open"):
+        assert token in reasoning_skill_md, f"Reasoning SKILL.md missing {token!r}"
+    for legacy in ("CandidateCompletion", "scientific_disposition", "39 项"):
+        assert legacy not in reasoning_skill_md, f"Reasoning SKILL.md still contains legacy {legacy!r}"
     argv = root_capability_profile("reasoning").codex_arguments(
         entry_path="initial",
         output_language="zh",
@@ -715,5 +582,5 @@ def test_gate_c_reasoning_turn1_developer_instructions_include_d25_s11() -> None
         for arg in argv
         if arg.startswith("developer_instructions=")
     )
-    for line in disposition_lines:
-        assert line in developer, f"Reasoning turn-1 developer_instructions missing D2.5-S11 line {line!r}"
+    for token in ("complete_quest", "human_request.open", "new_question"):
+        assert token in developer, f"Reasoning turn-1 developer_instructions missing {token!r}"

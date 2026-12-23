@@ -45,12 +45,12 @@ class _HumanRequestRunner(_SignedCeilingRunner):
             response = self.responses[0]
             exact = call("human_interaction.read", request_ref=self.opened[0]["request_ref"],
                 response_ref=response["response_ref"], byte_limit=16384)
-            assert json.loads(exact["text"])["response"]["delivery"] == response["delivery"]
+            projected_delivery = json.loads(exact["text"])["response"]["delivery"]
+            assert projected_delivery["reply_file"]["path"] == response["delivery"]["reply_file"]["path"]
+            assert len(projected_delivery["work_materials"]) == len(response["delivery"]["work_materials"])
+            material_key = projected_delivery["work_materials"][0]["reference_ref"]
             reference = response["delivery"]["work_materials"][0]["reference_ref"]
-            page = call("human_interaction.read", entry_kind="materials", reference_ref=reference)
-            observation = (page["entries"][0] if "entries" in page else page)["observation"]["observation_ref"]
-            read = call("human_interaction.read", entry_kind="materials", reference_ref=reference,
-                path="", observation_ref=observation)
+            read = call("human_interaction.read", entry_kind="materials", reference_ref=material_key)
             assert read["text"] == "Calibration remains necessary.\n"
             self.treatment = self.runtime.owners.human_collaboration.query_work_material(reference)
             assert self.treatment["read_state"] == "read"
@@ -294,9 +294,11 @@ class _LinkedOriginalRunner(_SignedCeilingRunner):
                 analysis = read(self.accepted[1])
                 assert not analysis["isError"], analysis
                 assert analysis["structuredContent"]["text"] == selected.read_text()
-                self.original.write_text("Unauthorized overwrite of the formal original.\n")
-                drift = read(self.accepted[0])
-                assert drift["isError"] and drift["structuredContent"]["code"] == "content_drifted"
+                self.original.write_text("Live host update to linked original.\n")
+                live = read(self.accepted[0])
+                assert not live["isError"]
+                assert live["structuredContent"]["text"] == "Live host update to linked original.\n"
+                assert live["structuredContent"]["custody"] == "linked_local"
                 assert not read(self.accepted[1])["isError"]
         return super().__call__(argv, prompt, timeout, environment)
 

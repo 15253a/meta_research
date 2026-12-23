@@ -11,7 +11,6 @@ from meta_research.context_presentation import (
 )
 from meta_research.human_research_context import read_human_research_context
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
-from meta_research.question_relations import question_relation_operations, reconcile_question_relation
 from meta_research.semantic_mcp import SemanticMcpError
 
 
@@ -95,8 +94,9 @@ def test_prior_handoff_visible_at_any_stage_and_full_note_stays_exact(stage):
         handoff = view["current_handoff_notes"][0]
         assert handoff["notes"]["text"].startswith("继续原因")
         assert handoff["notes"]["truncated"]
-        assert handoff["reader"]["source"] == "predecessor_closure"
-        assert handoff["reader"]["source_ref"] == "old-commit"
+        assert handoff["reader"]["operation_id"] == "research_memory.stage_context.read"
+        assert handoff["reader"]["arguments"]["source"] == "predecessor_closure"
+        assert handoff["reader"]["arguments"]["source_ref"] == "old-commit"
     assert view["human_guidance_reader"]["operation_id"] == "human_interaction.read"
     assert len(canonical_json(view).encode()) <= CONTEXT_VIEW_MAX_BYTES
     assert canonical_hash(pack) == original
@@ -111,7 +111,11 @@ def test_oversized_predecessor_excerpts_keep_bounded_view_and_exact_reader():
     assert len(canonical_json(view).encode()) <= CONTEXT_VIEW_MAX_BYTES
     assert all(note["notes"]["truncated"] and note["scientific_summary"]["truncated"]
                for note in view["current_handoff_notes"])
-    assert all(note["reader"]["source"] == "predecessor_closure" for note in view["current_handoff_notes"])
+    assert all(
+        note["reader"]["operation_id"] == "research_memory.stage_context.read"
+        and note["reader"]["arguments"]["source"] == "predecessor_closure"
+        for note in view["current_handoff_notes"]
+    )
     assert canonical_hash(pack) == original
 
 
@@ -127,7 +131,7 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
 
         def _result_parts(self, request):
             outcome, transition = super()._result_parts(request)
-            outcome["notes"] = f"总体问题未解决；保留失败观察，先检验局部机制；遵循 {self.human_response_ref}。"
+            outcome["big_picture"] = f"总体问题未解决；保留失败观察，先检验局部机制；遵循 {self.human_response_ref}。"
             return outcome, transition
 
         def finalize_draft(self, request, draft):
@@ -152,38 +156,6 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
         _finish_idea_stage(runtime)
         _tick_reasoning(runtime)
         current = _tick_reasoning(runtime)
-        run = current["run"]
-        graph = runtime.owners.research_graph
-        args = dict(quest_ref=quest["quest_ref"], source_run_ref=run["run_ref"], effect_id="related-1",
-            left_question_ref=quest["question_ref"], right_question_ref=child.question_ref,
-            notes="两个问题都依赖同一未决机制，先做局部调查。")
-        relation = graph.record_question_relation(**args)
-        assert relation["kind"] == "related"
-        assert graph.record_question_relation(**{**args, "left_question_ref": child.question_ref,
-            "right_question_ref": quest["question_ref"]}) == relation
-        with pytest.raises(OwnerConflict, match="question_relation_identity_conflict"):
-            graph.record_question_relation(**{**args, "notes": "silently changed"})
-        with pytest.raises(OwnerConflict, match="question_relation_question_unbound"):
-            graph.record_question_relation(**{**args, "effect_id": "missing-question", "right_question_ref": "foreign-question"})
-        assert graph.query_question_relations(quest_ref=quest["quest_ref"], question_ref=child.question_ref)["items"] == [relation]
-        with runtime._database.write() as connection:
-            idea_request = connection.execute(text("SELECT request_ref FROM ar_stage_runs WHERE stage='idea' LIMIT 1")).scalar_one()
-            connection.execute(text("UPDATE rg_question_relations SET source_request_ref=:ref WHERE relation_ref=:relation"),
-                {"ref": idea_request, "relation": relation["relation_ref"]})
-        with pytest.raises(OwnerConflict, match="question_relation_content_invalid"):
-            graph.query_question_relations(quest_ref=quest["quest_ref"])
-        with runtime._database.write() as connection:
-            connection.execute(text("UPDATE rg_question_relations SET source_request_ref=:ref WHERE relation_ref=:relation"),
-                {"ref": relation["source_request_ref"], "relation": relation["relation_ref"]})
-        context = NS(root_kind="reasoning", run_ref=run["run_ref"], attempt_ref=run["attempt_ref"],
-            root_session_ref=run["root_session_ref"], fence_ref=run["fence_ref"],
-            capability_binding_hash=run["runtime_binding_hash"])
-        ops = question_relation_operations(research_graph=graph, agent_runtime=runtime.owners.agent_runtime)
-        assert reconcile_question_relation(
-            research_graph=graph, agent_runtime=runtime.owners.agent_runtime, context=context, effect_id="related-1"
-        )["relation"] == relation
-        with pytest.raises(SemanticMcpError, match="question_relation_scope_invalid"):
-            ops[1].handler(_context("target"), {})
 
         for i in range(15):
             request = runtime.owners.agent_runtime.open_human_request(
@@ -219,7 +191,7 @@ def test_related_questions_and_answered_human_help_use_real_owners(tmp_path):
         handoff = ae.query_reasoning_successor_context(successor["cycle_ref"])
         pack = handoff["idea_context_pack"]
         assert pack["schema_ref"].endswith("/v4")
-        assert response["response_ref"] in pack["prior_accepted_bindings"][0]["handoff_notes"]["text"]
+        assert response["response_ref"] in pack["prior_accepted_bindings"][0]["scientific_summary"]["big_picture"]
         from meta_research.idea_contract import validate_idea_context_pack
         validate_idea_context_pack(pack, cycle_ref=successor["cycle_ref"],
                                   accepted_question_binding=pack["accepted_question_binding"])

@@ -8,9 +8,13 @@ from meta_research.codex_runtime import CODEX_LOCKED_VERSION
 from meta_research.companion import CodexCompanionAdapter
 
 
-QUESTION = {"title": "Compare calibration", "unknown_statement": "Does the cold condition reproduce the effect?",
-    "answer_shape": "A controlled comparison", "applicability_scope": "Small calibration experiment",
-    "background_context": "Prior calibration motivates a comparison.", "requirements_constraints": "Keep conditions explicit"}
+QUESTION = {
+    "title": "Compare calibration",
+    "objective": "Does the cold condition reproduce the effect?",
+    "completion_criteria": "A controlled comparison with explicit conditions.",
+    "background": "Prior calibration motivates a comparison.",
+    "scope_and_constraints": "Small calibration experiment; keep conditions explicit.",
+}
 
 
 class ObservedCompanion(CodexCompanionAdapter):
@@ -48,19 +52,21 @@ if 'content' in schema['properties'] and 'title' in schema['properties'].get('co
     value = {'content': QUESTION, 'revision': None}
 elif 'proposal_fork_native_session_ref' in schema['properties']:
     value = {'proposal_fork_native_session_ref': 'native-child-' + work.name, 'result': {'content': QUESTION, 'revision': None}}
-elif 'coverage' in schema['properties']:
-    value = {key: [] for key in schema['properties']}
-    cov_props = schema['properties']['coverage']['items']['properties']
+elif 'materials' in schema['properties']:
     ref_items = bound.get('mounted_references_summary') or bound.get('material_references', {}).get('references', [])
-    value['coverage'] = [
-        {
-            'material_key': item.get('material_key') or item['reference_ref'],
-            'kind': 'unread',
-            **({'read_ranges': []} if 'read_ranges' in cov_props else {}),
-            'unread_description': 'Recorded for subsequent research; no source read claimed.',
-        }
-        for item in ref_items
-    ]
+    value = {
+        'materials': [
+            {
+                'material_key': item.get('material_key') or item['reference_ref'],
+                'summary': '',
+                'read_status': 'unread',
+                'unread_scope': 'Recorded for subsequent research; no source read claimed.',
+            }
+            for item in ref_items
+        ],
+        'key_findings': [],
+        'gaps_and_conflicts': [],
+    }
 else:
     value = {'reply': 'Checked pending observations.'}
 Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))

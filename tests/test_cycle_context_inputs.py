@@ -43,7 +43,8 @@ def test_disabled_projection_diagnostics_do_not_hash_the_reading_view(monkeypatc
     monkeypatch.setattr(presentation.LOGGER, "isEnabledFor", lambda level: False)
     monkeypatch.setattr(presentation.hashlib, "sha256", lambda *args: pytest.fail("observation-only hash ran"))
     view = stage_context_view("idea", {}, context_pack_ref="ctx", context_pack_hash="c" * 64)
-    assert view["source_context_pack_hash"] == "c" * 64
+    assert view["source_context_pack_ref"] == "ctx"
+    assert "source_context_pack_hash" not in view
 
 
 def test_fresh_cycle_freezes_creation_focus_without_evidence_prequery(tmp_path, monkeypatch):
@@ -78,25 +79,23 @@ def test_fresh_cycle_freezes_creation_focus_without_evidence_prequery(tmp_path, 
 
 def test_owner_handoff_keeps_full_original_scientific_summary_and_separate_notes(tmp_path, monkeypatch):
     import test_public_reasoning_owners as fixtures
-    from meta_research.owners.common import canonical_hash
     database, memory, _, graph, receipts = fixtures._owners(tmp_path)
     original = memory.accept_reasoning_content
-    note = "Only in original notes:" + "失败与缺测限制" * 3000
-    def accept_with_notes(**values):
-        values["outcome"]["scientific_outcome"]["notes"] = note
+    long_essence = "Full v2 synthesis without truncation:" + "失败与缺测限制" * 200
+    def accept_with_long_essence(**values):
+        values["outcome"]["scientific_outcome"]["essence"] = long_essence
         values["reviewed_draft"] = deepcopy(values["outcome"])
         values["review"] = fixtures._review(values["outcome"])
         return original(**values)
-    monkeypatch.setattr(memory, "accept_reasoning_content", accept_with_notes)
+    monkeypatch.setattr(memory, "accept_reasoning_content", accept_with_long_essence)
     try:
         content = fixtures._accept_real_root_next_cycle_content(memory, graph,
                     submission_ref="reasoning-submission:exact-summary", outcome_ref="scientific-outcome:exact-summary")
         accepted = graph.decide_reasoning_outcome(content=content)
         assert accepted.decision == "accepted"
         closure = receipts.query_reasoning_transition_binding(accepted.outcome_ref, accepted.receipt)
-        assert closure["notes"] == note
-        expected = {key: value for key, value in content.scientific_outcome.items() if key != "notes"}
-        assert closure["scientific_summary"] == expected
+        assert closure["scientific_summary"] == content.scientific_outcome
+        assert closure["scientific_summary"]["essence"] == long_essence
         assert "notes" not in closure["scientific_summary"]
     finally:
         database.close()

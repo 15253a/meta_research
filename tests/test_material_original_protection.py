@@ -108,18 +108,20 @@ def test_linked_original_keeps_ancestors_but_releases_unrelated_workspace_bytes(
         scope = _scope(runtime, quest_ref=idea.quest_ref, run_ref='later-reader', root_ref='later-root')
         context = _external_context(scope)
         channel = _channel(runtime, context)
-        registered = submission['references'][0]['reference_ref']
+        catalog = _accepted(_call(runtime, channel, 'human_interaction.read', entry_kind='materials'))
+        material_ref = catalog['items'][0]['reference_ref']
+        assert material_ref == 'M1'
         listed = _accepted(_call(runtime, channel, 'human_interaction.read',
-                                 entry_kind='materials', reference_ref=registered))
+                                 entry_kind='materials', reference_ref=material_ref))
         entry, = listed['entries']
-        args = {'entry_kind': 'materials', 'reference_ref': registered, 'path': entry['path'],
+        args = {'entry_kind': 'materials', 'reference_ref': material_ref, 'path': entry['path'],
                 'observation_ref': entry['observation']['observation_ref']}
         read = 'human_interaction.read'
         page = _accepted(_call(runtime, channel, read, **args))
         assert page['text'] is None and Path(page['access_path']).read_bytes() == b'\x00human original'
         foreign = _external_context(_scope(runtime, quest_ref='another-quest',
                                            run_ref='foreign-reader', root_ref='foreign-root'))
-        assert _call(runtime, _channel(runtime, foreign), read, **args)['structuredContent']['code'] == 'material_not_visible'
+        assert _call(runtime, _channel(runtime, foreign), read, **args)['structuredContent']['code'] == 'resource.not_found'
         human_directory.rename(human_directory.with_name('offline-source'))
         assert _call(runtime, channel, read, **args)['structuredContent']['code'] == 'material_missing'
         runtime.owners.agent_runtime.complete_external_root_task_scope(root_kind='companion', root_runtime_scope=scope)

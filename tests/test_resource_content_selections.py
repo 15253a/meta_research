@@ -67,16 +67,18 @@ def test_environment_registers_reads_and_retains_one_selected_parent_after_works
     page = read_content(graph, memory, quest_ref=quest.quest_ref,
         source_ref=environment["environment_ref"], version_ref=binding.version_ref)
     assert page["kind"] == kind
-    assert page["selection"] == selection
+    assert page["selection"] == {"version_ref": binding.version_ref, "path": path}
+    assert "asset_binding" not in page
+    assert "entries" not in page
     if path == "one":
-        assert [entry["path"] for entry in page["entries"]] == ["source.py"]
+        assert [entry["path"] for entry in page["items"]] == ["source.py"]
         content = read_content(graph, memory, quest_ref=quest.quest_ref,
             source_ref=environment["environment_ref"], version_ref=binding.version_ref, entry_path="source.py")
         assert content["text"] == "first selected content"
     elif kind == "file":
         assert page["text"] == "first selected content"
     else:
-        assert page["entries"] == []
+        assert page["items"] == []
     with runtime._database.read() as connection:
         assert connection.execute(text("SELECT count(*) FROM rm_asset_versions WHERE version_ref=:ref"),
                                   {"ref": binding.version_ref}).scalar_one() == 1
