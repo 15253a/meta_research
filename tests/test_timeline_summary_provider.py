@@ -30,7 +30,8 @@ QUESTION = {"details": "长材料" * 1800, "limit": "尚未验证外部队列"}
 
 def node(key, kind, refs):
     binding = {"judgment": {"kind": "artifact", "stage": "reasoning", "cycle_ref": "cycle-1",
-                            "disposition": "completed", "commit_ref": "reasoning-commit", "outcome_ref": "judgment"},
+                            "disposition": "completed", "is_latest_epoch": True,
+                            "commit_ref": "reasoning-commit", "outcome_ref": "judgment"},
                 STAGE: {"kind": "stage", "stage": "reasoning", "cycle_ref": "cycle-1",
                         "artifacts": ["judgment"], "current": None}}
     return {
@@ -61,7 +62,6 @@ def output():
         "summaries": [
             {
                 "node_key": Q,
-                "source_hash": "a" * 64,
                 "summary": "核查脑电分类能否跨被试泛化，外部队列仍未验证。",
                 "summary_kind": "process",
                 "milestone": False,
@@ -69,7 +69,6 @@ def output():
             },
             {
                 "node_key": STAGE,
-                "source_hash": "b" * 64,
                 "summary": "现有队列的分类结果不支持跨被试泛化，外部队列仍待验证。",
                 "summary_kind": "accepted_conclusion",
                 "milestone": False,
@@ -77,6 +76,15 @@ def output():
             },
         ],
     }
+
+
+def settled_output(raw=None):
+    hashes = {Q: "a" * 64, STAGE: "b" * 64}
+    rows = (output() if raw is None else raw)["summaries"]
+    return [
+        {**row, "source_hash": hashes.get(row["node_key"], "b" * 64)}
+        for row in rows
+    ]
 
 
 class Sources:
@@ -233,7 +241,7 @@ class CorrectingRunner(RecorderRunner):
         request = json.loads(prompt.rsplit("\n", 1)[1])
         templates = {row["node_key"]: row for row in output()["summaries"]}
         self.value = {"summaries": [
-            dict(templates[n["node_key"]], source_hash=n["source_hash"]) for n in request["nodes"]]}
+            dict(templates[n["node_key"]]) for n in request["nodes"]]}
         if not self.calls:
             self.value["summaries"][0]["source_refs"] = ["judgment"]
         self.reads = []
@@ -246,10 +254,10 @@ def test_grant_has_only_frozen_sources_and_long_native_reads_all_pages(tmp_path)
     provider = adapter(tmp_path, runner)
     # A denied lookup cannot defeat valid source use by the same job.
     actual, native = provider.summarize(**job())
-    assert (actual, native) == (output()["summaries"], "native-recorder")
+    assert (actual, native) == (settled_output(), "native-recorder")
     argv, prompt = runner.calls[0]
     assert READ_SOURCE in prompt and "question-1" in prompt and "长材料" not in prompt
-    assert "binding" not in prompt and runner.token not in repr((argv, prompt))
+    assert "binding" not in prompt and "source_hash" not in prompt and runner.token not in repr((argv, prompt))
     assert all(
         ["--disable", feature] in [argv[i : i + 2] for i in range(len(argv))]
         for feature in ("multi_agent", "shell_tool", "unified_exec", "view_image")
@@ -315,13 +323,14 @@ def test_new_and_existing_recorder_receive_shared_principles_with_read_only_role
         assert "cycle_focus" in role and "cycle_position" in role
         assert "每个 Cycle 节点的 `summary` 都必须以本轮重点开头" in role
         assert "可读性必须高，说人话" in role
-        assert "每个 Cycle 的第一句先说明当前 cycle_focus" in prompt
-        assert "非专业读者一遍读懂" in prompt
         assert RESEARCH_SYSTEM_PROMPT not in prompt  # Turn data remains the source delta.
         assert configs["agents"]["enabled"] is False
         assert set(configs["mcp_servers"]) == {"meta_research"}
+    assert "每个 Cycle 的第一句先说明当前 cycle_focus" in runner.calls[0][1]
+    assert "非专业读者一遍读懂" in runner.calls[0][1]
     assert runner.calls[1][0][-3:] == ["resume", native, "-"]
     assert "当前记录员说明" in runner.calls[1][1]
+    assert len(runner.calls[1][1].split("\n", 1)[0]) < len(runner.calls[0][1].split("\n", 1)[0]) // 2
 
 
 @pytest.mark.parametrize("language,limit,explanation", [
@@ -356,12 +365,22 @@ def test_readable_multi_sentence_explanation_can_exceed_old_length_limit(tmp_pat
 
 
 def test_empty_stage_sentence_uses_frozen_stage_metadata_without_tool_reads(tmp_path):
-    runner = RecorderRunner()
+    value = {"summaries": [output()["summaries"][0]]}
+    runner = RecorderRunner(value)
     request = job()
-    request["nodes"][1]["sources"][0]["binding"]["artifacts"] = []
-    runner.value["summaries"][1].update(summary_kind="process", summary="可能正在执行。", source_refs=[STAGE])
+    request["nodes"][1]["sources"] = [
+        {
+            "ref": STAGE,
+            "label": STAGE,
+            "binding": {"kind": "stage", "stage": "reasoning", "cycle_ref": "cycle-1", "artifacts": [], "target_count": 0, "current": None},
+        },
+        {"ref": "cycle-1", "label": "cycle-1", "binding": {"kind": "identity", "version": 1}},
+    ]
     runner.reads = []
     rows, _ = adapter(tmp_path, runner).summarize(**request)
+    # Empty stage is skipped before invoking the model; only Q is sent to the model.
+    sent_payload = json.loads(runner.calls[0][1].rsplit("\n", 1)[1])
+    assert [n["node_key"] for n in sent_payload["nodes"]] == [Q]
     assert rows[1]["summary"] == "暂时没有这个阶段的工作记录。"
     assert rows[1]["summary_kind"] == "insufficient_evidence" and rows[1]["source_refs"] == ["cycle-1"]
 
@@ -370,7 +389,7 @@ def test_empty_stage_sentence_uses_frozen_stage_metadata_without_tool_reads(tmp_
     "mutate",
     [
         lambda v: v["summaries"].pop(),
-        lambda v: v["summaries"][0].update(source_hash="wrong"),
+        lambda v: v["summaries"][0].update(source_hash="unexpected"),
         lambda v: v["summaries"][0].update(source_refs=["judgment"]),
         lambda v: v["summaries"][0].update(summary_kind="accepted_conclusion"),
         lambda v: v["summaries"][0].update(summary_kind="insufficient_evidence", milestone=True, source_refs=[]),
@@ -410,7 +429,7 @@ def test_isolated_cycle_reads_child_judgment_and_its_limits(tmp_path):
     value["summaries"] = [dict(value["summaries"][1], node_key=cycle["node_key"])]
     runner = RecorderRunner(value)
     runner.reads = [(cycle["node_key"], "judgment")]
-    assert adapter(tmp_path, runner).summarize(**request)[0] == value["summaries"]
+    assert adapter(tmp_path, runner).summarize(**request)[0] == settled_output(value)
 
 
 @pytest.mark.parametrize("change", [
@@ -429,7 +448,7 @@ def test_accepted_conclusion_requires_this_cycles_committed_reasoning_identity(t
 def test_model_order_does_not_reorder_requested_nodes(tmp_path):
     value = output()
     value["summaries"].reverse()
-    assert adapter(tmp_path, RecorderRunner(value)).summarize(**job())[0] == output()["summaries"]
+    assert adapter(tmp_path, RecorderRunner(value)).summarize(**job())[0] == settled_output()
 
 
 def test_research_text_with_claim_shaped_fields_cannot_impersonate_owner_artifact(tmp_path):
@@ -442,13 +461,13 @@ def test_research_text_with_claim_shaped_fields_cannot_impersonate_owner_artifac
 def test_summary_can_use_allowed_sources_without_current_tool_reads(tmp_path):
     runner = RecorderRunner()
     runner.reads = []
-    assert adapter(tmp_path, runner).summarize(**job()) == (output()["summaries"], "native-recorder")
+    assert adapter(tmp_path, runner).summarize(**job()) == (settled_output(), "native-recorder")
 
 
 def test_optional_source_read_failure_does_not_gate_valid_summary_output(tmp_path):
     runner = RecorderRunner()
     runner.sources.data["question-1"] = None
-    assert adapter(tmp_path, runner).summarize(**job())[0] == output()["summaries"]
+    assert adapter(tmp_path, runner).summarize(**job())[0] == settled_output()
 
 
 @pytest.mark.parametrize("problem,code", [
@@ -466,7 +485,7 @@ def test_malformed_node_identity_does_not_discard_uniquely_identified_results(tm
     runner.reads = []
     with pytest.raises(DraftingUnavailable, match="output_invalid") as failed:
         adapter(tmp_path, runner).summarize(**job())
-    assert failed.value.summaries == [output()["summaries"][1]]
+    assert failed.value.summaries == [settled_output()[1]]
     assert set(failed.value.failures) == {Q}
     assert failed.value.failures[Q]["code"] == code
 
@@ -483,7 +502,7 @@ def test_restart_recovers_partial_results_without_another_model_call(tmp_path):
     restarted = adapter(tmp_path, restarted_runner)
     with pytest.raises(DraftingUnavailable, match="output_invalid") as recovered:
         restarted.recover_summaries(job())
-    assert recovered.value.summaries == original.value.summaries == [output()["summaries"][1]]
+    assert recovered.value.summaries == original.value.summaries == [settled_output()[1]]
     assert recovered.value.failures == original.value.failures
     assert recovered.value.native_session_ref == "native-recorder"
     assert not restarted_runner.calls
@@ -628,7 +647,10 @@ def test_adapter_validates_shared_ref_against_each_nodes_exact_binding(tmp_path)
     runner = RecorderRunner(value)
     runner.reads = []
 
-    assert adapter(tmp_path, runner).summarize(**request)[0] == [judgment, progress]
+    assert adapter(tmp_path, runner).summarize(**request)[0] == [
+        {**judgment, "source_hash": "b" * 64},
+        {**progress, "source_hash": "b" * 64},
+    ]
     progress["summary_kind"] = "accepted_conclusion"
     with pytest.raises(DraftingUnavailable, match="output_invalid"):
         adapter(tmp_path / "wrong-version", runner).summarize(**request)
@@ -684,7 +706,8 @@ def test_recorder_sources_read_chinese_utf8_bytes_cross_page_never_splits_multib
             )
             assert status == 200
             page = response["result"]["structuredContent"]
-            assert page["offset_unit"] == "utf8_bytes"
+            assert "offset_unit" not in page
+            assert "source_hash" not in page
             assert page["offset"] == offset
             assert len(page["text"].encode("utf-8")) <= 257
             chunks.append(page["text"])
@@ -703,7 +726,7 @@ def test_recorder_normalizes_harmless_newlines_and_reports_specific_validation_c
     assert rows[0]["summary"] == "第一句结论。 第二句补充。 第三句边界。"
 
     cases = [
-        (lambda v: v["summaries"][0].update(source_hash="wrong"), "source_hash_mismatch"),
+        (lambda v: v["summaries"][0].update(source_hash="unexpected"), "invalid_node"),
         (lambda v: v["summaries"][0].update(summary_kind="bad_kind"), "invalid_summary_kind"),
         (lambda v: v["summaries"][0].update(source_refs=["question-1", "question-1"]), "duplicate_source_refs"),
         (lambda v: v["summaries"][0].update(source_refs=[]), "empty_source_refs"),

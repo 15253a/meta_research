@@ -48,8 +48,8 @@ class Fixture:
                 "rg_goal_work_intents": "intent_ref,revision_ref,work_ref,decision_kind,decision_hash,created_at",
                 "rg_quest_goal_revisions": "revision_ref,quest_ref,sequence,decision_hash",
                 "hc_soft_constraints": "constraint_ref,scope_ref,revision,guidance_json,guidance_hash,status,created_at",
-                "hc_work_material_submissions": "submission_ref,receiver_json,anchor_kind,anchor_ref,state,created_at",
-                "hc_work_material_references": "reference_ref,submission_ref,ordinal",
+                "hc_work_material_submissions": "submission_ref,command_json,receiver_json,anchor_kind,anchor_ref,state,created_at",
+                "hc_work_material_references": "reference_ref,submission_ref,ordinal,selection_json,visible_to_agents",
                 "hc_quest_completion_contexts": "context_ref,quest_ref,source_json,decision,decided_at",
                 "durable_feed": "revision,event_type,payload_json",
                 **{
