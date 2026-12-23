@@ -15,7 +15,7 @@ from meta_research.accepted_materials import selected_material_path
 class WritingMaterial(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version_ref: str = Field(min_length=1, max_length=128)
-    content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    content_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     role: Literal["source", "draft", "feedback", "document_template", "presentation_template", "dependency"]
 
 
@@ -90,7 +90,9 @@ def writing_message(request: WritingRequest, message: str, memory, *, science=No
     materials = []
     for selected in request.materials:
         asset = memory.query_asset_version(selected.version_ref)
-        if asset is None or asset.content_hash != selected.content_hash:
+        if asset is None or (
+            selected.content_hash is not None and asset.content_hash != selected.content_hash
+        ):
             raise OwnerConflict("writing_material_version_unavailable")
         memory.verify_asset_binding(asset_ref=asset.asset_ref,
             version_ref=asset.version_ref, content_hash=asset.content_hash,
@@ -99,9 +101,13 @@ def writing_message(request: WritingRequest, message: str, memory, *, science=No
             raise OwnerConflict("writing_workspace_unavailable")
         path = _selected_material_path(memory, asset, workspace_root,
             input_key or canonical_hash({"task": request.model_dump(), "message": message}))
-        materials.append({**selected.model_dump(), "asset_ref": asset.asset_ref,
-            "media_type": asset.media_type, "manifest_hash": asset.manifest_hash,
-            "path": str(path), "source_receipt": asset.receipt.as_public_dict()})
+        materials.append({
+            "version_ref": asset.version_ref,
+            "role": selected.role,
+            "asset_ref": asset.asset_ref,
+            "media_type": asset.media_type,
+            "path": str(path),
+        })
     task = request.model_dump()
     task["model"] = request.model.model_dump(exclude_none=True)
     task["materials"] = materials
@@ -110,8 +116,8 @@ def writing_message(request: WritingRequest, message: str, memory, *, science=No
     return (message + "\n\n写作任务（普通助手会话）：\n"
         + json.dumps(task, ensure_ascii=False, sort_keys=True)
         + "\n使用共用 writing-report/SKILL.md 与 references/context-and-handoff.md。"
-          "手选材料 path 仅作只读输入副本，成稿与修改保存到 output_directory，保留 writing-inputs/ 原样。"
-          "以 scientific_context.basis_observed_at 作为开始基准，从全部获授权材料自主取材，交付到人为止，不向 Cycle 派工。"
+          "手选材料 path 仅作只读输入副本，成稿与长稿（聊天回复上限 12,000 字）保存到 output_directory（默认 deliverables/）并在聊天返回摘要与路径，保留 writing-inputs/ 原样。"
+          "以 scientific_context.basis_observed_at 作为开始基准，从 L1 全 Quest 问题/Cycle 目录、L2 预算内科学字段与 Target 指标及 L3 Reader（含 research_memory.research_notes.read）自主取材，交付到人为止，不向 Cycle 派工。"
           "model.kind 为 current 时由当前助手写作；为 configured_api 或 task_api 时调用 "
-          "assistant.content.generate（仅传 messages:[{role,content}]，失败如实报告，不改用当前模型代写），"
+          "assistant.content.generate（仅传 messages:[{role,content}]；系统不做自动缩减重试，遇 context_overflow 或 output_truncated 由助手自主拆段精简或续写；失败如实报告，不改用当前模型代写），"
           "返回文本仍须由助手核对、排版并交付文件。")

@@ -4785,33 +4785,52 @@ class SQLiteResearchMemory(AssetLifecycleOwnerMixin, HumanRequestOwnerMixin):
             target_ref=target_ref, upstream_commit_refs=upstream_commit_refs,
             input_version_refs=input_version_refs, offset=offset, version_ref=version_ref)
 
-    def query_question_research_notes(self, *, quest_ref: str, question_ref: str, offset: int = 0):
+    def query_question_research_notes(self, *, quest_ref: str, question_ref: str | None = None, offset: int = 0):
         if type(offset) is not int or offset < 0:
             raise OwnerConflict("research_note_page_invalid")
         with self._database.read() as connection:
-            rows = connection.execute(text(
-                "SELECT t.target_ref FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
-                "JOIN ae_stage_run_requests r ON r.request_ref=g.request_ref "
-                "WHERE g.quest_ref=:quest AND r.question_ref=:question AND EXISTS ("
-                "SELECT 1 FROM rm_target_root_completion_manifests m WHERE m.target_ref=t.target_ref) "
-                "ORDER BY t.accepted_at DESC, t.target_ref LIMIT 13 OFFSET :offset"),
-                {"quest": quest_ref, "question": question_ref, "offset": offset}).all()
+            if question_ref is None:
+                rows = connection.execute(text(
+                    "SELECT t.target_ref FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+                    "JOIN ae_stage_run_requests r ON r.request_ref=g.request_ref "
+                    "WHERE g.quest_ref=:quest AND EXISTS ("
+                    "SELECT 1 FROM rm_target_root_completion_manifests m WHERE m.target_ref=t.target_ref) "
+                    "ORDER BY t.accepted_at DESC, t.target_ref LIMIT 13 OFFSET :offset"),
+                    {"quest": quest_ref, "offset": offset}).all()
+            else:
+                rows = connection.execute(text(
+                    "SELECT t.target_ref FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+                    "JOIN ae_stage_run_requests r ON r.request_ref=g.request_ref "
+                    "WHERE g.quest_ref=:quest AND r.question_ref=:question AND EXISTS ("
+                    "SELECT 1 FROM rm_target_root_completion_manifests m WHERE m.target_ref=t.target_ref) "
+                    "ORDER BY t.accepted_at DESC, t.target_ref LIMIT 13 OFFSET :offset"),
+                    {"quest": quest_ref, "question": question_ref, "offset": offset}).all()
         return {"summary_only": True, "offset": offset, "limit": 12,
             "next_offset": offset + 12 if len(rows) > 12 else None,
             "items": [note for row in rows[:12]
                       for note in self.query_research_notes_for_target(row.target_ref)]}
 
-    def read_question_research_note(self, *, quest_ref: str, question_ref: str, version_ref: str):
+    def read_question_research_note(self, *, quest_ref: str, version_ref: str, question_ref: str | None = None):
         from meta_research.research_notes import query_target_research_notes, read_note_body
         with self._database.read() as connection:
-            rows = connection.execute(text(
-                "SELECT DISTINCT t.target_ref FROM rg_targets t "
-                "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
-                "JOIN ae_stage_run_requests r ON r.request_ref=g.request_ref "
-                "WHERE g.quest_ref=:quest AND r.question_ref=:question AND "
-                "EXISTS (SELECT 1 FROM rm_target_root_completion_manifests m, json_each(m.entries_json) e "
-                "WHERE m.target_ref=t.target_ref AND json_extract(e.value,'$.binding.version_ref')=:version)"),
-                {"quest": quest_ref, "question": question_ref, "version": version_ref}).all()
+            if question_ref is None:
+                rows = connection.execute(text(
+                    "SELECT DISTINCT t.target_ref FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+                    "JOIN ae_stage_run_requests r ON r.request_ref=g.request_ref "
+                    "WHERE g.quest_ref=:quest AND "
+                    "EXISTS (SELECT 1 FROM rm_target_root_completion_manifests m, json_each(m.entries_json) e "
+                    "WHERE m.target_ref=t.target_ref AND json_extract(e.value,'$.binding.version_ref')=:version)"),
+                    {"quest": quest_ref, "version": version_ref}).all()
+            else:
+                rows = connection.execute(text(
+                    "SELECT DISTINCT t.target_ref FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+                    "JOIN ae_stage_run_requests r ON r.request_ref=g.request_ref "
+                    "WHERE g.quest_ref=:quest AND r.question_ref=:question AND "
+                    "EXISTS (SELECT 1 FROM rm_target_root_completion_manifests m, json_each(m.entries_json) e "
+                    "WHERE m.target_ref=t.target_ref AND json_extract(e.value,'$.binding.version_ref')=:version)"),
+                    {"quest": quest_ref, "question": question_ref, "version": version_ref}).all()
         if len(rows) != 1:
             raise OwnerConflict("research_note_source_unbound")
         notes = query_target_research_notes(self._database, self, rows[0].target_ref, version_ref=version_ref)

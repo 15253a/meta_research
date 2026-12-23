@@ -1005,7 +1005,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
         for line in primary_prompt.splitlines() if line.startswith("Role skill source: ")))
     contract = (role_source.parent / "references" / "contract.md").read_text(encoding="utf-8")
     assert "Target" in contract and "TargetRun" in contract
-    assert "replan_required" in primary_prompt
+    assert "propose_targets" in primary_prompt and "close_bundle" in primary_prompt
     assert "Bundle" in contract
     assert contract not in primary_prompt
     assert "installed_experiment_provider_catalog=" not in primary_prompt
@@ -1045,7 +1045,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     assert "target_type" not in target_schema["properties"]
     assert "execution" not in target_schema["properties"]
     assert "semantic_inputs" not in target_schema["properties"]
-    assert "required_metrics" in contract
+    assert "evaluation_protocol" in contract
     assert dispatch.selected_target_refs == ("target:accepted-structure",)
     assert dispatch.native_session_ref == result.primary_session_ref
     assert dispatch_argv[-3:] == ["resume", "codex-bundle-primary:1", "-"]
@@ -1070,7 +1070,7 @@ def test_production_adapter_freezes_skill_without_requiring_child_choreography(
     )[1:-1] in batch_prompt
     assert request.inbox_checkpoint["checkpoint_hash"] not in batch_prompt
     assert "Target" in contract
-    assert "measurement_contract" in contract
+    assert "brief_reports" in contract and "escalation" in contract
     assert contract not in batch_prompt
     assert "installed_experiment_provider_catalog" not in batch_prompt
     assert batch_schema == primary_schema

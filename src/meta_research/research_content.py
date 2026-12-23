@@ -396,11 +396,13 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             page.pop("content_hash", None)
             page.pop("offset_unit", None)
             return {**page, "source_ref": source_ref}
-    if source_ref.startswith(("idea_content_", "plan_content_")):
+    if source_ref.startswith(("idea_content_", "plan_content_", "reasoning_content_")):
         table, method, field = (
             ("rm_idea_outcome_contents", "query_idea_outcome_content", "outcome")
             if source_ref.startswith("idea_content_")
             else ("rm_plan_documents", "query_plan_document", "plan_document")
+            if source_ref.startswith("plan_content_")
+            else ("rm_reasoning_contents", "query_reasoning_content", "scientific_outcome")
         )
         with memory._database.read_snapshot() as connection:
             row = connection.execute(
@@ -413,7 +415,7 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
             ).first()
         if row is None or row.quest_ref != quest_ref:
             raise OwnerConflict("content_source_unbound")
-        if version_ref is not None and version_ref != source_ref:
+        if version_ref is not None and version_ref not in {source_ref, row.payload_hash}:
             raise OwnerConflict("content_version_unbound")
         accepted = getattr(memory, method)(row.submission_ref)
         if accepted is None or accepted.content_ref != source_ref or accepted.payload_hash != row.payload_hash:
@@ -527,7 +529,20 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 {"ref": source_ref, "quest": quest_ref},
             ).first()
             if commit_row is None:
-                raise OwnerConflict("content_version_unbound")
+                stage_row = None
+                for table, _method, _field in _STAGE_CONTENT:
+                    stage_row = connection.execute(
+                        text(
+                            f"SELECT c.content_ref FROM {table} c "
+                            "JOIN ae_stage_run_requests r ON r.request_ref=c.request_ref "
+                            "WHERE c.content_ref=:ref AND r.quest_ref=:quest"
+                        ),
+                        {"ref": source_ref, "quest": quest_ref},
+                    ).first()
+                    if stage_row is not None:
+                        break
+                if stage_row is None:
+                    raise OwnerConflict("content_version_unbound")
     value = read_stage_content(memory, quest_ref=quest_ref, source_ref=source_ref, version_ref=version_ref,
         reader_source_quest_ref=reader_source_quest_ref)
     if value is not None:
@@ -553,9 +568,11 @@ def read_stage_content(memory, *, quest_ref, source_ref, version_ref, reader_sou
             row=connection.execute(text(f"SELECT c.submission_ref,c.payload_hash,r.quest_ref FROM {table} c "
                 "JOIN ae_stage_run_requests r ON r.request_ref=c.request_ref WHERE c.content_ref=:ref"),{"ref":source_ref}).first()
             if row is None:continue
-            if row.quest_ref!=quest_ref or row.payload_hash!=version_ref:raise OwnerConflict("content_version_unbound")
+            expected_hash = row.payload_hash if version_ref is None else version_ref
+            if row.quest_ref != quest_ref or row.payload_hash != expected_hash:
+                raise OwnerConflict("content_version_unbound")
             accepted=getattr(memory,method)(row.submission_ref)
-            if accepted is None or accepted.content_ref!=source_ref or accepted.payload_hash!=version_ref:
+            if accepted is None or accepted.content_ref!=source_ref or accepted.payload_hash!=expected_hash:
                 raise OwnerConflict("content_receipt_invalid")
             return getattr(accepted,field)
     return None
@@ -1985,6 +2002,7 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                 "分页列出当前 Quest 文献（entry_kind='papers' 默认 | 'snapshots'）。"
                 "papers 按 canonical paper_id 聚合单调 fulltext_status (obtained>abstract_only>missing)、question_count 与 judgment_count，主 reader 永指 research_graph.literature.read(paper_id)。"
                 "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词）。"
+                "注意：此处仅含已转正或入库文献；Target 刚交付尚未转正的 L1 候选请查 Target 结果卡，转正用 research_graph.candidates.promote。"
             ),
             input_schema={
                 "type": "object",

@@ -36,7 +36,7 @@ _EMPTY_SENTENCE = {
 }
 
 
-def _is_truly_empty_stage(node: dict) -> bool:
+def is_truly_empty_stage(node: dict) -> bool:
     if node.get("kind") != "stage":
         return False
     sources = node.get("sources") or []
@@ -55,9 +55,21 @@ def _is_truly_empty_stage(node: dict) -> bool:
         return False
     return not any(
         (s.get("binding") or {}).get("kind")
-        in {"artifact", "target", "result", "barrier", "goal_disposition", "public", "session"}
+        in {
+            "artifact",
+            "target",
+            "result",
+            "barrier",
+            "technical_blocker",
+            "goal_disposition",
+            "public",
+            "session",
+        }
         for s in sources
     )
+
+
+_is_truly_empty_stage = is_truly_empty_stage
 
 
 def _empty_stage_sources(node: dict) -> list[dict]:
@@ -328,16 +340,18 @@ class TimelineSummaryStore:
                                      (job['quest_ref'], node['node_key'])).fetchone()
                 if current is None or not current['active'] or node['source_revision'] < current['summary_source_revision']:
                     continue
-                # A useful first draft may finish while work progresses. Keep its
-                # exact provenance and leave it pending until the newer cut is summarized.
-                latest = current['source_hash'] == result['source_hash'] and current['source_revision'] == node['source_revision']
+                # Bind and verify the summary baseline behind the door; models never echo 64-hex hashes.
+                bound_hash = node['source_hash']
+                if 'source_hash' in result and result['source_hash'] != bound_hash:
+                    raise ValueError('timeline_summary_settlement_invalid')
+                latest = current['source_hash'] == bound_hash and current['source_revision'] == node['source_revision']
                 refs = set(result['source_refs'])
                 sources = [{key: source[key] for key in ('ref', 'label') if key in source}
                            for source in node['sources'] if source['ref'] in refs]
                 db.execute("""UPDATE nodes SET summary=?,summary_kind=?,milestone=?,summary_source_hash=?,summary_source_revision=?,
                     summary_sources_json=?,updated_at=?,status=?,retry_at=0,failures=0
                     WHERE quest_ref=? AND node_key=?""",
-                    (result['summary'], result.get('summary_kind', 'process'), bool(result.get('milestone', False)), result['source_hash'], node['source_revision'], _json(sources), now,
+                    (result['summary'], result.get('summary_kind', 'process'), bool(result.get('milestone', False)), bound_hash, node['source_revision'], _json(sources), now,
                      'ready' if latest else 'pending', job['quest_ref'], node['node_key']))
             quest = db.execute('SELECT * FROM quests WHERE quest_ref=?', (job['quest_ref'],)).fetchone()
             observation = job['observed_at']

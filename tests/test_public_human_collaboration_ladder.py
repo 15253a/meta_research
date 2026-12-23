@@ -748,12 +748,8 @@ def test_companion_binds_an_exact_current_question_view_context_into_the_agent_t
         assert current_context["question"] == {
             "question_ref": question.question_ref,
             "quest_ref": question.quest_ref,
-            "parent_question_ref": None,
             "content_ref": question.content_ref,
-            "content_hash": question.content_hash,
             "schema_ref": question.schema_ref,
-            "question_receipt_ref": question.receipt.receipt_ref,
-            "content_receipt_ref": question.content_receipt.receipt_ref,
             "lifecycle_status": "active",
             "lifecycle_revision": lifecycle["revision"],
             "title": "A bounded question",

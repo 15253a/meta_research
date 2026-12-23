@@ -991,7 +991,6 @@ class CodexCompanionAdapter(
                 + "\n\n"
                 + context_identity
                 + f"current_draft_revision={request.draft_revision}\n"
-                f"current_draft_hash={request.draft_hash}\n"
                 f"current_draft={_canonical_json(request.draft)}\n"
                 f"user_message={request.message}"
             )
@@ -1005,7 +1004,6 @@ class CodexCompanionAdapter(
                 + "\n\n"
                 + context_identity
                 + f"current_draft_revision={request.draft_revision}\n"
-                f"current_draft_hash={request.draft_hash}\n"
                 f"current_draft={_canonical_json(request.draft)}\n"
                 f"user_message={request.message}"
             )
@@ -1015,6 +1013,37 @@ class CodexCompanionAdapter(
             prompt += "\n\nCompanion role source: " + str(source.resolve())
             if request.native_session_ref is None:
                 prompt += "\n<!-- bundled resource: companion-work.md -->\n" + source.read_text(encoding="utf-8")
+                current_context = request.draft.get("current_context")
+                bound_quest_ref: str | None = None
+                current_question_ref: str | None = None
+                if isinstance(current_context, dict):
+                    raw_quest = current_context.get("quest_ref")
+                    if isinstance(raw_quest, str) and raw_quest.strip():
+                        bound_quest_ref = raw_quest.strip()
+                    raw_q = current_context.get("current_question")
+                    if isinstance(raw_q, dict) and isinstance(raw_q.get("question_ref"), str) and raw_q["question_ref"].strip():
+                        current_question_ref = raw_q["question_ref"].strip()
+                    elif isinstance(current_context.get("question"), dict) and isinstance(current_context["question"].get("question_ref"), str):
+                        current_question_ref = current_context["question"]["question_ref"].strip() or None
+                if bound_quest_ref is None and isinstance(request.root_runtime_scope, dict):
+                    raw_scope_quest = request.root_runtime_scope.get("quest_ref")
+                    if isinstance(raw_scope_quest, str) and raw_scope_quest.strip():
+                        bound_quest_ref = raw_scope_quest.strip()
+                if bound_quest_ref is not None:
+                    rg_overview = getattr(request, "rg_overview", None)
+                    if rg_overview is None:
+                        rg = getattr(self._workspaces, "_rg", None)
+                        if rg is not None:
+                            from meta_research.rg_overview import build_rg_overview
+
+                            rg_overview = build_rg_overview(
+                                rg,
+                                quest_ref=bound_quest_ref,
+                                current_question_ref=current_question_ref,
+                                role="companion",
+                            )
+                    if isinstance(rg_overview, dict):
+                        prompt += "\nrg_overview=" + _canonical_json(rg_overview)
         else:
             instructions = first_creation_instructions()
             if request.creation_context_kind == "manual_question_creation":
@@ -1207,7 +1236,50 @@ class CodexCompanionAdapter(
         if request.inputs is not None and request.literature_snapshot is not None:
             expected_keys.add("revision")
         if (
-            set(raw) != expected_keys
+            companion
+            and request.inputs is None
+            and isinstance(raw, dict)
+            and set(raw) == expected_keys
+            and isinstance(reply, str)
+            and len(reply.strip()) > INTENT_REPLY_MAX_LENGTH
+            and native_session_ref is not None
+        ):
+            repair_prompt = (
+                f"你的上一条聊天回复长度为 {len(reply.strip())} 字符，超过了 {INTENT_REPLY_MAX_LENGTH}（12,000）字符上限。"
+                "请勿直接在聊天回复中塞入整篇长稿：将完整长稿写入当前工作区的 deliverables/ 目录"
+                "（或写作任务指定的 output_directory），然后返回不超过 12,000 字符的简明中文摘要与已保存文件路径。"
+                "\ndrafting_response_schema=" + _canonical_json(reply_schema)
+            )
+            try:
+                raw, native_session_ref, _stdout = (
+                    self._invoke_optional_root_task_operation(
+                        operation_name="companion-turn-reply-repair",
+                        prompt=repair_prompt,
+                        schema=reply_schema,
+                        native_session_ref=native_session_ref,
+                        job_ref=(
+                            f"{request.job_ref}:reply-repair:1"
+                            if request.job_ref is not None
+                            else None
+                        ),
+                        workspace_binding=(
+                            self._creation_workspace(request)
+                            if getattr(request, "root_runtime_scope", None) is None
+                            else None
+                        ),
+                        root_runtime_scope=getattr(
+                            request, "root_runtime_scope", None
+                        ),
+                    )
+                )
+            except IdeaSkillUnavailable as error:
+                raise DraftingUnavailable(
+                    error.code, native_session_ref=error.native_session_ref
+                ) from error
+            reply = raw.get("reply") if isinstance(raw, dict) else None
+        if (
+            not isinstance(raw, dict)
+            or set(raw) != expected_keys
             or not isinstance(reply, str)
             or not reply.strip()
             or len(reply.strip()) > INTENT_REPLY_MAX_LENGTH

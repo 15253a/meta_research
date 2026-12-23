@@ -162,4 +162,4 @@ def test_large_protocol_valid_bundle_does_not_inline_execution_provenance():
     assert len(message) < 256 * 1024
     assert "provenance" not in message
     assert artifact["scientific_fields"]["metric_result_refs"] == ["metric"]
-    assert artifact["reader"]["arguments"] == {"source_ref": "bundle-commit", "version_ref": "a" * 64}
+    assert artifact["reader"]["arguments"] == {"source_ref": "bundle-commit"}

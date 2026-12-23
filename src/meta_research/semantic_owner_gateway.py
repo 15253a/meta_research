@@ -420,8 +420,8 @@ def _research_time_operation(advancement_engine, agent_runtime):
             "after a long call or a human reply. Seconds are Quest elapsed effective time, shared by parallel "
             "agents and cumulative across Cycles. Human pause and service downtime are excluded; HumanRequest "
             "waiting counts. Returns the planning budget, used, remaining/overrun, accuracy, observation time and budget "
-            "revision. Unlimited or unknown amounts are null, never a false zero. An observation is not a new "
-            "Budgets and Agent-planned stage times are advisory: reaching, exceeding or being unable to measure them "
+            "revision. Unlimited or unknown amounts are null, never a false zero. An observation is not a new budget change. "
+            "Budgets (Appetite soft estimates) and Agent-planned stage times are advisory: reaching, exceeding or being unable to measure them "
             "never blocks handoff, scheduling, acceptance or successor work and does not require an extension first. "
             "Record deviations and adjust work by research value within actual resource and permission boundaries. "
             "research_time_extension is optional planning collaboration."
@@ -505,7 +505,7 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             semantic_operation_id="research_graph.baselines.page", owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "在当前 Quest 发现可复用的 Baseline 方法版本（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision；可选 key 按精确 method_key 过滤）。"
+                "在当前 Quest 发现可复用的 Baseline 方法版本（Baseline 指任意科研形态的可复用演进锚点，不限于 ML 模型，涵盖清洗/仿真/文献/推导流程，与派单轴 Target 在 Run/Evaluation 处正交；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision；可选 key 按精确 method_key 过滤）。"
                 "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语/标识符加 \"...\"，仅搜已接纳 accepted 记录，超 32 词取前 32 词），"
                 "跨 7 层匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明、源码 implementation_asset 及 Artifact/target_commit 描述。"
                 "返回 matched_hits（Top 3）、matched_hit_count 与 matched_sections[]；reader 统一采用 {\"operation_id\", \"arguments\"}。"
@@ -533,7 +533,7 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             semantic_operation_id="research_graph.baselines.read", owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "读取当前 Quest 内一个精确 Baseline 方法版本，并用单轴 section（默认 variants；可选 variants/runs/evaluations/attempts/metrics/artifacts）与可选子过滤展开已接纳实体（offset/limit 默认 20、上限 25，next_offset == null 判到底）。"
+                "读取当前 Quest 内一个精确 Baseline 演进锚点（不限于 ML 模型，与派单轴 Target 正交），并用单轴 section（默认 variants；可选 variants/runs/evaluations/attempts/metrics/artifacts）与可选子过滤展开已接纳实体（offset/limit 默认 20、上限 25，next_offset == null 判到底）。"
                 "section='artifacts' 时，不传子过滤含 target_commit 级综合分析，传 Run/Eval 子过滤仅返该粒度直接产物。"
                 "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，仅搜已接纳记录，超 32 词取前 32 词）。"
                 "不存在或跨 Quest 的 baseline_ref／子过滤返回 {status:'not_found', result:null}；遇到 version_stale 请省略 query_revision 从 offset=0 重查。"
@@ -953,7 +953,7 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             "登记当前 Quest 可复用的单层不可变 Dataset 快照（被作用物：被剥离并固化的静态观测集合；"
             "运行/仿真/接入/物理环境请改用 environments.register）。"
             "统一传 selections: [{version_ref, path?}]（必填 1..256 项，path=null 或省略表示整个资产），"
-            "系统门后自动恢复 RM 权威绑定，无需手抄 asset_binding 或 64 位哈希。"
+            "系统门后自动恢复 RM 权威绑定，无需手抄底层资产绑定或 64 位哈希。"
             "source 可选；纯同类型多父血缘传 source_dataset_refs（0..64 个唯一 dataset_* 短号，"
             "按集合内容寻址去重使顺序无关）与可选 processing 说明加工过程；跨类型关系通过 Target/Reference/source 表达。"
             "相同内容自动复用，不同内容形成新 dataset_ref，旧引用不漂移。"
@@ -986,6 +986,7 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
                 "分页发现当前 Quest 登记或使用的单层 Dataset 快照（被作用物；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。"
                 "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词；可与 question_ref 组合筛选）。"
                 "卡片仅含拓扑 3 计数 {source_count, derived_count, reference_count}，主 reader 始终指向 research_graph.datasets.read(section='selections')。"
+                "注意：此处仅含已转正的正式 RG 快照；Target 刚交付尚未转正的 D1 候选请查 Target 结果卡，转正用 research_graph.candidates.promote。"
             ),
             input_schema={"type": "object", "properties": {"source_quest_ref": _string(max_length=256),
                 "query": {"type": "string", "maxLength": 1024, "description": "词法关键词检索（非语义向量）；建议 2-5 核心词支持中英混杂；精确短语/标识符加 \"...\"；仅搜已接纳记录；超 32 词取前 32 词。"}, "semantic_key": _string(max_length=1024),

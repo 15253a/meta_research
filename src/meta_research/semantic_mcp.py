@@ -268,6 +268,7 @@ class SemanticOperation:
     unavailable_reason: Callable[[SemanticCallContext], str | None] | None = None
     return_description: str = ""
     error_descriptions: dict[str, str] = field(default_factory=dict)
+    external_billable: bool = False
 
     def tool(self) -> dict[str, object]:
         return {
@@ -1980,6 +1981,10 @@ _SAFE_LEGACY_MCP_DETAIL_KEYS = frozenset({
     "status",
     "next_retry_at",
     "reasons",
+    "http_status",
+    "outcome",
+    "call_ref",
+    "protocol",
 })
 
 
@@ -2063,6 +2068,7 @@ def _core_tool_error(
         operation_ref=operation_ref,
         effect_id=effect_id,
         correlation_ref=(context.correlation_ref() if context is not None else None),
+        external_billable=bool(operation.external_billable if operation is not None else False),
         reconcile_reader=reconcile_reader,
         scope_refs=scope_refs,
         native_type=native_type,
@@ -2117,6 +2123,7 @@ def _contract_tool_error(
         operation_ref=operation_ref,
         effect_id=effect_id,
         correlation_ref=(context.correlation_ref() if context is not None else None),
+        external_billable=bool(operation.external_billable if operation is not None else False),
         reconcile_reader=reconcile_reader,
     )
     _audit_best_effort(

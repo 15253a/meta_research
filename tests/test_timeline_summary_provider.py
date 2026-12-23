@@ -30,7 +30,8 @@ QUESTION = {"details": "长材料" * 1800, "limit": "尚未验证外部队列"}
 
 def node(key, kind, refs):
     binding = {"judgment": {"kind": "artifact", "stage": "reasoning", "cycle_ref": "cycle-1",
-                            "disposition": "completed", "commit_ref": "reasoning-commit", "outcome_ref": "judgment"},
+                            "disposition": "completed", "commit_ref": "reasoning-commit", "outcome_ref": "judgment",
+                            "is_latest_epoch": True},
                 STAGE: {"kind": "stage", "stage": "reasoning", "cycle_ref": "cycle-1",
                         "artifacts": ["judgment"], "current": None}}
     return {
@@ -61,7 +62,6 @@ def output():
         "summaries": [
             {
                 "node_key": Q,
-                "source_hash": "a" * 64,
                 "summary": "核查脑电分类能否跨被试泛化，外部队列仍未验证。",
                 "summary_kind": "process",
                 "milestone": False,
@@ -69,7 +69,6 @@ def output():
             },
             {
                 "node_key": STAGE,
-                "source_hash": "b" * 64,
                 "summary": "现有队列的分类结果不支持跨被试泛化，外部队列仍待验证。",
                 "summary_kind": "accepted_conclusion",
                 "milestone": False,
@@ -232,8 +231,7 @@ class CorrectingRunner(RecorderRunner):
     def __call__(self, argv, prompt, timeout, environment):
         request = json.loads(prompt.rsplit("\n", 1)[1])
         templates = {row["node_key"]: row for row in output()["summaries"]}
-        self.value = {"summaries": [
-            dict(templates[n["node_key"]], source_hash=n["source_hash"]) for n in request["nodes"]]}
+        self.value = {"summaries": [dict(templates[n["node_key"]]) for n in request["nodes"]]}
         if not self.calls:
             self.value["summaries"][0]["source_refs"] = ["judgment"]
         self.reads = []
@@ -315,13 +313,14 @@ def test_new_and_existing_recorder_receive_shared_principles_with_read_only_role
         assert "cycle_focus" in role and "cycle_position" in role
         assert "每个 Cycle 节点的 `summary` 都必须以本轮重点开头" in role
         assert "可读性必须高，说人话" in role
-        assert "每个 Cycle 的第一句先说明当前 cycle_focus" in prompt
-        assert "非专业读者一遍读懂" in prompt
         assert RESEARCH_SYSTEM_PROMPT not in prompt  # Turn data remains the source delta.
         assert configs["agents"]["enabled"] is False
         assert set(configs["mcp_servers"]) == {"meta_research"}
+    assert "每个 Cycle 的第一句先说明当前 cycle_focus" in runner.calls[0][1]
+    assert "非专业读者一遍读懂" in runner.calls[0][1]
     assert runner.calls[1][0][-3:] == ["resume", native, "-"]
     assert "当前记录员说明" in runner.calls[1][1]
+    assert "每个 Cycle 的第一句先说明当前 cycle_focus" not in runner.calls[1][1]
 
 
 @pytest.mark.parametrize("language,limit,explanation", [
@@ -684,7 +683,7 @@ def test_recorder_sources_read_chinese_utf8_bytes_cross_page_never_splits_multib
             )
             assert status == 200
             page = response["result"]["structuredContent"]
-            assert page["offset_unit"] == "utf8_bytes"
+            assert "offset_unit" not in page and "source_hash" not in page
             assert page["offset"] == offset
             assert len(page["text"].encode("utf-8")) <= 257
             chunks.append(page["text"])
@@ -703,7 +702,7 @@ def test_recorder_normalizes_harmless_newlines_and_reports_specific_validation_c
     assert rows[0]["summary"] == "第一句结论。 第二句补充。 第三句边界。"
 
     cases = [
-        (lambda v: v["summaries"][0].update(source_hash="wrong"), "source_hash_mismatch"),
+        (lambda v: v["summaries"][0].update(source_hash="wrong"), "invalid_node"),
         (lambda v: v["summaries"][0].update(summary_kind="bad_kind"), "invalid_summary_kind"),
         (lambda v: v["summaries"][0].update(source_refs=["question-1", "question-1"]), "duplicate_source_refs"),
         (lambda v: v["summaries"][0].update(source_refs=[]), "empty_source_refs"),

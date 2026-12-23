@@ -123,6 +123,23 @@ def _strip_internal(nodes: list[dict]) -> list[dict]:
     return nodes
 
 
+def _strip_non_recorder_readers(value):
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if (
+                isinstance(v, dict)
+                and isinstance(v.get("operation_id"), str)
+                and v["operation_id"] != "recorder_sources.read"
+            ):
+                continue
+            out[k] = _strip_non_recorder_readers(v)
+        return out
+    if isinstance(value, list):
+        return [_strip_non_recorder_readers(item) for item in value]
+    return value
+
+
 class TimelineSummarySourceReader:
     def __init__(self, runtime, *, health_provider=None):
         self.runtime = runtime
@@ -430,43 +447,304 @@ class TimelineSummarySourceReader:
             else None
         )
 
-        def _compact_metric_row(row: dict, *, max_metrics: int = 12) -> dict:
-            raw_metrics = row.get("metrics") if isinstance(row.get("metrics"), list) else []
-            shown_metrics = raw_metrics[:max_metrics]
-            compact_row: dict = {
-                "run_key": row.get("run_key"),
-                "method_label": row.get("method_label"),
-                "attempt_key": row.get("attempt_key"),
-                "metrics": shown_metrics,
-                "summary": row.get("summary"),
-                "verdict": row.get("verdict"),
-            }
-            if len(raw_metrics) > len(shown_metrics):
-                compact_row["metrics_truncated_count"] = len(raw_metrics) - len(shown_metrics)
-            return {k: v for k, v in compact_row.items() if v is not None and v != []}
+        from meta_research.target_outcome_card import project_target_outcome_card
 
-        def _compact_target(t: dict, *, max_rows: int = 8, max_metrics: int = 12) -> dict:
-            raw_rows = t.get("metrics_rows") if isinstance(t.get("metrics_rows"), list) else []
-            shown_rows = [_compact_metric_row(r, max_metrics=max_metrics) for r in raw_rows[:max_rows] if isinstance(r, dict)]
-            excerpt = t.get("research_note_excerpt")
-            if isinstance(excerpt, str) and len(excerpt) > 480:
-                excerpt = excerpt[:479].rstrip() + "…"
-            card: dict = {
-                "target_key": t.get("target_key"),
-                "status": t.get("status"),
-                "metrics_rows": shown_rows,
-                "metrics_rows_total": t.get("metrics_rows_total", len(raw_rows)),
-                "research_note_excerpt": excerpt,
-                "notes": t.get("notes"),
-                "summary": t.get("summary"),
-            }
-            if len(raw_rows) > len(shown_rows) or t.get("metrics_rows_truncated"):
-                card["metrics_rows_truncated"] = True
-            if t.get("blocker"):
-                card["blocker"] = t["blocker"]
-            if active_revision and active_revision.get("target_ref") == t.get("target_ref"):
-                card["submission_revision"] = active_revision
-            return {k: v for k, v in card.items() if v is not None and v != []}
+        # Batch-project canonical #04a TargetOutcomeCards (all 4+2 states) + BundleReports + Reasoning 6-field
+        # within a single read snapshot.
+        batch_sources_by_node_key: dict[str, set[str]] = {}
+        frozen_targets_by_ref: dict[str, dict] = {}
+        for node in nodes:
+            nkey = node.get("node_key")
+            raw_sources = node.get("sources") if isinstance(node.get("sources"), list) else []
+            if isinstance(nkey, str) and nkey:
+                batch_sources_by_node_key[nkey] = {
+                    str(s["ref"])
+                    for s in raw_sources
+                    if isinstance(s, dict)
+                    and isinstance(s.get("ref"), str)
+                    and s.get("binding", {}).get("kind") != "gap"
+                }
+            if node.get("kind") == "target" and isinstance(node.get("target_ref"), str) and node["target_ref"]:
+                t_ref_f = str(node["target_ref"])
+                f_info: dict = {
+                    "node_key": nkey,
+                    "commit_ref": None,
+                    "handoff_manifest_ref": None,
+                    "intent_ref": None,
+                    "decision_kind": None,
+                    "has_session": False,
+                }
+                for s in raw_sources:
+                    if not isinstance(s, dict) or not isinstance(s.get("binding"), dict):
+                        continue
+                    b = s["binding"]
+                    bkind = b.get("kind")
+                    if bkind == "result" and isinstance(s.get("ref"), str):
+                        f_info["commit_ref"] = str(s["ref"])
+                    elif bkind in {"barrier", "technical_blocker", "goal_disposition"}:
+                        if isinstance(b.get("handoff_manifest_ref"), str) and b["handoff_manifest_ref"]:
+                            f_info["handoff_manifest_ref"] = str(b["handoff_manifest_ref"])
+                        elif isinstance(b.get("intent_ref"), str) and b["intent_ref"]:
+                            f_info["intent_ref"] = str(b["intent_ref"])
+                            f_info["decision_kind"] = b.get("decision_kind")
+                    elif bkind == "session":
+                        f_info["has_session"] = True
+                frozen_targets_by_ref[t_ref_f] = f_info
+
+        def _rewrite_card_for_recorder(
+            card: dict,
+            *,
+            preferred_node_key: str | None,
+            commit_ref: str | None = None,
+            handoff_manifest_ref: str | None = None,
+        ) -> dict:
+            out_card = dict(card)
+            t_ref_c = str(out_card.get("target_ref") or "")
+            candidate_nodes: list[str] = []
+            if preferred_node_key and preferred_node_key in batch_sources_by_node_key:
+                candidate_nodes.append(preferred_node_key)
+            f_entry = frozen_targets_by_ref.get(t_ref_c)
+            if f_entry and isinstance(f_entry.get("node_key"), str) and f_entry["node_key"] not in candidate_nodes:
+                if f_entry["node_key"] in batch_sources_by_node_key:
+                    candidate_nodes.append(f_entry["node_key"])
+
+            def _resolve_reader(source_candidates: tuple[str | None, ...]) -> dict | None:
+                for nk in candidate_nodes:
+                    allowed = batch_sources_by_node_key.get(nk, set())
+                    for sref in source_candidates:
+                        if isinstance(sref, str) and sref and sref in allowed:
+                            return {
+                                "operation_id": "recorder_sources.read",
+                                "arguments": {"node_key": nk, "source_ref": sref},
+                            }
+                return None
+
+            detail_r = _resolve_reader((commit_ref, handoff_manifest_ref, t_ref_c))
+            if detail_r is not None:
+                out_card["detail_reader"] = detail_r
+            else:
+                out_card.pop("detail_reader", None)
+
+            if isinstance(out_card.get("barrier"), dict):
+                barrier_copy = dict(out_card["barrier"])
+                ho_r = _resolve_reader((handoff_manifest_ref,))
+                if ho_r is not None:
+                    barrier_copy["handoff_reader"] = ho_r
+                else:
+                    barrier_copy.pop("handoff_reader", None)
+                out_card["barrier"] = barrier_copy
+            return _strip_non_recorder_readers(out_card)
+
+        target_cards_by_cycle: dict[str, list[dict]] = defaultdict(list)
+        target_cards_by_ref: dict[str, dict] = {}
+        target_meta_by_ref: dict[str, tuple[str | None, str | None]] = {}
+        bundle_reports_by_cycle: dict[str, dict] = {}
+        try:
+            with self.database.read_snapshot() as conn:
+                existing_tables = {
+                    str(r[0])
+                    for r in conn.execute(
+                        text(
+                            "SELECT name FROM sqlite_master WHERE type='table' "
+                            "AND name IN ('rg_targets','rg_target_graphs','rg_target_commits','ae_cycles',"
+                            "'ar_target_handoff_manifests','ar_target_root_lifecycles','ar_target_launches',"
+                            "'rg_goal_work_intents','rg_quest_goal_revisions','ar_bundle_reports','ae_stage_run_requests')"
+                        )
+                    ).all()
+                }
+                if {"rg_targets", "rg_target_graphs", "ae_cycles"} <= existing_tables:
+                    t_rows = conn.execute(
+                        text(
+                            "SELECT t.target_ref, t.target_key, g.cycle_ref "
+                            "FROM rg_targets t "
+                            "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                            "JOIN ae_cycles c ON c.cycle_ref = g.cycle_ref "
+                            "WHERE g.quest_ref = :quest AND c.quest_ref = :quest "
+                            "ORDER BY c.created_at ASC, t.ordinal ASC, t.target_ref ASC"
+                        ),
+                        {"quest": quest_ref},
+                    ).mappings().all()
+                    commits_map: dict[str, str] = {}
+                    if "rg_target_commits" in existing_tables:
+                        for row in conn.execute(
+                            text(
+                                "SELECT tc.target_ref, tc.commit_ref FROM rg_target_commits tc "
+                                "JOIN rg_targets t ON t.target_ref = tc.target_ref "
+                                "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                                "WHERE g.quest_ref = :quest"
+                            ),
+                            {"quest": quest_ref},
+                        ).mappings().all():
+                            commits_map[str(row["target_ref"])] = str(row["commit_ref"])
+                    handoffs_map: dict[str, dict] = {}
+                    handoffs_by_manifest_ref: dict[str, dict] = {}
+                    if "ar_target_handoff_manifests" in existing_tables:
+                        for row in conn.execute(
+                            text(
+                                "SELECT hm.target_ref, hm.manifest_ref, hm.handoff_json "
+                                "FROM ar_target_handoff_manifests hm "
+                                "JOIN rg_targets t ON t.target_ref = hm.target_ref "
+                                "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                                "WHERE g.quest_ref = :quest "
+                                "ORDER BY hm.published_at ASC, hm.rowid ASC"
+                            ),
+                            {"quest": quest_ref},
+                        ).mappings().all():
+                            row_d = dict(row)
+                            handoffs_map[str(row["target_ref"])] = row_d
+                            handoffs_by_manifest_ref[str(row["manifest_ref"])] = row_d
+                    intents_map: dict[str, str] = {}
+                    if {"rg_goal_work_intents", "rg_quest_goal_revisions"} <= existing_tables:
+                        for row in conn.execute(
+                            text(
+                                "SELECT i.work_ref, i.decision_kind FROM rg_goal_work_intents i "
+                                "JOIN rg_quest_goal_revisions r ON r.revision_ref = i.revision_ref "
+                                "WHERE r.quest_ref = :quest AND i.decision_kind IN ('stop', 'do_not_start') "
+                                "ORDER BY i.created_at ASC, i.intent_ref ASC"
+                            ),
+                            {"quest": quest_ref},
+                        ).mappings().all():
+                            raw_wref = str(row["work_ref"])
+                            norm_tref = raw_wref[len("target:"):] if raw_wref.startswith("target:") else raw_wref
+                            intents_map[norm_tref] = str(row["decision_kind"])
+                    for tr in t_rows:
+                        t_ref = str(tr["target_ref"])
+                        c_ref = str(tr["cycle_ref"])
+                        frozen_info = frozen_targets_by_ref.get(t_ref)
+                        if frozen_info is not None:
+                            commit_ref = frozen_info["commit_ref"]
+                            hm_ref = frozen_info["handoff_manifest_ref"]
+                            ho = handoffs_by_manifest_ref.get(hm_ref) if hm_ref else None
+                            term_payload = None
+                            if ho is not None and commit_ref is None:
+                                try:
+                                    parsed_ho = json.loads(str(ho.get("handoff_json") or "{}"))
+                                    if isinstance(parsed_ho, dict) and isinstance(parsed_ho.get("terminal"), dict):
+                                        term_payload = parsed_ho["terminal"]
+                                except (TypeError, ValueError):
+                                    term_payload = None
+                            extra_kwargs: dict = {}
+                            use_graph = self.owners.research_graph
+                            if commit_ref is None and term_payload is None:
+                                if frozen_info["intent_ref"] and frozen_info["decision_kind"] == "do_not_start":
+                                    extra_kwargs.update(
+                                        status="cancelled",
+                                        barrier_kind="goal_cancelled",
+                                        barrier_origin="system",
+                                    )
+                                else:
+                                    # Frozen target node had no terminal source at scan cut:
+                                    # do NOT pull newer post-scan commits/handoffs from live DB!
+                                    extra_kwargs["status"] = "running" if frozen_info["has_session"] else "pending"
+                                    use_graph = None
+                        else:
+                            commit_ref = commits_map.get(t_ref)
+                            ho = handoffs_map.get(t_ref)
+                            term_payload = None
+                            hm_ref = None
+                            if ho is not None and commit_ref is None:
+                                hm_ref = str(ho["manifest_ref"])
+                                try:
+                                    parsed_ho = json.loads(str(ho.get("handoff_json") or "{}"))
+                                    if isinstance(parsed_ho, dict) and isinstance(parsed_ho.get("terminal"), dict):
+                                        term_payload = parsed_ho["terminal"]
+                                except (TypeError, ValueError):
+                                    term_payload = None
+                            extra_kwargs = {}
+                            use_graph = self.owners.research_graph
+                            if commit_ref is None and term_payload is None and intents_map.get(t_ref) == "do_not_start":
+                                extra_kwargs.update(
+                                    status="cancelled",
+                                    barrier_kind="goal_cancelled",
+                                    barrier_origin="system",
+                                )
+                        card = project_target_outcome_card(
+                            use_graph,
+                            target_ref=t_ref,
+                            profile="recorder",
+                            commit_ref=commit_ref,
+                            terminal=term_payload,
+                            label=str(tr["target_key"]),
+                            handoff_manifest_ref=hm_ref,
+                            connection=conn if use_graph is not None else None,
+                            **extra_kwargs,
+                        )
+                        if active_revision and active_revision.get("target_ref") == t_ref:
+                            card["submission_revision"] = active_revision
+                        target_meta_by_ref[t_ref] = (commit_ref, hm_ref)
+                        target_cards_by_cycle[c_ref].append(card)
+                        target_cards_by_ref[t_ref] = card
+                if {"ar_bundle_reports", "ae_stage_run_requests"} <= existing_tables:
+                    for br in conn.execute(
+                        text(
+                            "SELECT r.cycle_ref, p.report_ref, p.report_json "
+                            "FROM ar_bundle_reports p "
+                            "JOIN ae_stage_run_requests r ON r.request_ref = p.request_ref "
+                            "WHERE r.quest_ref = :quest "
+                            "ORDER BY r.epoch ASC, p.ordinal ASC, p.rowid ASC"
+                        ),
+                        {"quest": quest_ref},
+                    ).mappings().all():
+                        try:
+                            rdoc = json.loads(str(br["report_json"] or "{}"))
+                        except (TypeError, ValueError):
+                            rdoc = {}
+                        if isinstance(rdoc, dict):
+                            bundle_reports_by_cycle[str(br["cycle_ref"])] = {
+                                "bundle_report_ref": str(br["report_ref"]),
+                                "formal_plan_ref": rdoc.get("formal_plan_ref"),
+                                "brief_reports": rdoc.get("brief_reports") or [],
+                                "notes": rdoc.get("notes"),
+                                "escalation": rdoc.get("escalation"),
+                            }
+        except Exception:
+            pass
+
+        def _extract_bundle_facts(cycle_dict: dict, cycle_ref_key: str) -> dict | None:
+            stages = cycle_dict.get("stages") if isinstance(cycle_dict.get("stages"), dict) else {}
+            b_arts = stages.get("bundle") if isinstance(stages.get("bundle"), list) else []
+            for art in reversed(b_arts):
+                if isinstance(art, dict) and art.get("status") in {"accepted", "report_accepted"} and isinstance(art.get("content"), dict):
+                    c = art["content"]
+                    return {
+                        "formal_plan_ref": c.get("formal_plan_ref"),
+                        "brief_reports": c.get("brief_reports") or [],
+                        "notes": c.get("notes"),
+                        "escalation": c.get("escalation"),
+                    }
+            return bundle_reports_by_cycle.get(cycle_ref_key)
+
+        def _extract_plan_facts(cycle_dict: dict) -> dict | None:
+            stages = cycle_dict.get("stages") if isinstance(cycle_dict.get("stages"), dict) else {}
+            p_arts = stages.get("plan") if isinstance(stages.get("plan"), list) else []
+            for art in reversed(p_arts):
+                if isinstance(art, dict) and art.get("status") == "accepted" and isinstance(art.get("content"), dict):
+                    c = art["content"]
+                    return {
+                        "rationale": c.get("rationale"),
+                        "obligations": c.get("obligations", [])[:8],
+                        "work_briefs": c.get("work_briefs", [])[:8],
+                        "bundle_disposition": c.get("bundle_disposition"),
+                        "no_new_work_required": bool(c.get("work_briefs") == [] or c.get("bundle_disposition") == "no_new_work_required"),
+                    }
+            return cycle_dict.get("plan")
+
+        def _extract_reasoning_facts(cycle_dict: dict) -> dict | None:
+            stages = cycle_dict.get("stages") if isinstance(cycle_dict.get("stages"), dict) else {}
+            r_arts = stages.get("reasoning") if isinstance(stages.get("reasoning"), list) else []
+            for art in reversed(r_arts):
+                if isinstance(art, dict) and art.get("status") == "accepted" and isinstance(art.get("content"), dict):
+                    c = art["content"]
+                    out_r = {
+                        k: c.get(k)
+                        for k in ("essence", "key_findings", "cruxes", "big_picture", "reframing", "question_impacts")
+                        if k in c
+                    }
+                    if art.get("transition") is not None:
+                        out_r["transition"] = art["transition"]
+                    if out_r:
+                        return out_r
+            return cycle_dict.get("reasoning")
 
         quest_findings = overview.get("findings", {}).get("quest") or []
         facts_by_key: dict[str, dict] = {}
@@ -484,9 +762,13 @@ class TimelineSummarySourceReader:
                 q_cycles = [c for c in overview.get("cycles", []) if c.get("question_ref") == q_ref]
                 q_findings = [
                     {
-                        "cycle_ordinal": f.get("cycle_ordinal"),
-                        "disposition": f.get("disposition"),
-                        "text": f.get("text"),
+                        k: v
+                        for k, v in {
+                            "cycle_ordinal": f.get("cycle_ordinal"),
+                            "text_field": f.get("text_field"),
+                            "text": f.get("text"),
+                        }.items()
+                        if v is not None
                     }
                     for f in quest_findings
                     if isinstance(f, dict) and f.get("question_ref") == q_ref
@@ -496,25 +778,39 @@ class TimelineSummarySourceReader:
                     "latest_findings": q_findings,
                 }
             elif kind == "cycle" and cycle is not None:
+                c_targets = [
+                    _rewrite_card_for_recorder(
+                        c,
+                        preferred_node_key=key,
+                        commit_ref=target_meta_by_ref.get(str(c.get("target_ref") or ""), (None, None))[0],
+                        handoff_manifest_ref=target_meta_by_ref.get(str(c.get("target_ref") or ""), (None, None))[1],
+                    )
+                    for c in target_cards_by_cycle.get(cycle_ref, [])
+                ]
+                idea_info = cycle.get("idea") if isinstance(cycle.get("idea"), dict) else {}
+                plan_facts = _extract_plan_facts(cycle)
+                bundle_facts = _extract_bundle_facts(cycle, cycle_ref)
+                reasoning_facts = _extract_reasoning_facts(cycle)
                 entry: dict = {
                     "ordinal": cycle.get("ordinal"),
-                    "idea_candidates": [
-                        {"title": c.get("title"), "summary": c.get("summary")}
-                        for c in (cycle.get("idea") or {}).get("candidates", [])[:6]
-                    ],
-                    "plan_experiments": [
-                        {
-                            "key": b.get("key"),
-                            "title": b.get("title"),
-                            "metric_keys": b.get("metric_keys", []),
-                        }
-                        for b in (cycle.get("plan") or {}).get("work_briefs", [])[:6]
-                    ],
-                    "targets": [_compact_target(t) for t in cycle.get("targets", [])[:6]],
-                    "reasoning": cycle.get("reasoning"),
+                    "idea": {
+                        "kind": idea_info.get("kind"),
+                        "no_viable": idea_info.get("no_viable"),
+                        "recommendation": idea_info.get("recommendation"),
+                        "candidates": [
+                            {"title": c.get("title"), "summary": c.get("summary")}
+                            for c in (idea_info.get("candidates") or [])[:6]
+                            if isinstance(c, dict)
+                        ],
+                    },
+                    "plan": plan_facts,
+                    "targets": c_targets[:6],
+                    "reasoning": reasoning_facts,
                 }
-                if len(cycle.get("targets", [])) > 6:
-                    entry["targets_total"] = len(cycle.get("targets", []))
+                if bundle_facts is not None:
+                    entry["bundle"] = bundle_facts
+                if len(c_targets) > 6:
+                    entry["targets_total"] = len(c_targets)
                     entry["targets_truncated"] = True
                 if is_fg_cycle and runtime_blocker:
                     entry["active_blocker"] = runtime_blocker
@@ -525,26 +821,52 @@ class TimelineSummarySourceReader:
                 if stage == "idea":
                     entry["idea"] = cycle.get("idea")
                 elif stage == "plan":
-                    entry["plan"] = cycle.get("plan")
+                    entry["plan"] = _extract_plan_facts(cycle)
                 elif stage == "bundle":
-                    all_targets = cycle.get("targets", [])
-                    entry["targets"] = [_compact_target(t) for t in all_targets[:8]]
+                    all_targets = [
+                        _rewrite_card_for_recorder(
+                            c,
+                            preferred_node_key=key,
+                            commit_ref=target_meta_by_ref.get(str(c.get("target_ref") or ""), (None, None))[0],
+                            handoff_manifest_ref=target_meta_by_ref.get(str(c.get("target_ref") or ""), (None, None))[1],
+                        )
+                        for c in target_cards_by_cycle.get(cycle_ref, [])
+                    ]
+                    entry["targets"] = all_targets[:8]
                     if len(all_targets) > 8:
                         entry["targets_total"] = len(all_targets)
                         entry["targets_truncated"] = True
-                    entry["plan_experiments"] = (cycle.get("plan") or {}).get("work_briefs", [])[:6]
+                    plan_facts = _extract_plan_facts(cycle)
+                    if isinstance(plan_facts, dict):
+                        entry["work_briefs"] = (plan_facts.get("work_briefs") or [])[:6]
+                    bundle_facts = _extract_bundle_facts(cycle, cycle_ref)
+                    if bundle_facts is not None:
+                        entry["bundle"] = bundle_facts
                 elif stage == "reasoning":
-                    entry["reasoning"] = cycle.get("reasoning")
-                    entry["targets"] = [_compact_target(t) for t in cycle.get("targets", [])[:6]]
+                    entry["reasoning"] = _extract_reasoning_facts(cycle)
+                    entry["targets"] = [
+                        _rewrite_card_for_recorder(
+                            c,
+                            preferred_node_key=key,
+                            commit_ref=target_meta_by_ref.get(str(c.get("target_ref") or ""), (None, None))[0],
+                            handoff_manifest_ref=target_meta_by_ref.get(str(c.get("target_ref") or ""), (None, None))[1],
+                        )
+                        for c in target_cards_by_cycle.get(cycle_ref, [])[:6]
+                    ]
                 if is_fg_cycle and runtime_blocker and str(fg.get("stage") or "").lower() == stage:
                     entry["active_blocker"] = runtime_blocker
                 if entry:
                     facts_by_key[key] = entry
             elif kind == "target" and cycle is not None:
                 t_ref = node.get("target_ref")
-                matched = next((t for t in cycle.get("targets", []) if t.get("target_ref") == t_ref), None)
+                matched = target_cards_by_ref.get(t_ref) if isinstance(t_ref, str) else None
                 if matched is not None:
-                    tfacts = _compact_target(matched)
+                    tfacts = _rewrite_card_for_recorder(
+                        matched,
+                        preferred_node_key=key,
+                        commit_ref=target_meta_by_ref.get(str(t_ref), (None, None))[0],
+                        handoff_manifest_ref=target_meta_by_ref.get(str(t_ref), (None, None))[1],
+                    )
                     if is_fg_cycle and runtime_blocker and (
                         any(
                             b.get("target_ref") == t_ref or b.get("scope_kind") == "resource"
@@ -682,7 +1004,7 @@ class TimelineSummarySourceReader:
                 return self.owners.research_memory.read_question_content(source_ref, b["hash"])
             if kind == "artifact":
                 return self._read_artifact(quest_ref, b, db)
-            if kind in {"target", "result", "barrier", "goal_disposition"}:
+            if kind in {"target", "result", "barrier", "technical_blocker", "goal_disposition"}:
                 return self._read_target(quest_ref, source_ref, b)
             if kind == "goal_revision":
                 row = db.execute(
@@ -699,6 +1021,9 @@ class TimelineSummarySourceReader:
                     "cause": json.loads(row.cause_json),
                 }
             if kind == "human_guidance":
+                from pathlib import Path
+                from meta_research.work_materials import scope_material_alias_map
+
                 row = db.execute(
                     text("SELECT guidance_json, guidance_hash, revision, status FROM hc_soft_constraints "
                          "WHERE constraint_ref=:ref"),
@@ -711,13 +1036,26 @@ class TimelineSummarySourceReader:
                     text("SELECT r.reference_ref, r.selection_json FROM hc_work_material_references r "
                          "JOIN hc_work_material_submissions s USING (submission_ref) "
                          "WHERE s.anchor_kind='guidance' AND s.anchor_ref=:ref AND s.state='ready' "
+                         "AND r.visible_to_agents = 1 "
                          "ORDER BY s.created_at, r.ordinal"),
                     {"ref": b["constraint_ref"]},
                 ).all()
+                alias_map = scope_material_alias_map(db, quest_ref=quest_ref) if mat_rows else {}
                 materials = []
                 for mr in mat_rows:
-                    sel = json.loads(mr.selection_json)
-                    materials.append({"reference_ref": mr.reference_ref, "kind": sel.get("kind"), "path": sel.get("absolute_path")})
+                    alias = alias_map.get(mr.reference_ref)
+                    if alias is None:
+                        continue
+                    sel = json.loads(mr.selection_json) if mr.selection_json else {}
+                    raw_path = sel.get("absolute_path") if isinstance(sel, dict) else None
+                    entry_mat = {
+                        "material_key": alias,
+                        "reference_ref": alias,
+                        "kind": sel.get("kind") if isinstance(sel, dict) else None,
+                    }
+                    if isinstance(raw_path, str) and raw_path:
+                        entry_mat["name"] = Path(raw_path).name
+                    materials.append(entry_mat)
                 return {
                     "constraint_ref": b["constraint_ref"],
                     "revision": row.revision,
@@ -788,11 +1126,14 @@ class TimelineSummarySourceReader:
         return artifact
 
     def _read_target(self, quest, source_ref, b):
+        from meta_research.target_outcome_card import project_target_outcome_card
+
         target = b["target_ref"]
         with self.database.read() as db:
             row = db.execute(
                 text(
-                    "SELECT t.spec_hash FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
+                    "SELECT t.spec_hash, g.plan_document_hash, g.graph_ref, g.request_ref "
+                    "FROM rg_targets t JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref "
                     "JOIN ae_cycles c ON c.cycle_ref=g.cycle_ref WHERE g.quest_ref=:quest AND c.quest_ref=:quest "
                     "AND c.question_ref=:question AND t.target_ref=:target"
                 ),
@@ -801,16 +1142,30 @@ class TimelineSummarySourceReader:
         if row is None or row.spec_hash != b["spec_hash"]:
             raise OwnerConflict("timeline_summary_target_binding_invalid")
         if b["kind"] == "target":
-            context = self.runtime.target_run_authorities.research_graph.query_target_research_context(
-                target_ref=target
+            row_ok = (row.plan_document_hash, row.graph_ref, row.request_ref) == (
+                b["plan_hash"],
+                b["graph_ref"],
+                b["request_ref"],
             )
-            if (
-                context["target_ref"],
-                context["question_ref"],
-                context["plan_document_hash"],
-                context["graph_ref"],
-                context["stage_request_ref"],
-            ) != (target, b["question_ref"], b["plan_hash"], b["graph_ref"], b["request_ref"]):
+            context = (
+                self.runtime.target_run_authorities.research_graph.query_target_research_context(
+                    target_ref=target
+                )
+                if row_ok
+                else {}
+            )
+            ctx_ok = (
+                row_ok
+                and (
+                    context.get("target_ref"),
+                    context.get("question_ref"),
+                    context.get("graph_ref"),
+                    context.get("stage_request_ref"),
+                )
+                == (target, b["question_ref"], b["graph_ref"], b["request_ref"])
+                and ("plan_document_hash" not in context or context["plan_document_hash"] == b["plan_hash"])
+            )
+            if not ctx_ok:
                 raise OwnerConflict("timeline_summary_target_context_binding_invalid")
             return {
                 k: context[k]
@@ -824,8 +1179,9 @@ class TimelineSummarySourceReader:
                     "bundle_notes",
                     "selection_boundary",
                 )
+                if k in context
             }
-        if b["kind"] == "barrier":
+        if b["kind"] in {"barrier", "technical_blocker"}:
             with self.database.read() as db:
                 hm = db.execute(
                     text("SELECT handoff_json, handoff_hash FROM ar_target_handoff_manifests "
@@ -835,10 +1191,23 @@ class TimelineSummarySourceReader:
             if hm is None or hm.handoff_hash != b["handoff_hash"]:
                 raise OwnerConflict("timeline_summary_target_barrier_binding_invalid")
             handoff = json.loads(hm.handoff_json)
+            card = project_target_outcome_card(
+                self.owners.research_graph,
+                target_ref=target,
+                profile="recorder",
+                terminal=handoff.get("terminal"),
+                handoff_manifest_ref=b["handoff_manifest_ref"],
+            )
+            barrier_doc = (
+                {k: v for k, v in card["barrier"].items() if k != "handoff_reader"}
+                if isinstance(card.get("barrier"), dict)
+                else card.get("barrier")
+            )
             return {
                 "target_ref": target,
                 "handoff_manifest_ref": b["handoff_manifest_ref"],
-                "semantic_barrier": handoff.get("terminal"),
+                "status": card["status"],
+                "barrier": barrier_doc,
             }
         if b["kind"] == "goal_disposition":
             if b.get("handoff_manifest_ref"):
@@ -851,22 +1220,32 @@ class TimelineSummarySourceReader:
                 if hm is None or hm.handoff_hash != b["handoff_hash"]:
                     raise OwnerConflict("timeline_summary_target_disposition_binding_invalid")
                 handoff = json.loads(hm.handoff_json)
+                card = project_target_outcome_card(
+                    self.owners.research_graph,
+                    target_ref=target,
+                    profile="recorder",
+                    terminal=handoff.get("terminal"),
+                    handoff_manifest_ref=b["handoff_manifest_ref"],
+                )
+                barrier_doc = _strip_non_recorder_readers(card.get("barrier"))
                 return {
                     "target_ref": target,
                     "handoff_manifest_ref": b["handoff_manifest_ref"],
-                    "goal_work_disposition": handoff.get("terminal"),
+                    "status": card["status"],
+                    "barrier": barrier_doc,
                 }
             with self.database.read() as db:
                 intent = db.execute(
                     text("SELECT decision_kind, decision_json, decision_hash FROM rg_goal_work_intents "
-                         "WHERE intent_ref=:ref AND work_ref=:target"),
-                    {"ref": b["intent_ref"], "target": target},
+                         "WHERE intent_ref=:ref AND work_ref IN (:target, :prefixed)"),
+                    {"ref": b["intent_ref"], "target": target, "prefixed": f"target:{target}"},
                 ).first()
             if intent is None or intent.decision_hash != b["decision_hash"]:
                 raise OwnerConflict("timeline_summary_target_disposition_binding_invalid")
             return {
                 "target_ref": target,
                 "intent_ref": b["intent_ref"],
+                "status": "cancelled" if intent.decision_kind == "do_not_start" else "stop_requested",
                 "decision_kind": intent.decision_kind,
                 "decision": json.loads(intent.decision_json),
             }
@@ -896,16 +1275,28 @@ class TimelineSummarySourceReader:
             }
             for entry in manifest.entries
         ]
-        display_summary = project_target_display_summary(
-            self.owners.research_graph,
-            target_ref=target,
-            commit_ref=source_ref,
-            note_max_chars=800,
-        )
+        try:
+            outcome_summary = _strip_non_recorder_readers(
+                project_target_outcome_card(
+                    self.owners.research_graph,
+                    target_ref=target,
+                    profile="recorder",
+                    commit_ref=source_ref,
+                )
+            )
+        except Exception:
+            outcome_summary = _strip_non_recorder_readers(
+                project_target_display_summary(
+                    self.owners.research_graph,
+                    target_ref=target,
+                    commit_ref=source_ref,
+                    note_max_chars=480,
+                )
+            )
         result = {
             "commit_ref": source_ref,
             "manifest_ref": b["manifest_ref"],
-            "result_summary": display_summary,
+            "result_summary": outcome_summary,
             "result_document": manifest.result_document.as_dict(),
             "retained_artifacts": retained,
             "research_notes": [],
@@ -1017,6 +1408,8 @@ def _goal_revision_bindings(db, quest):
 
 
 def _human_guidance_bindings(db, quest):
+    from meta_research.work_materials import scope_material_alias_map
+
     rows = db.execute(
         text(
             "SELECT constraint_ref, scope_ref, revision, guidance_json, guidance_hash "
@@ -1030,7 +1423,7 @@ def _human_guidance_bindings(db, quest):
         except (TypeError, ValueError):
             continue
         scope = guidance.get("semantic_scope") if isinstance(guidance, dict) else None
-        in_quest = r["scope_ref"] == quest or (
+        in_quest = r["scope_ref"] in {quest, f"quest:{quest}"} or (
             isinstance(scope, dict) and scope.get("quest_ref") == quest
         )
         if in_quest:
@@ -1041,12 +1434,16 @@ def _human_guidance_bindings(db, quest):
         text(
             "SELECT s.anchor_ref, r.reference_ref FROM hc_work_material_submissions s "
             "JOIN hc_work_material_references r USING (submission_ref) "
-            "WHERE s.anchor_kind='guidance' AND s.state='ready' ORDER BY s.created_at, r.ordinal"
+            "WHERE s.anchor_kind='guidance' AND s.state='ready' AND r.visible_to_agents = 1 "
+            "ORDER BY s.created_at, r.ordinal"
         )
     ).mappings().all()
+    alias_map = scope_material_alias_map(db, quest_ref=quest) if mat_rows else {}
     materials_by_constraint: dict[str, list[str]] = defaultdict(list)
     for mr in mat_rows:
-        materials_by_constraint[mr["anchor_ref"]].append(mr["reference_ref"])
+        alias = alias_map.get(mr["reference_ref"])
+        if alias is not None:
+            materials_by_constraint[mr["anchor_ref"]].append(alias)
     return [
         _source(
             r["constraint_ref"],
@@ -1129,7 +1526,8 @@ def _target_bindings(db, quest):
         FROM ar_target_handoff_manifests hm
         JOIN rg_targets t ON t.target_ref=hm.target_ref
         JOIN rg_target_graphs g ON g.graph_ref=t.graph_ref
-        WHERE g.quest_ref=:quest""",
+        WHERE g.quest_ref=:quest
+        ORDER BY hm.published_at ASC, hm.rowid ASC""",
         quest,
     ):
         handoffs[hr["target_ref"]] = hr
@@ -1139,11 +1537,13 @@ def _target_bindings(db, quest):
         """SELECT i.work_ref,i.intent_ref,i.decision_kind,i.decision_hash
         FROM rg_goal_work_intents i
         JOIN rg_quest_goal_revisions r ON r.revision_ref=i.revision_ref
-        WHERE r.quest_ref=:quest AND i.decision_kind IN ('stop', 'do_not_start')
+        WHERE r.quest_ref=:quest AND i.decision_kind = 'do_not_start'
         ORDER BY i.created_at, i.intent_ref""",
         quest,
     ):
-        intents[ir["work_ref"]] = ir
+        raw_w = str(ir["work_ref"])
+        norm_t = raw_w[len("target:"):] if raw_w.startswith("target:") else raw_w
+        intents[norm_t] = ir
     result = defaultdict(list)
     for r in rows:
         t = r["target_ref"]
@@ -1169,10 +1569,16 @@ def _target_bindings(db, quest):
             hm = handoffs.get(t)
             if hm is not None:
                 try:
-                    term_kind = json.loads(hm["handoff_json"]).get("terminal", {}).get("kind")
+                    parsed_hm = json.loads(hm["handoff_json"])
+                    term = parsed_hm.get("terminal") if isinstance(parsed_hm, dict) else None
                 except (TypeError, ValueError):
-                    term_kind = None
-                if hm["semantic_barrier_fact_ref"] is not None or term_kind == "semantic_barrier":
+                    term = None
+                term_kind = term.get("kind") if isinstance(term, dict) else None
+                if (
+                    hm["semantic_barrier_fact_ref"] is not None
+                    or term_kind in {"semantic_barrier", "SemanticBarrier"}
+                    or (isinstance(term, dict) and "route_dispositions" in term)
+                ):
                     sources.append(
                         _source(
                             hm["manifest_ref"],
@@ -1184,11 +1590,28 @@ def _target_bindings(db, quest):
                             **scope,
                         )
                     )
-                elif term_kind == "goal_work_disposition":
+                elif (
+                    term_kind in {"technical_blocker", "TechnicalBlocker"}
+                    or (isinstance(term, dict) and "blocker_ref" in term)
+                ):
                     sources.append(
                         _source(
                             hm["manifest_ref"],
-                            "目标调整停机记录",
+                            "技术执行障碍记录",
+                            "technical_blocker",
+                            handoff_manifest_ref=hm["manifest_ref"],
+                            handoff_hash=hm["handoff_hash"],
+                            **scope,
+                        )
+                    )
+                elif (
+                    term_kind in {"goal_work_disposition", "GoalWorkDisposition", "UnlaunchedTargetCancellation"}
+                    or (isinstance(term, dict) and ("goal_work_intent_ref" in term or "barrier_kind" in term))
+                ):
+                    sources.append(
+                        _source(
+                            hm["manifest_ref"],
+                            "目标调整或取消记录",
                             "goal_disposition",
                             handoff_manifest_ref=hm["manifest_ref"],
                             handoff_hash=hm["handoff_hash"],

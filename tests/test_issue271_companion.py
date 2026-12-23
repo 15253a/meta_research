@@ -35,7 +35,7 @@ def test_companion_explanation_contract_reaches_new_and_continued_turns(tmp_path
         assert "关键限制、准确来源和待确认全文" in prompt
         assert "Keep the overall goal; change only the sampling interval." in prompt
         assert "current_draft_revision=4" in prompt
-        assert "current_draft_hash=" + "a" * 64 in prompt
+        assert "current_draft_hash=" not in prompt
     assert first.native_session_ref == second.native_session_ref == "reader-root"
     assert second.reply == output["reply"]
     assert second.agent_proposal is None

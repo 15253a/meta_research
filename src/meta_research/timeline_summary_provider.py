@@ -18,12 +18,13 @@ from meta_research.quest_drafting import (
     _read_durable_job,
 )
 from meta_research.recorder_sources import READ_SOURCE, RecorderChannels
+from meta_research.timeline_summaries import is_truly_empty_stage
 
 _SKILL_PATH = Path(__file__).with_name("skills") / "research-recorder" / "SKILL.md"
 _MAX_PROMPT_BATCH_BYTES = 240_000
 _SUMMARY_LIMITS = {"zh": 600, "en": 1800}
 _SUMMARY_KINDS = ("process", "tentative_finding", "accepted_conclusion", "insufficient_evidence")
-_OUTPUT_KEYS = {"node_key", "source_hash", "summary", "summary_kind", "source_refs", "milestone"}
+_OUTPUT_KEYS = {"node_key", "summary", "summary_kind", "source_refs", "milestone"}
 _EMPTY_SENTENCE = {
     "zh": "暂时没有这个阶段的工作记录。",
     "en": "No work has been recorded for this stage yet.",
@@ -137,13 +138,65 @@ def _json_utf8_bytes(value: object) -> int:
 
 
 def _shrink_target_fact(target: dict, *, max_rows: int, max_metrics: int, include_text: bool) -> dict:
+    # Support canonical TargetOutcomeCard (runs[] / barrier / research_notes) AND legacy metrics_rows fixtures.
+    if isinstance(target.get("runs"), list):
+        raw_runs = target["runs"]
+        trimmed_runs = []
+        for run in raw_runs[:max_rows]:
+            if not isinstance(run, dict):
+                continue
+            raw_metrics = run.get("metrics") if isinstance(run.get("metrics"), dict) else {}
+            trimmed_metrics = dict(list(raw_metrics.items())[:max_metrics])
+            r: dict = {
+                "run_key": run.get("run_key"),
+                "label": run.get("label"),
+                "status": run.get("status"),
+                "metrics": trimmed_metrics,
+            }
+            if len(raw_metrics) > len(trimmed_metrics):
+                r["metrics_truncated_count"] = len(raw_metrics) - len(trimmed_metrics)
+            if include_text and isinstance(run.get("summary"), str) and run["summary"]:
+                r["summary"] = run["summary"][:160].rstrip() + ("…" if len(run["summary"]) > 160 else "")
+            trimmed_runs.append({k: v for k, v in r.items() if v is not None and v != {}})
+        out: dict = {
+            "target_ref": target.get("target_ref"),
+            "label": target.get("label") or target.get("target_key"),
+            "status": target.get("status"),
+            "runs_total": target.get("runs_total", len(raw_runs)),
+        }
+        if trimmed_runs:
+            out["runs"] = trimmed_runs
+        if len(raw_runs) > len(trimmed_runs) or target.get("runs_truncated"):
+            out["runs_truncated"] = True
+        if target.get("barrier"):
+            out["barrier"] = target["barrier"]
+        if include_text:
+            notes_list = target.get("research_notes")
+            if isinstance(notes_list, list) and notes_list:
+                out["research_notes"] = [
+                    {
+                        k: (v[:160].rstrip() + ("…" if len(v) > 160 else "") if k == "excerpt" and isinstance(v, str) else v)
+                        for k, v in n.items()
+                        if k in {"version_ref", "excerpt"}
+                    }
+                    for n in notes_list[:2]
+                    if isinstance(n, dict)
+                ]
+            if isinstance(target.get("notes"), str) and target["notes"]:
+                out["notes"] = target["notes"][:160].rstrip() + ("…" if len(target["notes"]) > 160 else "")
+        if target.get("submission_revision"):
+            out["submission_revision"] = target["submission_revision"]
+        if target.get("active_blocker"):
+            out["active_blocker"] = target["active_blocker"]
+        return {k: v for k, v in out.items() if v is not None}
+
     rows = target.get("metrics_rows") if isinstance(target.get("metrics_rows"), list) else []
     trimmed_rows = []
     for row in rows[:max_rows]:
         if not isinstance(row, dict):
             continue
         metrics = row.get("metrics") if isinstance(row.get("metrics"), list) else []
-        r: dict = {
+        r = {
             "run_key": row.get("run_key"),
             "method_label": row.get("method_label"),
             "metrics": metrics[:max_metrics],
@@ -153,7 +206,7 @@ def _shrink_target_fact(target: dict, *, max_rows: int, max_metrics: int, includ
         if len(metrics) > max_metrics:
             r["metrics_truncated_count"] = len(metrics) - max_metrics
         trimmed_rows.append({k: v for k, v in r.items() if v is not None})
-    out: dict = {
+    out = {
         "target_key": target.get("target_key"),
         "status": target.get("status"),
         "metrics_rows_total": target.get("metrics_rows_total", len(rows)),
@@ -187,16 +240,28 @@ def _shrink_node_facts(facts: dict, level: int) -> dict:
         minimal: dict = {"truncated": True, "overflow_reader": READ_SOURCE}
         if isinstance(facts.get("active_blocker"), dict):
             minimal["active_blocker"] = facts["active_blocker"]
-        if isinstance(facts.get("target_key"), str):
-            minimal["target_key"] = facts["target_key"]
+        if isinstance(facts.get("target_ref"), str) or isinstance(facts.get("target_key"), str):
+            minimal["target_ref"] = facts.get("target_ref")
+            minimal["label"] = facts.get("label") or facts.get("target_key")
             minimal["status"] = facts.get("status")
-            minimal["metrics_rows_total"] = facts.get("metrics_rows_total", 0)
+            if "runs_total" in facts:
+                minimal["runs_total"] = facts["runs_total"]
+            elif "metrics_rows_total" in facts:
+                minimal["metrics_rows_total"] = facts["metrics_rows_total"]
+            if facts.get("barrier"):
+                minimal["barrier"] = facts["barrier"]
         elif isinstance(facts.get("targets"), list):
             minimal["targets"] = [
                 {
-                    "target_key": t.get("target_key"),
-                    "status": t.get("status"),
-                    "metrics_rows_total": t.get("metrics_rows_total", 0),
+                    k: v
+                    for k, v in {
+                        "target_ref": t.get("target_ref"),
+                        "label": t.get("label") or t.get("target_key"),
+                        "status": t.get("status"),
+                        "runs_total": t.get("runs_total"),
+                        "metrics_rows_total": t.get("metrics_rows_total"),
+                    }.items()
+                    if v is not None
                 }
                 for t in facts["targets"][:8]
                 if isinstance(t, dict)
@@ -207,9 +272,20 @@ def _shrink_node_facts(facts: dict, level: int) -> dict:
                 for k in ("essence", "big_picture", "transition_label")
                 if facts["reasoning"].get(k) is not None
             }
-        return minimal
+        return {k: v for k, v in minimal.items() if v is not None}
 
     compacted: dict = {"truncated": True, "overflow_reader": READ_SOURCE}
+    if isinstance(facts.get("runs"), list) or isinstance(facts.get("metrics_rows"), list):
+        shrunk = _shrink_target_fact(
+            facts,
+            max_rows=max_rows,
+            max_metrics=max_metrics,
+            include_text=include_text,
+        )
+        compacted.update(shrunk)
+        compacted["truncated"] = True
+        compacted["overflow_reader"] = READ_SOURCE
+        return compacted
     for key, value in facts.items():
         if key == "targets" and isinstance(value, list):
             compacted["targets"] = [
@@ -225,17 +301,6 @@ def _shrink_node_facts(facts: dict, level: int) -> dict:
             if len(value) > max_targets:
                 compacted["targets_total"] = facts.get("targets_total", len(value))
                 compacted["targets_truncated"] = True
-        elif key == "metrics_rows" and isinstance(value, list):
-            shrunk = _shrink_target_fact(
-                facts,
-                max_rows=max_rows,
-                max_metrics=max_metrics,
-                include_text=include_text,
-            )
-            compacted.update(shrunk)
-            compacted["truncated"] = True
-            compacted["overflow_reader"] = READ_SOURCE
-            return compacted
         elif key in ("notes", "summary", "research_note_excerpt") and not include_text:
             continue
         elif isinstance(value, str) and len(value) > 240:
@@ -318,13 +383,13 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             "model_instructions_file=" + json.dumps(str(_SKILL_PATH.resolve())),
             "developer_instructions=" + json.dumps(
                 "当前角色是独立的只读研究记录员（Research Recorder），严格按已加载的 research-recorder/SKILL.md 合同"
-                f"与唯一获授的只读工具 {READ_SOURCE}（按 node_key、source_ref 与 utf8_bytes 分页读取）归纳研究脉络，"
+                f"与唯一获授的只读工具 {READ_SOURCE}（按 node_key、source_ref 与 UTF-8 字节分页读取，单页 16–64 KiB）归纳研究脉络，"
                 "不具备本地文件或 Shell 工具。\n"
-                "严禁复读建题 Prompt 或重复抄写研究背景；优先直接使用首包内联的确定性研究事实 research_facts（候选方向、实验清单、精确实验指标、研究笔记摘要与受阻/修正状态），"
-                "只用 1–2 句高质量人话完成跨阶段/跨轮次科研脉络串珠与科学含义解读；需要核对更多原文时在同一回合并行发起多次只读工具调用以减少轮次。\n"
+                "严禁复读建题 Prompt 或重复抄写研究背景；优先直接使用首包内联的确定性研究事实 research_facts（Idea 路线、Plan 三块、Bundle 汇报与 escalation、Target 4+2 终态与原始指标、Reasoning 六字段及阻塞状态），"
+                "按内容需要用简洁连贯的人话（不固定句数，避免冗长重复）完成跨阶段/跨轮次科研脉络串珠与科学含义解读；需要核对更多原文时在同一回合并行发起多次只读工具调用以减少轮次。\n"
                 "理解研究进展时区分过程、暂定发现、正式接纳结论与证据不足；重要否定/证伪结果与关键转折同样标记 milestone=true；"
-                "当阶段或工作器处于受阻/硬阻塞时必须如实写明卡点，不可伪装成正常推进。"
-                "按 output_language 使用连贯自然语言输出，严格匹配输入节点与 6 字段输出 schema。",
+                "Bundle 携带非空 escalation 是正常的跨层报请，绝不将其判作失败；当阶段或工位确处障碍/阻塞时如实写明卡点。"
+                "按 output_language 使用连贯自然语言输出，严格匹配输入节点与 5 字段输出 schema（系统门后绑定基线，无需输出哈希）。",
                 ensure_ascii=False,
             ),
             "mcp_servers.meta_research.url=" + json.dumps(self.channels.url),
@@ -345,20 +410,47 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
             return self.recover_summaries(dict(basis, native_session_ref=native_session_ref, job_ref=job_ref))
         if not _SKILL_PATH.is_file():
             raise DraftingUnavailable("timeline_summary_skill_unavailable")
+        # Settle truly empty stages deterministically BEFORE invoking the model.
+        empty_rows_by_key: dict[str, dict] = {}
+        active_nodes: list[dict] = []
+        for n in nodes:
+            if is_truly_empty_stage(n):
+                allowed_refs = {
+                    s["ref"]
+                    for s in n["sources"]
+                    if s.get("binding", {}).get("kind") != "gap"
+                }
+                cycle_ref = n.get("cycle_ref")
+                chosen_ref = cycle_ref if cycle_ref in allowed_refs else n["node_key"]
+                empty_rows_by_key[n["node_key"]] = {
+                    "node_key": n["node_key"],
+                    "summary": _EMPTY_SENTENCE[output_language],
+                    "summary_kind": "insufficient_evidence",
+                    "milestone": False,
+                    "source_refs": [chosen_ref],
+                }
+            else:
+                active_nodes.append(n)
+        if not active_nodes:
+            return (
+                [empty_rows_by_key[n["node_key"]] for n in nodes],
+                native_session_ref or "empty-stage-noop",
+            )
+        active_basis = _basis(quest_ref, active_nodes, observed_at, output_language)
         inline_facts_by_key: dict[str, dict] = {}
         reader = getattr(self.channels, "reader", None)
         inline_builder = getattr(reader, "inline_research_facts", None)
         if callable(inline_builder):
             try:
-                built = inline_builder(quest_ref, nodes)
+                built = inline_builder(quest_ref, active_nodes)
                 if isinstance(built, dict):
                     inline_facts_by_key = built
             except Exception:
                 inline_facts_by_key = {}
         visible = []
-        for n in nodes:
+        for n in active_nodes:
             entry = {
-                **{k: v for k, v in n.items() if k != "sources"},
+                **{k: v for k, v in n.items() if k not in {"sources", "source_hash"}},
                 "sources": [
                     {"ref": s["ref"], "label": s.get("label", s["ref"])}
                     for s in n["sources"]
@@ -385,27 +477,30 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
                         }
                         break
             visible.append(entry)
-        intro = "你是本 Quest 的研究记录员，为本批每个节点说明它做了什么。" if native_session_ref is None else "按当前记录员说明，更新本批节点的工作介绍。"
-        prompt_prefix = (
-            intro + f" 可按需要调用 {READ_SOURCE}（按 utf8_bytes 分页），用 node_key、source_ref 阅读资料正文；"
-            "需要读取多个源时请在同一个回合并行发起多次只读调用，避免逐条串行拖慢；"
-            "节点已内联 cycle_focus、stage_status 与确定性研究事实 research_facts（含 Idea 候选方向、Plan 对照清单、Target 全部精确指标与笔记开头、Reasoning 结论与当前阻塞/修正状态），可直接使用。"
-            "严禁复读建题 Prompt 或反复抄写问题背景；聚焦 1–2 句跨阶段/跨轮次科研脉络串珠与科学解读；"
-            "若 research_facts 已提供实验指标与笔记，必须准确体现关键对比数字，严禁说“未提供具体实验数值”；"
-            "若存在受阻或硬阻塞，必须如实说明卡点。"
-            "若节点有 retry_feedback，按其中的原因修正结构或引用；只返回本次请求的节点。"
-            "非空 next_offset 表示仍有后文，可继续读取。按已加载 Skill 的“先总后分、说人话”要求，"
-            "每个 Cycle 的第一句先说明当前 cycle_focus，再讲工作和结果。"
-            "允许将重要否定/证伪发现或关键过程转折标为 milestone=true。"
-            "按 output_language 用自然连贯的人话讲清楚，让非专业读者一遍读懂；"
-            "篇幅随内容需要调整，不固定句数，保留必要解释，避免重复和无关展开。\n"
-        )
+        if native_session_ref is None:
+            prompt_prefix = (
+                f"你是本 Quest 的研究记录员，为本批每个节点说明它做了什么。可按需要调用 {READ_SOURCE}（UTF-8 字节分页，默认 16 KiB/上限 64 KiB），"
+                "用 node_key、source_ref 阅读资料正文；需要读取多个源时请在同一个回合并行发起多次只读调用。"
+                "节点已内联 cycle_focus、stage_status 与确定性研究事实 research_facts（含 Idea 路线、Plan 三块、Bundle 汇报与 escalation、Target 4+2 态与原始指标、Reasoning 六字段及阻塞状态），可直接使用。"
+                "严禁复读建题 Prompt 或反复抄写问题背景；若 research_facts 已提供实验指标与笔记，必须准确体现关键对比数字，严禁说“未提供具体实验数值”；"
+                "Bundle 非空 escalation 属正常跨层报请而非失败；若确处受阻或硬阻塞则如实说明卡点。"
+                "若节点有 retry_feedback，按其中的原因修正结构或引用；只返回本次请求的节点。"
+                "非空 next_offset 表示仍有后文，可继续读取。按已加载 Skill 的“先总后分、说人话”要求，"
+                "每个 Cycle 的第一句先说明当前 cycle_focus，再讲工作和结果。"
+                "允许将重要否定/证伪发现或关键过程转折标为 milestone=true。"
+                "按 output_language 用自然连贯的人话讲清楚，让非专业读者一遍读懂；"
+                "篇幅随内容需要调整，不固定句数，保留必要解释，避免重复和无关展开。\n"
+            )
+        else:
+            prompt_prefix = (
+                "按当前记录员说明更新本批节点；如有 retry_feedback 按原因修正，只返回本次请求的节点。\n"
+            )
         base_payload_bytes = len(
-            (prompt_prefix + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")
+            (prompt_prefix + json.dumps({**active_basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")
         )
         facts_budget = max(0, _MAX_PROMPT_BATCH_BYTES - base_payload_bytes)
         _attach_bounded_research_facts(visible, inline_facts_by_key, max_facts_bytes=facts_budget)
-        payload_json = json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
+        payload_json = json.dumps({**active_basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
         prompt = prompt_prefix + payload_json
         if base_payload_bytes <= _MAX_PROMPT_BATCH_BYTES and len(prompt.encode("utf-8")) > _MAX_PROMPT_BATCH_BYTES:
             # Final hard guard: shed largest inline facts until strictly within MAX_BATCH_BYTES.
@@ -418,18 +513,22 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
                 if len(prompt.encode("utf-8")) <= _MAX_PROMPT_BATCH_BYTES:
                     break
                 entry.pop("research_facts", None)
-                prompt = prompt_prefix + json.dumps({**basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
-        with self.channels.grant(job_ref, basis, native_session_ref) as grant:
+                prompt = prompt_prefix + json.dumps({**active_basis, "nodes": visible}, ensure_ascii=False, separators=(",", ":"))
+        with self.channels.grant(job_ref, active_basis, native_session_ref) as grant:
             raw, native = self._invoke(
                 prompt,
-                _output_schema(len(nodes), _SUMMARY_LIMITS[output_language]),
+                _output_schema(len(active_nodes), _SUMMARY_LIMITS[output_language]),
                 native_session_ref=native_session_ref,
                 ephemeral=False,
                 job_ref=job_ref,
                 request_hash=canonical_hash(basis),
                 environment={"META_RESEARCH_MCP_TOKEN": grant.token},
             )
-        return self._result(raw, native, basis, native_session_ref)
+        active_rows, resolved_native = self._result(raw, native, active_basis, native_session_ref)
+        if not empty_rows_by_key:
+            return active_rows, resolved_native
+        by_key = {**empty_rows_by_key, **{row["node_key"]: row for row in active_rows}}
+        return [by_key[n["node_key"]] for n in nodes], resolved_native
 
     def recover_summaries(self, job):
         basis = _basis(job["quest_ref"], job["nodes"], job["observed_at"], job["output_language"])
@@ -442,7 +541,32 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
         ):
             raise DraftingUnavailable("codex_job_spool_conflict")
         raw, native = _read_durable_job(directory, invocation)
-        return self._result(raw, native, basis, job["native_session_ref"])
+        empty_rows_by_key: dict[str, dict] = {}
+        active_nodes: list[dict] = []
+        for n in job["nodes"]:
+            if is_truly_empty_stage(n):
+                allowed_refs = {
+                    s["ref"]
+                    for s in n["sources"]
+                    if s.get("binding", {}).get("kind") != "gap"
+                }
+                cycle_ref = n.get("cycle_ref")
+                chosen_ref = cycle_ref if cycle_ref in allowed_refs else n["node_key"]
+                empty_rows_by_key[n["node_key"]] = {
+                    "node_key": n["node_key"],
+                    "summary": _EMPTY_SENTENCE[job["output_language"]],
+                    "summary_kind": "insufficient_evidence",
+                    "milestone": False,
+                    "source_refs": [chosen_ref],
+                }
+            else:
+                active_nodes.append(n)
+        active_basis = _basis(job["quest_ref"], active_nodes, job["observed_at"], job["output_language"]) if active_nodes else basis
+        active_rows, resolved_native = self._result(raw, native, active_basis, job["native_session_ref"])
+        if not empty_rows_by_key:
+            return active_rows, resolved_native
+        by_key = {**empty_rows_by_key, **{row["node_key"]: row for row in active_rows}}
+        return [by_key[n["node_key"]] for n in job["nodes"]], resolved_native
 
     def _result(self, raw, native, basis, expected_native):
         if (
@@ -491,7 +615,6 @@ def _basis(quest_ref, nodes, observed_at, output_language):
 def _output_schema(count, maximum_length):
     fields = {
         "node_key": {"type": "string", "minLength": 1},
-        "source_hash": {"type": "string", "minLength": 1},
         "summary": {"type": "string", "minLength": 1, "maxLength": maximum_length},
         "summary_kind": {"type": "string", "enum": list(_SUMMARY_KINDS)},
         "milestone": {"type": "boolean"},
@@ -554,16 +677,16 @@ def _validate_node(row, node, language):
     if set(row) != _OUTPUT_KEYS:
         raise _NodeValidationError(
             "invalid_node",
-            "Return exact required keys without extras: node_key, source_hash, summary, summary_kind, source_refs, milestone.",
+            "Return exact required keys without extras: node_key, summary, summary_kind, source_refs, milestone.",
         )
     key = node["node_key"]
     kind, refs, sentence = row["summary_kind"], row["source_refs"], row["summary"]
-    allowed = {s["ref"]: s["binding"] for s in node["sources"]}
-    if row["source_hash"] != node["source_hash"]:
-        raise _NodeValidationError(
-            "source_hash_mismatch",
-            f"source_hash mismatch for {key}: expected {node['source_hash']!r}.",
-        )
+    # Visible sources and allowed source_refs MUST match identically (exclude gap bindings).
+    allowed = {
+        s["ref"]: s["binding"]
+        for s in node["sources"]
+        if s.get("binding", {}).get("kind") != "gap"
+    }
     if kind not in _SUMMARY_KINDS:
         raise _NodeValidationError(
             "invalid_summary_kind",
@@ -621,7 +744,7 @@ def _validate_node(row, node, language):
     # The source reader freezes these identities independently of model tool use.
     stage = allowed.get(key)
     has_work_sources = any(
-        b.get("kind") in {"target", "result", "barrier", "goal_disposition", "public", "session"}
+        b.get("kind") in {"target", "result", "barrier", "technical_blocker", "goal_disposition", "public", "session"}
         for b in allowed.values()
     )
     if (node["kind"] == "stage" and stage and stage.get("kind") == "stage"
@@ -633,18 +756,22 @@ def _validate_node(row, node, language):
     if normalized_sentence in _EMPTY_SENTENCE.values():
         raise _NodeValidationError("invalid_node", "The frozen stage metadata does not identify an empty stage.")
     if kind == "accepted_conclusion":
+        cycle_ref = node.get("cycle_ref")
         eligible = (
-            (node["kind"] == "cycle" or node["kind"] == "stage" and node["stage"] == "reasoning")
+            isinstance(cycle_ref, str)
+            and bool(cycle_ref.strip())
+            and (node["kind"] == "cycle" or (node["kind"] == "stage" and node["stage"] == "reasoning"))
             and not node.get("reassessment_pending")
         )
         if not eligible or not any(
             allowed[ref].get("kind") == "artifact" and allowed[ref].get("stage") == "reasoning"
-            and allowed[ref].get("cycle_ref") == node["cycle_ref"]
+            and allowed[ref].get("cycle_ref") == cycle_ref
             and allowed[ref].get("disposition") == "completed"
-            and allowed[ref].get("is_latest_epoch", True) is True
+            and allowed[ref].get("is_latest_epoch", False) is True
             and not allowed[ref].get("reassessment_pending", False)
             and isinstance(allowed[ref].get("commit_ref"), str) and allowed[ref]["commit_ref"].strip()
-            and isinstance(allowed[ref].get("outcome_ref"), str) and allowed[ref]["outcome_ref"] in refs
+            and isinstance(allowed[ref].get("outcome_ref"), str) and allowed[ref]["outcome_ref"].strip()
+            and allowed[ref]["outcome_ref"] in refs
             for ref in refs
         ):
             raise _NodeValidationError("unsupported_conclusion",

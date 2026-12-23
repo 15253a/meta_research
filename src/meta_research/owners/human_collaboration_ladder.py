@@ -512,7 +512,7 @@ class SQLiteHumanCollaborationLadder:
                 )
             resolved = self._context_resolver(scope_ref, view_context)
             _reject_secret_content(
-                _document(resolved, "companion_context_invalid")
+                _document(resolved, "companion_context_invalid", max_bytes=256 * 1024)
             )
         display_message = message if writing_request is not None else None
         if writing_request is not None:
@@ -751,7 +751,7 @@ class SQLiteHumanCollaborationLadder:
                 }
             else:
                 context = self._context_resolver(row.scope_ref, view_context)
-            context = _document(context, "companion_context_invalid")
+            context = _document(context, "companion_context_invalid", max_bytes=256 * 1024)
             _reject_secret_content(context)
             quest_ref = context.get("quest_ref")
             runtime_binding = getattr(
@@ -3621,12 +3621,12 @@ def _text(value: object, code: str, maximum: int) -> str:
     return value.strip()
 
 
-def _document(value: object, code: str) -> dict[str, object]:
+def _document(value: object, code: str, *, max_bytes: int = 64 * 1024) -> dict[str, object]:
     if not isinstance(value, dict) or not value:
         raise OwnerConflict(code)
     try:
         encoded = canonical_json(value)
-        if len(encoded.encode("utf-8")) > 64 * 1024:
+        if len(encoded.encode("utf-8")) > max_bytes:
             raise ValueError("too large")
         return cast(dict[str, object], json.loads(encoded))
     except (TypeError, ValueError) as error:

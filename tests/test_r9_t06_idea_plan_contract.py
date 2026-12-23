@@ -968,7 +968,7 @@ def test_razor_adjudication_regressions_t06(tmp_path: Path) -> None:
         rs_mod.plan_evidence_reuse_leaves = orig_plan_leaves
         rs_mod.current_target_evidence_leaves = orig_cur
 
-    # #6: _writing_artifact omits version_ref for plan_content_*, keeps it for bundle/reasoning
+    # #6: _writing_artifact omits 64-hex version_ref for unique immutable stage contents (idea/plan/reasoning)
     plan_art = ResearchOverviewReader._writing_artifact(
         {
             "stage": "plan",
@@ -989,7 +989,8 @@ def test_razor_adjudication_regressions_t06(tmp_path: Path) -> None:
         },
         SimpleNamespace(commit_ref="commit_2", receipt=SimpleNamespace(payload_hash="d" * 64)),
     )
-    assert reasoning_art["reader"]["arguments"]["version_ref"] == "c" * 64
+    assert "version_ref" not in reasoning_art["reader"]["arguments"]
+    assert reasoning_art["reader"]["arguments"]["source_ref"] == "reasoning_content_123"
 
     # #5: _prepare_stage_guidance dedupes Goal when conditions dict is populated & strips draft_hash
     adapter = CodexIdeaSkillAdapter.__new__(CodexIdeaSkillAdapter)

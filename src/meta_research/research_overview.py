@@ -206,7 +206,201 @@ class ResearchOverviewReader(AcceptedResearchReader):
         with self._research_graph._database.read_snapshot():
             return self._writing_context(quest_ref, question_ref=question_ref)
 
+    _WRITING_L2_BUDGET_BYTES = 96 * 1024
+    _WRITING_ARTIFACT_CAP_BYTES = 16 * 1024
+    _WRITING_CYCLE_DIRECTORY_LIMIT = 40
+
+    def _writing_questions_l1(
+        self,
+        quest_ref: str,
+        cycle_counts: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        from meta_research.research_pagination import canonical_reader
+
+        db = getattr(self._research_graph, "_database", None)
+        if db is None:
+            return []
+        with db.read() as connection:
+            tables = {
+                str(r[0])
+                for r in connection.execute(
+                    text(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name IN ('rg_questions','rg_manual_questions','rg_autonomous_questions','rg_question_lifecycle')"
+                    )
+                ).all()
+            }
+            q_tables = [t for t in ("rg_questions", "rg_manual_questions", "rg_autonomous_questions") if t in tables]
+            if not q_tables:
+                return []
+            union_sql = " UNION ALL ".join(
+                f"SELECT question_ref, quest_ref, content_ref, content_hash, accepted_at FROM {t}"
+                for t in q_tables
+            )
+            if "rg_question_lifecycle" in tables:
+                sql = (
+                    "SELECT q.question_ref, q.content_ref, q.content_hash, "
+                    "COALESCE(l.status, 'active') AS lifecycle_status, q.accepted_at "
+                    f"FROM ({union_sql}) q "
+                    "LEFT JOIN rg_question_lifecycle l ON l.question_ref = q.question_ref "
+                    "WHERE q.quest_ref = :quest "
+                    "ORDER BY q.accepted_at ASC, q.question_ref ASC"
+                )
+            else:
+                sql = (
+                    "SELECT q.question_ref, q.content_ref, q.content_hash, "
+                    "'active' AS lifecycle_status, q.accepted_at "
+                    f"FROM ({union_sql}) q "
+                    "WHERE q.quest_ref = :quest "
+                    "ORDER BY q.accepted_at ASC, q.question_ref ASC"
+                )
+            rows = connection.execute(text(sql), {"quest": quest_ref}).mappings().all()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            q_ref = str(row["question_ref"])
+            try:
+                content = self._research_memory.read_question_content(
+                    str(row["content_ref"]),
+                    str(row["content_hash"]),
+                )
+            except Exception:
+                content = {}
+            if not isinstance(content, dict):
+                content = {}
+            items.append({
+                "question_ref": q_ref,
+                "lifecycle_status": str(row["lifecycle_status"] or "active"),
+                "title": str(content.get("title") or ""),
+                "objective": str(content.get("objective") or ""),
+                "completion_criteria": str(content.get("completion_criteria") or ""),
+                "background": str(content.get("background") or ""),
+                "scope_and_constraints": str(content.get("scope_and_constraints") or ""),
+                "cycle_count": int(cycle_counts.get(q_ref, 0)),
+                "history_reader": canonical_reader(
+                    "research_graph.question_history.read",
+                    {"question_ref": q_ref, "section": "cycles", "offset": 0, "limit": 20},
+                ),
+                "research_notes_reader": canonical_reader(
+                    "research_memory.research_notes.read",
+                    {"source": "research_notes", "question_ref": q_ref, "index_offset": 0},
+                ),
+            })
+        return items
+
+    def _writing_target_cards_by_cycle(self, quest_ref: str) -> dict[str, list[dict[str, Any]]]:
+        from meta_research.target_outcome_card import project_target_outcome_card
+
+        db = getattr(self._research_graph, "_database", None)
+        if db is None:
+            return {}
+        with db.read() as connection:
+            tables = {
+                str(r[0])
+                for r in connection.execute(
+                    text(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name IN ('rg_targets','rg_target_graphs','rg_target_commits',"
+                        "'ae_cycles','ar_target_handoff_manifests','ar_target_root_lifecycles','ar_target_launches')"
+                    )
+                ).all()
+            }
+            if not {"rg_targets", "rg_target_graphs", "ae_cycles"} <= tables:
+                return {}
+            target_rows = connection.execute(
+                text(
+                    "SELECT t.target_ref, t.target_key, t.ordinal, g.cycle_ref, c.question_ref "
+                    "FROM rg_targets t "
+                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                    "JOIN ae_cycles c ON c.cycle_ref = g.cycle_ref "
+                    "WHERE g.quest_ref = :quest AND c.quest_ref = :quest "
+                    "ORDER BY c.created_at ASC, t.ordinal ASC, t.target_ref ASC"
+                ),
+                {"quest": quest_ref},
+            ).mappings().all()
+            if not target_rows:
+                return {}
+            commits_by_target: dict[str, str] = {}
+            if "rg_target_commits" in tables:
+                for row in connection.execute(
+                    text(
+                        "SELECT tc.target_ref, tc.commit_ref FROM rg_target_commits tc "
+                        "JOIN rg_targets t ON t.target_ref = tc.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "WHERE g.quest_ref = :quest"
+                    ),
+                    {"quest": quest_ref},
+                ).mappings().all():
+                    commits_by_target[str(row["target_ref"])] = str(row["commit_ref"])
+            handoffs_by_target: dict[str, dict[str, Any]] = {}
+            if "ar_target_handoff_manifests" in tables:
+                for row in connection.execute(
+                    text(
+                        "SELECT hm.target_ref, hm.manifest_ref, hm.handoff_json "
+                        "FROM ar_target_handoff_manifests hm "
+                        "JOIN rg_targets t ON t.target_ref = hm.target_ref "
+                        "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                        "WHERE g.quest_ref = :quest "
+                        "ORDER BY hm.published_at ASC, hm.rowid ASC"
+                    ),
+                    {"quest": quest_ref},
+                ).mappings().all():
+                    handoffs_by_target[str(row["target_ref"])] = dict(row)
+            lifecycles_by_target: dict[str, str] = {}
+            if "ar_target_root_lifecycles" in tables and "ar_target_launches" in tables:
+                for row in connection.execute(
+                    text(
+                        "SELECT r.target_ref, r.status FROM ar_target_root_lifecycles r "
+                        "JOIN ar_target_launches l ON l.launch_ref = r.launch_ref "
+                        "WHERE l.quest_ref = :quest ORDER BY r.created_at ASC, r.lifecycle_ref ASC"
+                    ),
+                    {"quest": quest_ref},
+                ).mappings().all():
+                    lifecycles_by_target[str(row["target_ref"])] = str(row["status"] or "")
+            by_cycle: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in target_rows:
+                t_ref = str(row["target_ref"])
+                c_ref = str(row["cycle_ref"])
+                q_ref = str(row["question_ref"])
+                commit_ref = commits_by_target.get(t_ref)
+                ho = handoffs_by_target.get(t_ref)
+                terminal_payload = None
+                handoff_ref = None
+                if ho is not None and commit_ref is None:
+                    handoff_ref = str(ho["manifest_ref"])
+                    try:
+                        parsed_ho = json.loads(str(ho.get("handoff_json") or "{}"))
+                        if isinstance(parsed_ho, dict) and isinstance(parsed_ho.get("terminal"), dict):
+                            terminal_payload = parsed_ho["terminal"]
+                    except (TypeError, ValueError):
+                        terminal_payload = None
+                status_hint = None
+                if commit_ref is None and terminal_payload is None:
+                    lc = lifecycles_by_target.get(t_ref, "").lower()
+                    if lc in {"running", "finalizing"}:
+                        status_hint = "running"
+                    elif lc == "cancelled":
+                        status_hint = "cancelled"
+                    else:
+                        status_hint = "pending"
+                card = project_target_outcome_card(
+                    self._research_graph,
+                    target_ref=t_ref,
+                    profile="writing",
+                    status=status_hint,
+                    commit_ref=commit_ref,
+                    terminal=terminal_payload,
+                    label=str(row["target_key"]),
+                    handoff_manifest_ref=handoff_ref,
+                    connection=connection,
+                )
+                card["cycle_ref"] = c_ref
+                card["question_ref"] = q_ref
+                by_cycle[c_ref].append(card)
+            return dict(by_cycle)
+
     def _writing_context(self, quest_ref: str, *, question_ref=None):
+        from meta_research.research_pagination import canonical_reader
+
         quest = self._research_graph.query_quest_by_ref(quest_ref)
         if quest is None:
             raise OwnerConflict("research_overview_quest_not_found")
@@ -216,20 +410,30 @@ class ResearchOverviewReader(AcceptedResearchReader):
         foreground = self._advancement_engine.query_foreground(quest_ref)
         if question_ref is None and foreground is not None:
             question_ref = foreground["question_ref"]
-        history = [cycle for cycle in self._advancement_engine.query_quest_stage_history_display(quest_ref)
-            if question_ref is None or cycle.question_ref == question_ref]
-        selected = history[-1:] + [cycle for cycle in reversed(history[:-1])
-            if any(commit.stage == "reasoning" for commit in cycle.commits)][:1]
-        artifacts = []
-        for cycle in selected:
-            requests = {request.request_ref: request for request in cycle.requests}
-            commits = {commit.stage: commit for commit in cycle.commits}
-            for stage in ("plan", "bundle", "reasoning"):
-                commit = commits.get(stage)
-                if commit is not None:
-                    artifact = self._artifact(quest_ref, cycle, requests.get(commit.request_ref), commit)
-                    if artifact is not None:
-                        artifacts.append(self._writing_artifact(artifact, commit))
+        all_history = list(self._advancement_engine.query_quest_stage_history_display(quest_ref))
+        cycle_counts: dict[str, int] = defaultdict(int)
+        for cycle in all_history:
+            cycle_counts[cycle.question_ref] += 1
+
+        # Batch-load authoritative cycle status & current stage from ae_cycles (single SQL).
+        cycle_meta: dict[str, tuple[str | None, str | None]] = {}
+        db = getattr(self._research_graph, "_database", None)
+        if db is not None and all_history:
+            with db.read() as connection:
+                has_ae_cycles = connection.execute(
+                    text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ae_cycles'")
+                ).first()
+                if has_ae_cycles is not None:
+                    for row in connection.execute(
+                        text("SELECT cycle_ref, status, stage FROM ae_cycles WHERE quest_ref = :quest"),
+                        {"quest": quest_ref},
+                    ).all():
+                        cycle_meta[str(row.cycle_ref)] = (
+                            str(row.status) if row.status is not None else None,
+                            str(row.stage) if row.stage is not None else None,
+                        )
+
+        # Resolve Goal & readers first so the unified whole-request budget accounts for L1 + Goal + directory!
         query_goal = getattr(self._research_graph, "query_current_quest_goal_revision", None)
         goal_binding = query_goal(quest_ref) if callable(query_goal) else None
         goal_doc = (
@@ -242,50 +446,265 @@ class ResearchOverviewReader(AcceptedResearchReader):
             if isinstance(goal_binding, dict)
             else None
         )
-        return {"quest_ref": quest_ref, "question_ref": question_ref,
+        if isinstance(goal_binding, dict) and "background" in goal_binding:
+            goal_background = str(goal_binding.get("background") or "")
+        elif isinstance(goal_doc, dict) and "background" in goal_doc:
+            goal_background = str(goal_doc.get("background") or "")
+        else:
+            goal_background = str(quest.draft.get("background_and_initial_direction") or "")
+
+        readers = {
+            "questions_page": canonical_reader("research_graph.questions.page", {"offset": 0, "limit": 20}),
+            "baselines_page": canonical_reader("research_graph.baselines.page", {"offset": 0, "limit": 20}),
+            "datasets_page": canonical_reader("research_graph.datasets.page", {"offset": 0, "limit": 20}),
+            "environments_page": canonical_reader("research_graph.environments.page", {"offset": 0, "limit": 20}),
+            "literature_page": canonical_reader("research_graph.literature.page", {"entry_kind": "papers", "offset": 0, "limit": 20}),
+            "human_interaction": canonical_reader("human_interaction.read", {"entry_kind": "requests", "offset": 0, "limit": 20}),
+            "research_notes": canonical_reader("research_memory.research_notes.read", {"source": "research_notes", "index_offset": 0}),
+        }
+
+        # L1: All Questions of this Quest (5 fields, bounded within whole-request safety quota)
+        # + Cycle directory with real status/stage, completed vs skipped separation, and callable per-Question continuations.
+        all_questions_l1 = self._writing_questions_l1(quest_ref, cycle_counts)
+        total_budget_bytes = 180 * 1024
+        l1_questions_cap = 96 * 1024
+        questions_l1: list[dict[str, Any]] = []
+        questions_truncated = False
+        if all_questions_l1:
+            ordered_q = (
+                [q for q in all_questions_l1 if q["question_ref"] == question_ref]
+                + [q for q in all_questions_l1 if q["question_ref"] != question_ref]
+            )
+            used_q_bytes = 0
+            for q_item in ordered_q:
+                q_bytes = len(canonical_json(q_item).encode("utf-8"))
+                if not questions_l1 or used_q_bytes + q_bytes <= l1_questions_cap:
+                    questions_l1.append(q_item)
+                    used_q_bytes += q_bytes
+                else:
+                    compact_q = {
+                        "question_ref": q_item["question_ref"],
+                        "status": q_item["status"],
+                        "title": q_item["title"][:200],
+                        "objective": q_item["objective"][:200],
+                        "completion_criteria": q_item["completion_criteria"][:200],
+                        "background": "",
+                        "scope_and_constraints": "",
+                        "cycle_count": q_item["cycle_count"],
+                        "truncated": True,
+                        "history_reader": q_item["history_reader"],
+                        "research_notes_reader": q_item["research_notes_reader"],
+                    }
+                    cq_bytes = len(canonical_json(compact_q).encode("utf-8"))
+                    if used_q_bytes + cq_bytes <= l1_questions_cap:
+                        questions_l1.append(compact_q)
+                        used_q_bytes += cq_bytes
+                    questions_truncated = True
+
+        cycle_dir_items: list[dict[str, Any]] = []
+        ordinal_by_q: dict[str, int] = defaultdict(int)
+        for cycle in all_history:
+            ordinal_by_q[cycle.question_ref] += 1
+            meta_status, meta_stage = cycle_meta.get(
+                cycle.cycle_ref,
+                (getattr(cycle, "status", None), getattr(cycle, "stage", None)),
+            )
+            stages_accepted = [
+                commit.stage
+                for commit in cycle.commits
+                if getattr(commit, "disposition", None) != "skipped"
+            ]
+            stages_skipped = [
+                commit.stage
+                for commit in cycle.commits
+                if getattr(commit, "disposition", None) == "skipped"
+            ]
+            cycle_dir_items.append({
+                "cycle_ref": cycle.cycle_ref,
+                "question_ref": cycle.question_ref,
+                "ordinal": ordinal_by_q[cycle.question_ref],
+                "status": meta_status,
+                "current_stage": meta_stage,
+                "stages_accepted": stages_accepted,
+                **({"stages_skipped": stages_skipped} if stages_skipped else {}),
+                "reader": canonical_reader(
+                    "research_graph.question_history.read",
+                    {"question_ref": cycle.question_ref, "cycle_ref": cycle.cycle_ref},
+                ),
+            })
+        dir_limit = self._WRITING_CYCLE_DIRECTORY_LIMIT
+        shown_dir_items = cycle_dir_items[:dir_limit]
+        shown_by_q: dict[str, int] = defaultdict(int)
+        for item in shown_dir_items:
+            shown_by_q[str(item["question_ref"])] += 1
+        continuation_readers: list[dict[str, Any]] = []
+        for q_ref_key, q_total in cycle_counts.items():
+            q_shown = shown_by_q.get(q_ref_key, 0)
+            if q_shown < q_total:
+                continuation_readers.append({
+                    "question_ref": q_ref_key,
+                    "shown": q_shown,
+                    "total": q_total,
+                    "reader": canonical_reader(
+                        "research_graph.question_history.read",
+                        {"question_ref": q_ref_key, "section": "cycles", "offset": q_shown, "limit": 20},
+                    ),
+                })
+        single_q_next_offset = (
+            continuation_readers[0]["shown"]
+            if len(cycle_counts) == 1 and len(continuation_readers) == 1
+            else None
+        )
+        cycles_directory = {
+            "total": len(cycle_dir_items),
+            "offset": 0,
+            "limit": dir_limit,
+            "next_offset": single_q_next_offset,
+            "continuation_readers": continuation_readers,
+            "items": shown_dir_items,
+        }
+
+        instruction = (
+            "L1 列出本 Quest 全部 Question 五字段与 Cycle 目录，L2 在全请求总字节预算内按相关性联合装载 "
+            "Idea/Plan/Bundle/Target 原始指标/Reasoning 六字段，L3 经 reader（含 research_memory.research_notes.read）按需下钻。"
+            "scientific_fields 是原文完整字段，deferred_fields 或被预算省略项尚未展开，成稿前沿 reader 读取所需内容，"
+            "不能把未展开解释为没有反证或限制。保持实际结论、数值尾零与适用范围；未完成日志不当作已完成结果。"
+        )
+        base_envelope_bytes = len(
+            canonical_json({
+                "quest_ref": quest_ref,
+                "question_ref": question_ref,
+                "basis_observed_at": basis_observed_at,
+                "goal": goal_doc.get("goal"),
+                "completion_criteria": goal_doc.get("completion_criteria"),
+                "background": goal_background,
+                "goal_revision_ref": goal_revision_ref,
+                "questions": questions_l1,
+                "cycles": cycles_directory,
+                "readers": readers,
+                "instruction": instruction,
+            }).encode("utf-8")
+        )
+
+        # L2: Unified whole-request budget; interleave stage prose AND Target outcome cards
+        # per Cycle (focus Question latest-first, Reasoning + Target metrics prioritized over older prose).
+        focus_cycles = [c for c in reversed(all_history) if question_ref is not None and c.question_ref == question_ref]
+        other_cycles = [c for c in reversed(all_history) if question_ref is None or c.question_ref != question_ref]
+        ordered_cycles = focus_cycles + other_cycles
+        targets_by_cycle = self._writing_target_cards_by_cycle(quest_ref)
+        all_target_cards_count = sum(len(targets_by_cycle.get(c.cycle_ref, ())) for c in ordered_cycles)
+
+        remaining_l2_bytes = min(
+            self._WRITING_L2_BUDGET_BYTES,
+            max(0, total_budget_bytes - base_envelope_bytes),
+        )
+        artifacts: list[dict[str, Any]] = []
+        artifacts_omitted_count = 0
+        target_outcomes: list[dict[str, Any]] = []
+
+        def _append_stage_artifact(cycle, stage: str, requests: dict, commits: dict) -> None:
+            nonlocal remaining_l2_bytes, artifacts_omitted_count
+            commit = commits.get(stage)
+            if commit is None:
+                return
+            artifact = self._artifact(quest_ref, cycle, requests.get(commit.request_ref), commit)
+            if artifact is None:
+                return
+            projected = self._writing_artifact(
+                artifact,
+                commit,
+                max_bytes=min(self._WRITING_ARTIFACT_CAP_BYTES, max(0, remaining_l2_bytes)),
+            )
+            projected["question_ref"] = cycle.question_ref
+            projected["cycle_ref"] = cycle.cycle_ref
+            entry_bytes = len(canonical_json(projected).encode("utf-8"))
+            if remaining_l2_bytes >= entry_bytes or (not artifacts and remaining_l2_bytes > 0):
+                artifacts.append(projected)
+                remaining_l2_bytes = max(0, remaining_l2_bytes - entry_bytes)
+            else:
+                artifacts_omitted_count += 1
+
+        for cycle in ordered_cycles:
+            requests = {request.request_ref: request for request in cycle.requests}
+            commits = {commit.stage: commit for commit in cycle.commits}
+            # Prioritize this cycle's Reasoning judgment & Target raw metrics before Plan/Idea/Bundle prose!
+            _append_stage_artifact(cycle, "reasoning", requests, commits)
+            for card in targets_by_cycle.get(cycle.cycle_ref, ()):
+                card_bytes = len(canonical_json(card).encode("utf-8"))
+                if remaining_l2_bytes >= card_bytes:
+                    target_outcomes.append(card)
+                    remaining_l2_bytes -= card_bytes
+            for stage in ("bundle", "plan", "idea"):
+                _append_stage_artifact(cycle, stage, requests, commits)
+
+        return {
+            "quest_ref": quest_ref,
+            "question_ref": question_ref,
             "basis_observed_at": basis_observed_at,
             "goal": goal_doc.get("goal"),
             "completion_criteria": goal_doc.get("completion_criteria"),
+            "background": goal_background,
             "goal_revision_ref": goal_revision_ref,
+            "questions": questions_l1,
+            "questions_total": len(all_questions_l1),
+            "questions_truncated": questions_truncated,
+            "cycles": cycles_directory,
+            "readers": readers,
             "scientific_artifacts": artifacts,
-            "availability": ("accepted_scientific_content" if any(
-                artifact["status"] == "accepted" for artifact in artifacts) else "no_accepted_scientific_result"),
-            "instruction": "scientific_fields 是原文的完整字段，非全文或生成摘要；deferred_fields 尚未展开，成稿前沿 reader 读取所需内容，不能把未展开解释为没有反证或限制。保持实际结论、结果与适用范围；未完成日志不当作已完成结果。"}
+            "scientific_artifacts_omitted_count": artifacts_omitted_count,
+            "target_outcomes": target_outcomes,
+            "target_outcomes_total": all_target_cards_count,
+            "target_outcomes_truncated": len(target_outcomes) < all_target_cards_count,
+            "availability": (
+                "accepted_scientific_content"
+                if any(artifact["status"] == "accepted" for artifact in artifacts) or bool(target_outcomes)
+                else "no_accepted_scientific_result"
+            ),
+            "instruction": instruction,
+        }
 
     @staticmethod
-    def _writing_artifact(artifact, commit):
+    def _writing_artifact(artifact, commit, *, max_bytes: int = 16 * 1024):
         result = {key: value for key, value in artifact.items() if key != "content"}
+        if isinstance(result.get("source"), dict):
+            result["source"] = {
+                k: v for k, v in result["source"].items() if k != "content_hash"
+            }
         content = artifact["content"]
         if content is None:
             return result
         source = artifact["source"]
-        # Bundle's accepted report is retained in its immutable StageCommit
-        # closure; Plan and Reasoning already have exact RM content readers.
+        # Unique immutable stage commits and RM stage contents resolve cleanly
+        # by source_ref without exposing 64-hex hashes to the Agent.
         from meta_research.research_pagination import canonical_reader
+
         reader_args = {
             "source_ref": commit.commit_ref if artifact["stage"] == "bundle" else source["content_ref"],
         }
-        if artifact["stage"] != "plan" and not str(reader_args["source_ref"]).startswith(("idea_content_", "plan_content_")):
-            reader_args["version_ref"] = (
-                commit.receipt.payload_hash if artifact["stage"] == "bundle" else source["content_hash"]
-            )
         result["reader"] = canonical_reader("research_memory.content.read", reader_args)
         fields = {
-            "plan": ("bundle_disposition", "rationale", "obligations", "gap_set",
-                     "work_briefs", "selected_evidence_bindings"),
-            "bundle": ("disposition", "formal_plan_ref", "brief_reports", "notes", "escalation",
-                "target_outcomes", "realized_experiment_keys", "blocker_refs",
-                "replan_synthesis", "accepted_target_commit_refs", "metric_result_refs", "evidence_refs"),
+            "idea": ("kind", "candidates", "recommendation", "no_viable", "notes"),
+            "plan": ("bundle_disposition", "rationale", "obligations", "work_briefs", "gap_set"),
+            "bundle": (
+                "formal_plan_ref",
+                "brief_reports",
+                "notes",
+                "escalation",
+                "target_outcomes",
+                "disposition",
+                "metric_result_refs",
+                "accepted_target_commit_refs",
+            ),
             "reasoning": ("essence", "key_findings", "cruxes", "big_picture", "reframing", "question_impacts"),
         }[artifact["stage"]]
         result.update(scientific_fields={}, deferred_fields=[], content_delivery="selected_fields")
         # A display budget never rejects an accepted scientific record or cuts
         # prose/JSON. Oversized semantic fields remain whole in the exact reader.
-        remaining = 16 * 1024
+        remaining = max(0, int(max_bytes))
         for field in fields:
             if field not in content:
                 continue
-            size = len(canonical_json(content[field]))
+            size = len(canonical_json(content[field]).encode("utf-8"))
             if size <= remaining:
                 result["scientific_fields"][field] = content[field]
                 remaining -= size

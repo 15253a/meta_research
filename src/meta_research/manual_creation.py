@@ -1986,7 +1986,7 @@ class ManualQuestionCreation:
             self.send_drafting_message(
                 str(context.context_ref),
                 expected_basis_hash=research_basis_hash,
-                message=str(decoded_scope.get("intent") or "请结合文献检索结果生成完整的六字段研究问题草稿。"),
+                message=str(decoded_scope.get("intent") or "请结合文献检索结果生成完整的五字段研究问题草稿。"),
                 idempotency_key="auto-draft:" + request_ref,
                 draft_fields=(
                     decoded_scope.get("draft_fields")

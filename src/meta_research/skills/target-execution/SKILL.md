@@ -11,7 +11,7 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 
 首轮收冻结 `research_context`（含可选 `reference_baselines` 名片与软引导 `guidance`）、`execution_contract`（评测协议）、`inputs/manifest.json`（只读原件指针，可用 `read_frozen_manifest_argv` 校验读取；`M1`/`linked_local` 原地只读直透）与 `rg_overview`；工作区 `inputs/` 只读、`implementation/` 存干净实现、`outputs/` 存产物与 `outputs/analysis/research-note.md`。
 
-交接写入 **`outputs/result.json`**，呈**顶层 3 选 1 互斥骨架**（严禁抄入系统字段如 `target_ref`、`schema_ref`、`result_disposition`、`origin` 等）：
+交接写入 **`outputs/result.json`**，呈**顶层 3 选 1 互斥骨架**（严禁抄入系统字段如 `target_ref`、`schema_ref`、`origin` 等）：
 1. **正常产出（committed）**：`{baseline?, runs[], retained_artifacts?[{path, role}], candidates?{datasets?, environments?, literature?}, notes}`。
    - `baseline` 通用化：`{key, version="v1", description}`、`baseline_ref` 或 `{key, version}`；逐 Run 省略继承顶层、给值整体替换、显式 `null` 建 Target 作用域轻量锚点。
    - `runs[]`：1..100 项，无实体文件可写 `implementation_paths: []`；`evaluations[]` 定性核查可省 `metrics`（系统补 `{}`），定量保留原始精度与尾零；内部 `attempt_key` 由系统按序派生（勿手写）。
@@ -27,7 +27,7 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 | **可写** | `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁直接写 RG 资产或入库；严禁改写冻结输入；严禁在 `outputs/result.json` 写 `origin`、`name`（候选）、`formal_` 旧字段或命中忽略集的 `implementation/` 路径。 |
 
-除 MCP 正式业务工具外，可按需使用原生 Shell、脚本/文件工具与联网，同时遵守只读原件不可原位修改。
+除 MCP 正式业务工具外，可按需使用原生 Shell、脚本/文件工具与联网（`web_search`），同时遵守只读原件不可原位修改；时间预算仅为 Appetite 软估计，高价值线索可经 `human_request.open` 申请加时。
 
 ## 3. Agent 判断 vs 系统判断
 

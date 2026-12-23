@@ -10,9 +10,9 @@ RG 通过 **Question、Baseline、Literature、Environment、Dataset、Human Int
 | :--- | :--- | :--- | :--- |
 | **Question**（问题树与历程） | **系统自动维护** | **0 个**（纯只读） | 建题/变更由 **系统**落账；跨题影响与转向判断记录在 Reasoning 交接中。 |
 | **Baseline**（方法与实验事实） | **系统自动维护** | **0 个**（纯只读） | Target 交卷由 **Finalizer + RG（系统）** 自动建 `TargetCommit/Run/Evaluation/Baseline`。 |
-| **Datasets**（数据集柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **被作用物**：被剥离并固化的静态观测集合。查重、多父同型血缘（`source_dataset_refs`）与用途归 **上游 4 阶段**；Target 仅交 `dataset_candidates`。 |
-| **Environments**（环境柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **作用场**：执行前提、物理/虚拟规律、外部接入渠道或有状态交互载体。复现价值、多父同型血缘（`source_environment_refs`）与绑定归 **上游 4 阶段**；Target 仅交 `environment_candidates`。 |
-| **Literature**（文献柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | 查重、来源与阅读结论归 **上游 4 阶段**；Target 仅交 `literature_candidates`。 |
+| **Datasets**（数据集柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **被作用物**：被剥离并固化的静态观测集合。查重、多父同型血缘（`source_dataset_refs`）与用途归 **上游 4 阶段**；Target 仅交 `candidates.datasets[]`。 |
+| **Environments**（环境柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | **作用场**：执行前提、物理/虚拟规律、外部接入渠道或有状态交互载体。复现价值、多父同型血缘（`source_environment_refs`）与绑定归 **上游 4 阶段**；Target 仅交 `candidates.environments[]`。 |
+| **Literature**（文献柜） | **上游 Agent 策展** | 2 写口（`register/reference`） | 查重、来源与阅读结论归 **上游 4 阶段**；Target 仅交 `candidates.literature[]`。 |
 | **Human Interact**（协作与材料） | **系统自动维护** | 仅 3 协作口（`human_request.open`、`human_guidance.read/feedback`） | 上传/挂载、指导、答复与交付卡由 **系统**自动落账并全 Quest 只读（除非用户设不可见）。 |
 
 ### 首轮 `rg_overview` 地图语义（`<= 3,072 B` 永不折叠/淘汰）
@@ -36,7 +36,7 @@ RG 六入口与 `assets.page` 的 `query` 均为**词法关键词检索（非语
 
 ## Baseline：复用方法、实施与评价
 
-Target 承担有目的、有实际执行与反馈的科研工作，全部形态统一沿以下通用层级组织：
+Target 承担有目的、有实际执行与反馈的科研工作。在本系统中，**`Baseline` 不是机器学习专属基准模型，而是“每次工作留下的可复用演进锚点”**（无论别人的还是我们自己的，涵盖训练代码、数据清洗脚本、文献调研流程、仿真环境构建或理论推导），与派单管理轴 `Target` 在 `Run / Evaluation` 处多对多正交交汇，全部形态统一沿以下通用层级组织：
 
 | 对象 | 研究含义 |
 | :--- | :--- |
@@ -80,6 +80,6 @@ Target 承担有目的、有实际执行与反馈的科研工作，全部形态�
 - 正文 JSON 与文本文件（含 `research_memory.content.read`、`stage_context.read`、`research_notes.read`、`creation_basis.read`、`human_interaction.read`）：统一使用 `offset` + `limit`（默认 `16384`、上限 `65536`），严守 UTF-8 字符边界（截断或偏移落半字符退参），固定返回 8 键 `BytePageEnvelope` `{source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}`（空文件与末页统一 `complete=true` 且 `next_offset=null`，无宿主机路径置 `null`）。
 - 二进制文件与附件：固定返回 `{source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint}`，**不返回 base64**；`hint` 固定原文为只读原位读取提示；上传二进制按授权范围懒物化原子发布，可通过同权 `/api/v1/research-content/download` 下载。
 - 目录与受管资产直读（`research_memory.content.read`）：目录按单层直接子项返回（子目录在前带递归 `size`、文件在后，`limit > 25` 钳制回显 `25`，复用 `entry_path` 逐层钻入）；受管子树在 `<= 256 MiB` 且 `<= 20,000` 文件时返回只读 `access_path` 供本地直搜，若 `access_path` 为 `null` 且带 `access_path_omitted_reason="subtree_exceeds_limit"`，收窄 `entry_path`（如 `"src"`）即可拿子树路径；单二进制文件免受 256 MiB 目录上限直接返只读路径，未物化受管纯文本单文件 `access_path: null`，`linked_local` 资产附 `custody="linked_local"` 原位直透宿主路径且零缓存。
-- 精确版本与已知身份省略：`research_memory.content.read` 对唯一不可变源（AssetVersion、冻结 LiteratureSnapshot、Question、已接纳 ScientificOutcome、treatment、人类答复/上传、creation_basis）允许省略 `version_ref`（Question 自动绑定最新已接纳正文版本）；多资产/多版本源须由 `ReaderRef` 钉准，绝不猜最新。`stage_context.read` / `research_notes.read` 可省通道已知的 `context_pack_ref`，`agent_runtime.target_run.progress` 可省 `target_ref`（且剥离内部 `handle`，保留可用 `raw_reader`），`creation_basis.read` 无需手抄 64 位 `expected_basis_hash`。
+- 精确版本与已知身份省略：`research_memory.content.read` 对唯一不可变源（AssetVersion、冻结 LiteratureSnapshot、Question、已接纳 ScientificOutcome、treatment、人类答复/上传、creation_basis）允许省略 `version_ref`（Question 自动绑定最新已接纳正文版本）；多资产/多版本源须由 `ReaderRef` 钉准，绝不猜最新。`stage_context.read` / `research_notes.read` 可省通道已知的 `context_pack_ref`，`agent_runtime.target_run.progress` 可省 `target_ref`（且剥离内部 `handle`，保留可用 `raw_reader`），`creation_basis.read` 无需手抄任何 64 位基准哈希。
 - 精确读口收敛：`target_formal_results.read` 返回完整卡 `items[]` 与独立分页产物 `artifacts[]`；`formal_results.read` 统一经 `items[]` 展示不再在顶层重复 `primary`；`assets.lifecycle` 仅在顶层保留一份 `changes[]` 并在 `versions[]` 每项附 `reader`。
 - 上游 4 阶段写 RG 资源、`assets.intake`、`quest_goal.evolve`、`human_guidance.feedback` 或 `human_request.open` 效果未知时，一律以原 `effect_id` 调用纯只读 `effects.reconcile(operation_id, effect_id, ...)` 查回执（续接 `human_request.open` 可条件传 `predecessor_request_ref`；`human_guidance.read`/`.feedback` 可条件传 `delivery_ref`）；普通文献登记与 Target 候选整理流程见[材料与保管](materials-and-custody.md#资源整理与正式登记)、[准确读取与错误](materials-and-custody.md#准确读取与错误)与[Plan 的 Owner 操作](../plan_stage/references/owner-operations.md)。

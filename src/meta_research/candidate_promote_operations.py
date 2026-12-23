@@ -89,7 +89,8 @@ def candidate_promote_operations(graph, agent_runtime) -> tuple[SemanticOperatio
             owning_module="research_graph",
             description=(
                 "Promote selected Target candidates (D1..Dn, E1..En, L1..Ln) from an accepted "
-                "TargetCommit into RG using short IDs; unpicked candidates stay in RM."
+                "TargetCommit into formal RG snapshots using short IDs; unpicked candidates stay in RM "
+                "and do not appear in datasets/environments/literature.page until promoted."
             ),
             access_mode="effect",
             reconciliation_operation_id="effects.reconcile",
