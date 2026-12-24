@@ -102,6 +102,7 @@ function emptyChangeDraft(versionRef: string | null): ChangeDraft {
 
 export function ResearchAssetsWorkbench({
   initial,
+  snapshotRevision = 0,
   currentQuestRef = null,
   currentQuestionRef = null,
   intakeWorkerReady,
@@ -110,6 +111,7 @@ export function ResearchAssetsWorkbench({
   onChanged,
 }: {
   initial: ResearchAssetsView;
+  snapshotRevision?: number;
   currentQuestRef?: string | null;
   currentQuestionRef?: string | null;
   intakeWorkerReady: boolean;
@@ -561,7 +563,10 @@ export function ResearchAssetsWorkbench({
     }
   }, [busy, historyCursor, selectedRef]);
 
+  const openerFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
+    openerFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (!dialog.open) dialog.showModal();
@@ -617,7 +622,13 @@ export function ResearchAssetsWorkbench({
       dialog.dataset.open = "false";
       dialog.close();
     }
+    const opener = openerFocusRef.current;
     onClose();
+    if (opener?.isConnected) {
+      requestAnimationFrame(() => {
+        if (opener.isConnected) opener.focus({ preventScroll: true });
+      });
+    }
   };
 
   const refreshAfterAcceptedCommand = async (
@@ -895,7 +906,7 @@ export function ResearchAssetsWorkbench({
           </button>
         </header>
 
-        <ResearchLibrary questRef={currentQuestRef} questionRef={currentQuestionRef} refreshRevision={initial.revision} />
+        <ResearchLibrary questRef={currentQuestRef} questionRef={currentQuestionRef} refreshRevision={initial.revision + view.revision + snapshotRevision} />
         <details className="asset-storage-details">
           <summary>{t("保存文件与保管设置", "Save files and manage storage")}</summary>
         <div className="asset-body">

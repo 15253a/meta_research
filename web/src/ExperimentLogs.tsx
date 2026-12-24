@@ -358,7 +358,7 @@ export function ExperimentLogs({ target, blockedByHumanRequest, activityPaused, 
 
   const panel = <section id={embedded ? undefined : "experiment-log-dialog"} ref={windowRef}
     className={`experiment-log-window${embedded ? " experiment-log-inline" : ""}`} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"}
-    aria-label={embedded ? `${target.target_key} ${file?.relative_path ?? embeddedLogRef}` : `${target.target_key} 日志文件`} aria-hidden={blockedByHumanRequest ? true : undefined}
+    aria-label={embedded ? `${target.target_key} ${file?.relative_path ?? "运行日志"}` : `${target.target_key} 日志文件`} aria-hidden={blockedByHumanRequest ? true : undefined}
     data-target-run-ref={target.target_run_ref} data-log-ref={embeddedLogRef}
     inert={blockedByHumanRequest} data-hc-background data-hc-inert-owner="experiment-log"
     data-minimized={minimized ? "true" : "false"}
@@ -368,13 +368,13 @@ export function ExperimentLogs({ target, blockedByHumanRequest, activityPaused, 
       }
     }}>
     <header className="experiment-log-header">
-      <div><small>{embedded ? target.target_key : "日志文件 · 原始写入"}</small><b>{embedded ? file?.relative_path ?? embeddedLogRef : target.target_key}</b></div>
+      <div><small>{embedded ? target.target_key : "日志文件 · 原始写入"}</small><b>{embedded ? file?.relative_path ?? "等待日志文件…" : target.target_key}</b></div>
       {!embedded ? <div className="experiment-log-window-actions">
         <button type="button" onClick={onMinimize} aria-label={minimized ? "展开工作日志" : "最小化工作日志"}>{minimized ? "展开" : "最小化"}</button>
         <button ref={closeRef} type="button" onClick={onClose} aria-label="关闭工作日志">×</button>
       </div> : null}
     </header>
-    {!embedded ? <p className="experiment-log-source-note">当前按 train/eval 文件名查找。文件名不代表训练或模型评估已经运行。此处展示文件的原始写入。</p> : null}
+    {!embedded ? <p className="experiment-log-source-note">自动扫描工作目录中的运行日志文件，按文件原始写入增量展示。</p> : null}
     {minimized ? <p className="experiment-log-minimized">{file?.name ?? "等待日志文件"} · 已暂停读取</p> : <div className="experiment-log-body">
       {!embedded ? <ExperimentOutputViews view="files" onChange={view => { if (view === "records") onShowExecution(); }} /> : null}
       <div className="experiment-log-toolbar">
@@ -394,7 +394,7 @@ export function ExperimentLogs({ target, blockedByHumanRequest, activityPaused, 
               setError(null);
               setRefresh(value => value + 1);
             }}>
-            {!currentCatalog?.logs.length ? <option value="">尚未发现 train/eval 命名的日志文件</option> : null}
+            {!currentCatalog?.logs.length ? <option value="">尚未发现运行日志文件</option> : null}
             {currentCatalog?.logs.map(log => <option key={log.log_ref} value={log.log_ref}>
               {log.relative_path}
             </option>)}
@@ -404,7 +404,7 @@ export function ExperimentLogs({ target, blockedByHumanRequest, activityPaused, 
         <label className="experiment-log-wrap"><input type="checkbox" checked={rawCharacters} onChange={event => setRawCharacters(event.currentTarget.checked)} />控制字符原样</label>
       </div>
       <div className="experiment-log-states"><span data-connection={paused ? "paused" : connection}><i aria-hidden="true" />{connectionLabel}</span>
-        <span>{executionStatus ? "执行状态" : "Target 状态"}：{taskLabel}</span>
+        <span>{executionStatus ? "执行状态" : "工作项状态"}：{taskLabel}</span>
       </div>
       {file ? <div className="experiment-log-file-facts"><code title={file.relative_path}>{file.relative_path}</code>
         <span>{fileSize(sourceBytes)} · 最近写入 {timeLabel(file.modified_at)}</span></div> : null}
@@ -424,8 +424,8 @@ export function ExperimentLogs({ target, blockedByHumanRequest, activityPaused, 
         }}>{displayText}</pre> : <div className="experiment-log-empty" role="status">
         <span aria-hidden="true">⌘</span>
         <b>{connection === "connecting" ? "正在查找日志文件…"
-          : currentCatalog?.status === "unavailable" ? "当前 Target 的日志文件暂不可读"
-            : file ? "正在读取文件末尾…" : "尚未发现 train/eval 命名的日志文件"}</b>
+          : currentCatalog?.status === "unavailable" ? "当前工作项的日志文件暂不可读"
+            : file ? "正在读取文件末尾…" : "尚未发现运行日志文件"}</b>
         <p>{file ? "首次只读取末尾一段，后续增量刷新。"
           : "文件页每 2 秒自动查找，发现文件后增量刷新。任务准备、资料核查和命令输出可在“任务执行记录”中实时查看。"}</p>
         {!file ? <button type="button" className="experiment-log-execution-link" onClick={onShowExecution}>查看任务执行记录</button> : null}

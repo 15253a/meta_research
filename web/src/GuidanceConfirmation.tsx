@@ -171,10 +171,10 @@ export function GuidanceConfirmation({ proposal, onChanged }: { proposal: Compan
         {review.guidance.work_materials ? <ReceivingIdentity receiver={review.guidance.work_materials.receiver} /> : null}
         {!materialScopeMatches ? <p role="alert">作用范围已变化，请重新选择材料以核对其精确接收位置。</p> : null}
         {confirmed ? <p role="status">已确认保存。等待适用研究工作接续；送达、读取和实际影响以研究回执为准。</p> : proposed ? <div className="guidance-confirmation-actions">
-          <button type="button" disabled={pending || !valid} onClick={() => void confirmAndDeliver()}>按以上内容确认并下发</button>
+          <button type="button" disabled={pending || !valid} onClick={() => void confirmAndDeliver()}>{pending ? "正在确认下发…" : "按以上内容确认并下发"}</button>
           <button type="button" disabled={pending} onClick={() => setReview({ ...review, cancelled: true })}>取消审阅</button>
         </div> : <p role="status">这份建议已失效或已转换，请查看当前指导及回执。</p>}
-        {error ? <p role="alert">{error} · 保留当前内容供核对；重试仍使用同一请求身份。</p> : null}
+        {error ? <div role="alert" className="authoritative-block-error"><span>确认下发未能完成，当前内容已保留供核对，可直接重试。</span><details className="tech-details-fold"><summary>技术详情</summary><code>{error}</code></details></div> : null}
       </div>
     </details>
   </article>;

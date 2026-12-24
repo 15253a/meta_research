@@ -2602,7 +2602,7 @@ export function HumanRequestSurface({
         {recoveryDiagnostic ? <p role="status">有本地回应恢复记录无法识别，原内容已保留。{recoveryDiagnostic}</p> : null}
         {selected ? (
           <HumanRequestView
-            key={`${selected.request_ref}:${selected.revision}`}
+            key={selected.request_ref}
             request={selected}
             requests={items}
             onSelectRequest={onSelect}
@@ -3679,6 +3679,57 @@ function RequestForm({ request, commands, authorizations, onChanged, selectedRep
   );
 }
 
+export function describeHighRiskAuthorization(
+  authorization: unknown,
+  fallbackObligation?: string,
+): {
+  capabilityLabel: string;
+  scopePoints: string[];
+  ifApproved: string;
+  ifDeclined: string;
+} {
+  const capabilityLabels: Record<string, string> = {
+    high_risk_target_execution: "高风险单次研究任务执行",
+    external_network_access: "受控外部网络访问",
+    external_api_call: "外部接口调用",
+    paid_compute: "计费算力资源调用",
+    filesystem_write: "受限目录写入",
+    broad_research: "研究流程持续授权",
+  };
+  const auth = isRecord(authorization) ? authorization : {};
+  const rawCap = typeof auth.capability === "string" ? auth.capability.trim() : "";
+  const capabilityLabel = rawCap
+    ? (capabilityLabels[rawCap] ?? "受控专项权限")
+    : "受控专项权限";
+  const scope = isRecord(auth.scope) ? auth.scope : {};
+  const scopePoints: string[] = [];
+  const addPoint = (label: string, value: unknown) => {
+    if (typeof value === "string" && value.trim()) {
+      scopePoints.push(`${label}：${value.trim()}`);
+    } else if (Array.isArray(value)) {
+      const joined = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).join("、");
+      if (joined) scopePoints.push(`${label}：${joined}`);
+    }
+  };
+  addPoint("适用工作项", scope.target_key ?? scope.brief_key ?? scope.task_label);
+  addPoint("执行概要", scope.summary ?? scope.description ?? scope.action ?? scope.reason);
+  addPoint("作用对象 / 目标位置", scope.destination ?? scope.host ?? scope.path ?? scope.endpoint);
+  addPoint("授权时限", scope.duration ?? scope.valid_for);
+  addPoint("明确排除项", scope.exclusions);
+  if (scopePoints.length === 0 && fallbackObligation?.trim()) {
+    scopePoints.push(`本次请求范围：${fallbackObligation.trim()}`);
+  }
+  if (scopePoints.length === 0) {
+    scopePoints.push("仅限当前这条待审批请求所绑定的单次操作，不自动扩大到其他任务。");
+  }
+  return {
+    capabilityLabel,
+    scopePoints,
+    ifApproved: "同意后，系统仅为本次指定工作放行一次受控权限，不会向其他任务或阶段外溢。",
+    ifDeclined: "拒绝后，本次高风险单次任务不会启动；研究团队会读取你的意见并可改用安全替代方案继续推进。",
+  };
+}
+
 function HumanResponseReview({ request, response, pending, onClose, onConfirm }: {
   request: HumanRequestItem; response: HumanRequestResponseBody; pending: boolean;
   onClose: () => void; onConfirm: () => void;
@@ -3690,29 +3741,57 @@ function HumanResponseReview({ request, response, pending, onClose, onConfirm }:
     element?.showModal();
     return () => { element?.close(); opener?.focus({ preventScroll: true }); };
   }, []);
+  const authSummary = response.facts?.authorization
+    ? describeHighRiskAuthorization(response.facts.authorization, request.obligation)
+    : null;
   return <dialog ref={dialog} className="hc-response-review workspace-modal" aria-label="审阅正式回应"
     onCancel={event => { event.preventDefault(); event.stopPropagation(); onClose(); }}
     onKeyDown={event => { if (event.key === "Escape") event.stopPropagation(); }}>
     <header><h3>审阅正式回应</h3><button type="button" disabled={pending} onClick={onClose}>返回编辑</button></header>
-    <p>{request.obligation}</p><small>{request.request_ref} · 修订 {request.revision}</small>
-    <dl><dt>回应决定</dt><dd>{response.decision === "provided" ? "提供回应" : response.decision === "declined" ? "拒绝" : "暂缓"}</dd>
-      <dt>实际反馈与已选助手说明</dt><dd>{response.note || "未提供文字"}</dd></dl>
-    {response.facts?.authorization ? <section><b>本次精确授权</b><pre>{JSON.stringify(response.facts.authorization, null, 2)}</pre></section> : null}
-    {isRecord(response.facts.time_budget_decision) && <section><b>本次明确批准</b><p>
+    <p className="hc-review-obligation">{request.obligation}</p>
+    <dl><dt>回应决定</dt><dd>{response.decision === "provided" ? "同意并提交回应" : response.decision === "declined" ? "拒绝此请求" : "暂缓处理"}</dd>
+      <dt>附加说明</dt><dd>{response.note || "未填写补充说明"}</dd></dl>
+    {authSummary ? (
+      <section className="hc-auth-summary-card" aria-label="本次授权范围与后果">
+        <div className="hc-auth-summary-head">
+          <span className="hc-auth-tag">单次专项授权</span>
+          <b>{authSummary.capabilityLabel}</b>
+        </div>
+        <ul className="hc-auth-scope-list">
+          {authSummary.scopePoints.map((point, index) => <li key={index}>{point}</li>)}
+        </ul>
+        <p className="hc-auth-consequence"><b>确认同意后：</b>{authSummary.ifApproved}</p>
+        <p className="hc-auth-consequence"><b>若返回改选拒绝：</b>{authSummary.ifDeclined}</p>
+        <details className="tech-details-fold">
+          <summary>技术详情</summary>
+          <p className="hc-tech-ref-line">请求标识：<code>{request.request_ref}</code> · 修订 <span className="tabular-nums">{request.revision}</span></p>
+          <pre>{JSON.stringify(response.facts.authorization, null, 2)}</pre>
+        </details>
+      </section>
+    ) : (
+      <details className="tech-details-fold">
+        <summary>技术详情</summary>
+        <p className="hc-tech-ref-line">请求标识：<code>{request.request_ref}</code> · 修订 <span className="tabular-nums">{request.revision}</span></p>
+      </details>
+    )}
+    {isRecord(response.facts.time_budget_decision) && <section className="hc-auth-summary-card"><b>本次明确批准</b><p>
       {typeof response.facts.time_budget_decision.additional_seconds === "number"
         ? `增加 ${durationLabel(response.facts.time_budget_decision.additional_seconds)}`
         : response.facts.time_budget_decision.total_seconds == null ? "不设固定截止"
         : `新的总时长 ${durationLabel(Number(response.facts.time_budget_decision.total_seconds))}`}
       。已用时间和申请等候消耗继续保留。</p></section>}
-    {isRecord(response.facts.time_budget_decision) && typeof response.facts.time_budget_decision.confirmed_remaining_seconds === "number" && <section>
+    {isRecord(response.facts.time_budget_decision) && typeof response.facts.time_budget_decision.confirmed_remaining_seconds === "number" && <section className="hc-auth-summary-card">
       <b>确认当前剩余 {durationLabel(response.facts.time_budget_decision.confirmed_remaining_seconds)}</b>
       <p>{String(response.facts.time_budget_decision.correction_reason)}</p><p>保留原计时证据，并记录这次人工校正。</p>
     </section>}
     {response.materials?.map((material, index) => material.kind === "server_reference" ? <p key={index}>
       {material.selection.server.hostname} · {material.selection.absolute_path}<br />{material.selection.description}
     </p> : null)}
-    <p>确认后将把回应交回当前研究流程，并由系统核对推进。</p>
-    <button type="button" className="hc-submit" disabled={pending} onClick={onConfirm}>{pending ? "正在提交…" : "确认提交回应"}</button>
+    <p className="hc-review-footer-note">确认后将把你的决定交回当前研究流程，并由系统核对推进。</p>
+    <div className="hc-review-footer-actions">
+      <button type="button" className="hc-review-back" disabled={pending} onClick={onClose}>返回修改</button>
+      <button type="button" className="hc-submit" disabled={pending} onClick={onConfirm}>{pending ? "正在提交…" : "确认提交回应"}</button>
+    </div>
   </dialog>;
 }
 
@@ -3784,16 +3863,18 @@ function OptionalNote({
   value,
   onChange,
   placeholder,
+  disabled = false,
 }: {
   value: string;
   onChange: (value: string) => void;
   placeholder: string;
+  disabled?: boolean;
 }) {
   return (
     <label className="hc-optional-note">
       <span><b>有自己的处理想法？只填这里也可以</b><em>备注 · 可选</em></span>
       <p>不需要先完成其他字段；核对时会判断是否还需补充。</p>
-      <textarea value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} />
+      <textarea value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} />
     </label>
   );
 }
@@ -3864,6 +3945,7 @@ function LibraryForm({
           <p>不用选择上面的恢复路线。写下希望暂停、改用其他来源或之后再处理，然后直接提交。</p>
           <textarea
             value={note}
+            disabled={disabled}
             onChange={(event) => setNote(event.target.value)}
             placeholder="例如：先暂停这篇；或者改为向作者索取全文。"
           />
@@ -4078,9 +4160,27 @@ function PermissionForm({
     }
   };
 
+  const authDescription = describeHighRiskAuthorization(authorization, request.obligation);
   return (
     <>
-      <p className="hc-permission-summary">选择“接受”后先审阅精确授权；明确确认才签发授权并交回本请求。</p>
+      <section className="hc-auth-summary-card" aria-label="授权范围与操作后果说明">
+        <div className="hc-auth-summary-head">
+          <span className="hc-auth-tag">高风险单次授权</span>
+          <b>{authDescription.capabilityLabel}</b>
+        </div>
+        <ul className="hc-auth-scope-list">
+          {authDescription.scopePoints.map((point, idx) => <li key={idx}>{point}</li>)}
+        </ul>
+        <p className="hc-auth-consequence"><b>同意后：</b>{authDescription.ifApproved}</p>
+        <p className="hc-auth-consequence"><b>拒绝后：</b>{authDescription.ifDeclined}</p>
+        {Object.keys(authorization).length > 0 ? (
+          <details className="tech-details-fold">
+            <summary>技术详情</summary>
+            <pre>{JSON.stringify(authorization, null, 2)}</pre>
+          </details>
+        ) : null}
+      </section>
+      <p className="hc-permission-summary">点击“接受”后仍会弹出二次审阅确认窗口；只有在你明确确认后才会签发本次单次授权。</p>
       <div className="hc-permission-actions" aria-busy={authorizationPending || disabled}>
         <button type="button" className="allow" disabled={disabled || authorizationPending || !capability} onClick={() => reviewAuthorization(accept)}>
           {authorizationPending ? "正在提交…" : "接受"}
@@ -4092,7 +4192,7 @@ function PermissionForm({
       {!capability ? <p className="hc-response-boundary hc-response-boundary--warning" data-receipt-tone="warning">授权范围尚未提供，暂时无法接受。</p> : null}
       <details className="hc-permission-note">
         <summary>添加备注（可选）</summary>
-        <OptionalNote value={note} onChange={setNote} placeholder="写下限制、疑问或建议的替代方案。" />
+        <OptionalNote value={note} disabled={disabled || authorizationPending} onChange={setNote} placeholder="写下限制、疑问或建议的替代方案。" />
       </details>
       {request.impact_preview ? <ImpactPreview preview={request.impact_preview} /> : preview ? (
         <details className="hc-permission-note">

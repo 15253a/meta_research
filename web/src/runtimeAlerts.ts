@@ -252,6 +252,38 @@ export type AuthoritativeBlockActionResult = {
   resolved_at: number;
 };
 
+export type BlockCardLockController = {
+  tryAcquire: (blockId: string, action: string) => boolean;
+  release: (blockId: string) => void;
+  isCardLocked: (blockId: string) => boolean;
+  isActionPending: (blockId: string, action: string) => boolean;
+  snapshot: () => Record<string, string>;
+};
+
+/** Synchronous whole-card lock preventing concurrent or rapid double-click submissions on the same authoritative block card. */
+export function createBlockCardLockController(): BlockCardLockController {
+  const active = new Map<string, string>();
+  return {
+    tryAcquire(blockId: string, action: string): boolean {
+      if (!blockId || active.has(blockId)) return false;
+      active.set(blockId, action);
+      return true;
+    },
+    release(blockId: string): void {
+      active.delete(blockId);
+    },
+    isCardLocked(blockId: string): boolean {
+      return active.has(blockId);
+    },
+    isActionPending(blockId: string, action: string): boolean {
+      return active.get(blockId) === action;
+    },
+    snapshot(): Record<string, string> {
+      return Object.fromEntries(active.entries());
+    },
+  };
+}
+
 export async function resolveAuthoritativeBlockWithRefresh(
   block: Pick<AuthoritativeBlock, "block_id" | "scope_kind" | "scope_ref" | "run_ref" | "target_ref" | "resource_key" | "generation">,
   action: string,

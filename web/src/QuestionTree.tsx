@@ -417,36 +417,45 @@ function EvidenceInspector({ value }: { value: QuestionEvidenceView }) {
   if (value.status !== "ready") {
     return (
       <div className="question-query-state">
-        <b>{value.status === "absent" ? "没有精确 Question 证据绑定" : "证据查询暂不可用"}</b>
-        <code>{value.reason?.code ?? "question_evidence_unavailable"}</code>
+        <b>{value.status === "absent" ? "暂未记录绑定到此研究问题的证据材料" : "证据查询暂不可用"}</b>
         {typeof value.reason?.quest_evidence_role_count === "number" ? (
-          <small>Quest 有 {value.reason.quest_evidence_role_count} 个 evidence role；未把它们冒充为当前 Question 的来源。</small>
+          <small>该项目共有 {value.reason.quest_evidence_role_count} 项证据角色，未自动归入当前研究问题。</small>
         ) : null}
+        <details className="tech-details-fold">
+          <summary>技术详情</summary>
+          <code>{value.reason?.code ?? "question_evidence_unavailable"}</code>
+        </details>
       </div>
     );
   }
   return (
     <>
-      <div className="question-query-binding">
-        <span><small>Question binding / AE</small><b>{value.binding?.request_ref}</b></span>
-        <span><small>ContextPack</small><b>{value.binding?.context_pack_ref} · evidence r{value.binding?.evidence_reference_revision}</b></span>
-        <span><small>Question receipt / RG</small><b>{value.binding?.question_receipt_ref}</b></span>
-      </div>
       <div className="question-evidence-list">
         {value.items.map((item) => (
           <article key={item.evidence_ref}>
-            <small>EVIDENCE REF · {item.asset.media_type}</small>
+            <small>证据材料 · {item.asset.media_type}</small>
             <h3>{item.asset.display_name}</h3>
-            <code>{item.evidence_ref}</code>
-            <dl>
-              <div><dt>RG role receipt</dt><dd>{item.role.receipt.receipt_ref}</dd></div>
-              <div><dt>RM asset receipt</dt><dd>{item.asset.receipt.receipt_ref}</dd></div>
-              <div><dt>Integrity / availability</dt><dd>{item.asset.integrity} · {item.asset.availability}</dd></div>
-              <div><dt>Content hash</dt><dd>{item.asset.content_hash}</dd></div>
-            </dl>
+            <p className="question-evidence-status">状态：{item.asset.integrity} · {item.asset.availability}</p>
+            <details className="tech-details-fold">
+              <summary>技术详情</summary>
+              <dl>
+                <div><dt>证据标识</dt><dd><code>{item.evidence_ref}</code></dd></div>
+                <div><dt>角色回执</dt><dd><code>{item.role.receipt.receipt_ref}</code></dd></div>
+                <div><dt>资产回执</dt><dd><code>{item.asset.receipt.receipt_ref}</code></dd></div>
+                <div><dt>内容校验值</dt><dd><code>{item.asset.content_hash}</code></dd></div>
+              </dl>
+            </details>
           </article>
         ))}
       </div>
+      <details className="tech-details-fold">
+        <summary>技术详情 · 问题绑定记录</summary>
+        <div className="question-query-binding">
+          <span><small>请求标识</small><b>{value.binding?.request_ref}</b></span>
+          <span><small>上下文包</small><b>{value.binding?.context_pack_ref} · r{value.binding?.evidence_reference_revision}</b></span>
+          <span><small>问题回执</small><b>{value.binding?.question_receipt_ref}</b></span>
+        </div>
+      </details>
     </>
   );
 }
@@ -463,37 +472,52 @@ function HistoryInspector({
   if (value.status !== "ready" || !value.question || !value.lifecycle) {
     return (
       <div className="question-query-state">
-        <b>{value.status === "absent" ? "未找到已接纳 Question" : "问题历史暂不可用"}</b>
-        <code>{value.reason?.code ?? "question_history_unavailable"}</code>
+        <b>{value.status === "absent" ? "未找到已立项研究问题" : "问题历史暂不可用"}</b>
+        <details className="tech-details-fold">
+          <summary>技术详情</summary>
+          <code>{value.reason?.code ?? "question_history_unavailable"}</code>
+        </details>
       </div>
     );
   }
   const content = value.question.content.document;
+  const actionLabel = (action: string) => ({
+    accepted: "立项接纳",
+    prune: "移出支线",
+    restore: "恢复支线",
+  } as Record<string, string>)[action] ?? action;
+  const lifecycleLabel = value.lifecycle.status === "active" ? "进行中" : value.lifecycle.status === "pruned" ? "已移出" : value.lifecycle.status;
   return (
     <>
       <div className="question-history-content">
         <div>
-          <small>ACCEPTED CONTENT / RM</small>
+          <small>已立项问题内容 · {lifecycleLabel}（版本 {value.lifecycle.revision}）</small>
           <h3>{content.title}</h3>
           <p>{content.objective}</p>
         </div>
-        <dl>
-          <div><dt>Identity / RG</dt><dd>{value.question.question_ref} · parent {value.question.parent_question_ref ?? "root"}</dd></div>
-          <div><dt>Lifecycle / RG</dt><dd>{value.lifecycle.status} · r{value.lifecycle.revision}</dd></div>
-          <div><dt>Content receipt</dt><dd>{value.question.receipts.content_acceptance.receipt_ref}</dd></div>
-          <div><dt>Question receipt</dt><dd>{value.question.receipts.question_acceptance.receipt_ref}</dd></div>
-        </dl>
+        <details className="tech-details-fold">
+          <summary>技术详情</summary>
+          <dl>
+            <div><dt>问题标识</dt><dd><code>{value.question.question_ref}</code>（父题：{value.question.parent_question_ref ?? "根节点"}）</dd></div>
+            <div><dt>生命周期</dt><dd>{value.lifecycle.status} · r{value.lifecycle.revision}</dd></div>
+            <div><dt>内容回执</dt><dd><code>{value.question.receipts.content_acceptance.receipt_ref}</code></dd></div>
+            <div><dt>立项回执</dt><dd><code>{value.question.receipts.question_acceptance.receipt_ref}</code></dd></div>
+          </dl>
+        </details>
       </div>
       <ol className="question-history-events">
         {value.events.map((event) => (
           <li key={`${event.action}:${event.record_ref}`}>
             <span aria-hidden="true" />
             <div>
-              <small>{event.action.toUpperCase()} · lifecycle r{event.lifecycle_revision}</small>
-              <b>{event.record_ref}</b>
-              <code>{event.receipt_ref}</code>
-              {event.prune_record_ref ? <p>PruneRecord {event.prune_record_ref}</p> : null}
-              {event.restore_record_ref ? <p>RestoreRecord {event.restore_record_ref}</p> : null}
+              <small>{actionLabel(event.action)} · 生命周期版本 {event.lifecycle_revision}</small>
+              <details className="tech-details-fold">
+                <summary>技术详情</summary>
+                <p>记录标识：<code>{event.record_ref}</code></p>
+                <p>核验回执：<code>{event.receipt_ref}</code></p>
+                {event.prune_record_ref ? <p>移出记录：<code>{event.prune_record_ref}</code></p> : null}
+                {event.restore_record_ref ? <p>恢复记录：<code>{event.restore_record_ref}</code></p> : null}
+              </details>
             </div>
           </li>
         ))}
@@ -916,6 +940,7 @@ export function QuestionTree({
     questionRef: string,
   ) => {
     if (event.key === "Enter" || event.key === " ") {
+      if (event.target !== event.currentTarget) return;
       event.preventDefault();
       setSelectedRef(questionRef);
       return;

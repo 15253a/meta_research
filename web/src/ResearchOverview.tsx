@@ -264,9 +264,29 @@ function latestFinding(items: OverviewFinding[]) {
   return items.find(item => typeof item.text === "string" && item.text.trim());
 }
 
-type ResearchRuntimeState = "absent" | "unknown" | "paused" | "waiting" | "running" | "completed" | "idle" | "blocked";
+type ResearchRuntimeState =
+  | "absent"
+  | "unknown"
+  | "paused"
+  | "waiting"
+  | "running"
+  | "completed"
+  | "awaiting_quest_completion"
+  | "awaiting_bundle_synthesis"
+  | "awaiting_reasoning"
+  | "idle"
+  | "blocked";
 
 export function cycleRuntime(snapshot: PublicSnapshot): { state: ResearchRuntimeState; label: string; running: boolean; executionPrevented?: boolean } {
+  const completion = snapshot.quest_completion?.current;
+  if (completion) {
+    if (completion.status === "ended") {
+      return { state: "completed", label: "研究已完成", running: false, executionPrevented: true };
+    }
+    if (completion.human_confirmation?.decision?.decision !== "rejected") {
+      return { state: "awaiting_quest_completion", label: "待人类确认结题", running: false, executionPrevented: true };
+    }
+  }
   const foreground = snapshot.research_control.foreground;
   if (!foreground) return { state: "absent", label: "尚未进入研究轮次", running: false };
   if (snapshot.research_control.status !== "ready") return { state: "unknown", label: "当前运行状态暂不可确认", running: false, executionPrevented: true };
@@ -336,7 +356,7 @@ export function ResearchOverview({ snapshot, overview, error, onRetry, onOpenWri
     <section className="research-overview" aria-label="研究进展、发现与写作产物" ref={motion.ref} data-motion-active={motion.active}>
       <button className="research-overview-item" onClick={() => setDetail("quest")}><span>研究进展 <MetaTrace variant="entry" /></span><strong>{quest?.text ?? milestoneCopy ?? empty}</strong><small>{quest ? "整个研究 · 最近进展" : milestoneCopy ? "阶段产物已形成 · 尚无研究结论" : "整个研究 · 最近进展"}</small></button>
       <button className="research-overview-item" onClick={() => setDetail("question")}><span>本题发现 <MetaTrace variant="entry" /></span><strong>{question?.text ?? empty}</strong><small>当前问题 · 已接纳的研究判断</small></button>
-      <button className="research-overview-item research-overview-cycle" onClick={() => setDetail("cycle")}><span><i className={`research-overview-dot${motion.active ? " is-running" : ""}`} aria-hidden="true" />{cycleOrdinalLabel(data?.cycle_ordinal)} <MetaTrace variant="entry" working={connected && runtime.state === "running"} active={motion.active} /></span><strong>{runtimeLabel}</strong><small className="research-overview-finding">{cycle?.text ?? (error || data?.status === "limited" ? "本轮发现暂不可确认" : data ? "本轮发现尚未形成" : "本轮发现待载入")}</small></button>
+      <button className="research-overview-item research-overview-cycle" onClick={() => setDetail("cycle")}><span><i className={`research-overview-dot${motion.active ? " is-running" : ""}`} data-state={runtime.state} aria-hidden="true" />{cycleOrdinalLabel(data?.cycle_ordinal)} <MetaTrace variant="entry" working={connected && runtime.state === "running"} active={motion.active} /></span><strong>{runtimeLabel}</strong><small className="research-overview-finding">{cycle?.text ?? (error || data?.status === "limited" ? "本轮发现暂不可确认" : data ? "本轮发现尚未形成" : "本轮发现待载入")}</small></button>
       <button className="research-overview-item" onClick={onOpenWriting}><span>研究写作 <MetaTrace variant="entry" /></span><strong>报告、论文与演示稿</strong><small>在研究助手中制作和接续稿件</small></button>
     </section>
     {error && <p className="research-overview-availability" role="status">{data ? "发现更新暂不可用，保留已收到的结果。" : "研究发现暂不可用；对话与日志仍可阅读。"}{onRetry && <button onClick={onRetry}>重试</button>}</p>}
@@ -411,7 +431,7 @@ export function ResearchBrief({ snapshot, overview, error, rootConversations, on
     <header><h2><MetaTrace variant="brief" active={motion.active} />研究近况</h2><span>{cycleOrdinalLabel(data?.cycle_ordinal)}</span></header>
     <div className="research-brief-process"><TimelineSummary nodeKey={nodeKey} node={node} className="research-brief-summary" unavailable={summaries.error} reassessmentActive={reassessmentActive} /></div>
     {finding ? <div className="research-brief-finding"><h3>{findingLabel}</h3><p>{finding.text}</p></div> : null}
-    <footer><span className="research-brief-state" data-running={running}>{stageState.label}{!paused && wait ? ` · ${wait}` : ""}</span>{rootConversations && stage ? <button type="button" onClick={openCurrent}>查看当前工作 <MetaTrace variant="entry" working={running} /></button> : null}{finding ? <button type="button" onClick={() => setFindingOpen(true)}>查看发现依据 <MetaTrace variant="entry" /></button> : null}</footer>
+    <footer><span className="research-brief-state" data-running={running} data-state={stageState.state}>{stageState.label}{!paused && wait ? ` · ${wait}` : ""}</span>{rootConversations && stage ? <button type="button" onClick={openCurrent}>查看当前工作 <MetaTrace variant="entry" working={running} /></button> : null}{finding ? <button type="button" onClick={() => setFindingOpen(true)}>查看发现依据 <MetaTrace variant="entry" /></button> : null}</footer>
     {summaries.error ? <p className="research-brief-availability" role="status">近况摘要读取暂不可用，保留已读取内容；稍后自动重试。</p> : null}
     {error && finding ? <p className="research-brief-availability" role="status">发现更新暂不可用，保留上次读取的发现与依据。</p> : null}
     {findingOpen && finding ? <OverviewDialog title="发现依据" subtitle={`${findingLabel} · ${cycleOrdinalLabel(finding.cycle_ordinal)}`} onClose={() => setFindingOpen(false)}><div className="overview-result-meta">{findingLabel}</div><p className="overview-readable-text">{finding.text}</p><SourceDetails source={{ ...finding.source, quest_ref: finding.quest_ref, question_ref: finding.question_ref, cycle_ref: finding.cycle_ref, epoch: finding.epoch, text_field: finding.text_field }} /></OverviewDialog> : null}
@@ -447,6 +467,13 @@ export function StageHistoryStrip({ snapshot, overview, error, loading, onRetry,
 }
 
 function currentStageStatus(stage: OverviewStage, snapshot: PublicSnapshot, model?: RootConversationsModel): { state: ResearchRuntimeState; label: string } {
+  const completion = snapshot.quest_completion?.current;
+  if (completion) {
+    if (completion.status === "ended") return { state: "completed", label: "研究已完成" };
+    if (completion.human_confirmation?.decision?.decision !== "rejected") {
+      return { state: "awaiting_quest_completion", label: "待人类确认结题" };
+    }
+  }
   const foreground = snapshot.research_control.foreground;
   if (model?.context.stale || model?.error) return { state: "unknown", label: "状态待确认" };
   const observedControl = model?.context.foreground ?? foreground;
@@ -620,16 +647,28 @@ export function mapStageCoreResult(artifact: OverviewStageArtifact, cycle: Overv
     const escReason = text(esc.reason);
     const escDetails = text(esc.details);
     const escKind = text(esc.kind);
+    const escKindLabel = escKind ? (dispositionNames[escKind] ?? ({
+      scope_adjustment: "范围调整",
+      resource_constraint: "资源约束",
+      strategy_pivot: "策略调整",
+      data_gap: "数据缺口",
+      plan_revision: "计划修订",
+      evidence_conflict: "证据冲突",
+      semantic_mismatch: "语义前提偏差",
+    } as Record<string, string>)[escKind] ?? escKind) : null;
     const escSuggested = text(esc.suggested_changes);
     if (escReason || escDetails || escSuggested || escKind) {
       const escExtra = pick(esc, ["kind", "details", "suggested_changes", "evidence_refs"]);
+      const escText = [escReason, escDetails && escDetails !== escReason ? escDetails : null, escSuggested ? `建议调整：${escSuggested}` : null]
+        .filter(Boolean)
+        .join("\n");
       sections.push({
         label: "需要上层协调说明",
         tone: "neutral",
         items: [
           {
-            title: escKind ? `协调事项 · ${escKind}` : "协调事项",
-            text: escReason ?? escDetails ?? escSuggested,
+            title: escKindLabel ? `协调事项 · ${escKindLabel}` : "协调事项",
+            text: escText || escReason || escDetails || escSuggested,
             details: Object.keys(escExtra).length > 0 ? escExtra : undefined,
           },
         ],
@@ -772,7 +811,15 @@ function chineseSourceLabel(label?: string): string {
 
 function IdeaSkeletonStrip({ idea }: { idea?: OverviewIdeaSkeleton }) {
   const candidates = idea?.candidates ?? [];
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    if (idea?.no_viable) {
+      return <div className="timeline-skeleton timeline-skeleton-idea" data-testid="timeline-idea-skeleton">
+        <p className="timeline-skeleton-note">当前前提下暂无可行路线，已转交研究判断审视方向。</p>
+      </div>;
+    }
+    return null;
+  }
+  const hiddenCount = Math.max(0, candidates.length - 4);
   return <div className="timeline-skeleton timeline-skeleton-idea" data-testid="timeline-idea-skeleton">
     <ul className="timeline-skeleton-list">
       {candidates.slice(0, 4).map((item, idx) => <li key={`${item.key ?? idx}`}>
@@ -780,12 +827,21 @@ function IdeaSkeletonStrip({ idea }: { idea?: OverviewIdeaSkeleton }) {
         {item.summary ? <span>：{item.summary}</span> : null}
       </li>)}
     </ul>
+    {hiddenCount > 0 ? <p className="timeline-skeleton-more">另有 {hiddenCount} 条候选路线，可点击右侧详情查看全文。</p> : null}
   </div>;
 }
 
 function PlanSkeletonStrip({ plan }: { plan?: OverviewPlanSkeleton }) {
   const briefs = plan?.work_briefs ?? [];
-  if (!briefs.length) return null;
+  if (!briefs.length) {
+    if (plan?.bundle_disposition === "no_new_work_required") {
+      return <div className="timeline-skeleton timeline-skeleton-plan" data-testid="timeline-plan-skeleton">
+        <p className="timeline-skeleton-note">本轮计划判定无需新增工作，直接进入研究判断。</p>
+      </div>;
+    }
+    return null;
+  }
+  const hiddenCount = Math.max(0, briefs.length - 5);
   return <div className="timeline-skeleton timeline-skeleton-plan" data-testid="timeline-plan-skeleton">
     <ul className="timeline-skeleton-list">
       {briefs.slice(0, 5).map((item, idx) => <li key={`${item.key}-${idx}`}>
@@ -793,6 +849,7 @@ function PlanSkeletonStrip({ plan }: { plan?: OverviewPlanSkeleton }) {
         {item.metric_keys?.length ? <span className="timeline-metric-keys">指标：{item.metric_keys.join(" / ")}</span> : null}
       </li>)}
     </ul>
+    {hiddenCount > 0 ? <p className="timeline-skeleton-more">另有 {hiddenCount} 项计划工作，可点击右侧详情查看。</p> : null}
   </div>;
 }
 
@@ -806,7 +863,7 @@ function ReasoningSkeletonStrip({ reasoning }: { reasoning?: OverviewReasoningSk
   return <div className="timeline-skeleton timeline-skeleton-reasoning" data-testid="timeline-reasoning-skeleton">
     <div className="timeline-reasoning-head">
       {reasoning.transition_label ? <span className="timeline-transition-tag">{reasoning.transition_label}</span> : null}
-      {countParts.length ? <span className="timeline-skeleton-counts">{countParts.join(" · ")}</span> : null}
+      {countParts.length ? <span className="timeline-skeleton-counts tabular-nums">{countParts.join(" · ")}</span> : null}
     </div>
     {reasoning.essence || reasoning.big_picture ? <p className="timeline-skeleton-note">{reasoning.essence || reasoning.big_picture}</p> : null}
     {reasoning.reframing ? <p className="timeline-skeleton-note">{reasoning.reframing}</p> : null}
@@ -817,25 +874,40 @@ function BundleSkeletonStrip({ bundleSummary }: { bundleSummary?: BundleSummaryV
   if (!bundleSummary || (bundleSummary.total === 0 && !bundleSummary.escalation && !bundleSummary.notes && !bundleSummary.skipped)) {
     return null;
   }
+  const escalationKindLabels: Record<string, string> = {
+    scope_adjustment: "范围调整",
+    resource_constraint: "资源约束",
+    strategy_pivot: "策略调整",
+    data_gap: "数据缺口",
+    plan_revision: "计划修订",
+    evidence_conflict: "证据冲突",
+    semantic_mismatch: "语义前提偏差",
+  };
   const { counts } = bundleSummary;
-  const countParts = [
-    counts.committed > 0 ? `已交付 ${counts.committed}` : null,
-    counts.semantic_barrier > 0 ? `科学障碍 ${counts.semantic_barrier}` : null,
-    counts.technical_blocker > 0 ? `执行遇阻 ${counts.technical_blocker}` : null,
-    counts.cancelled > 0 ? `已取消 ${counts.cancelled}` : null,
-    counts.running > 0 ? `运行中 ${counts.running}` : null,
-    counts.pending > 0 ? `待启动 ${counts.pending}` : null,
-  ].filter(Boolean);
+  const chips: { status: string; label: string; count: number }[] = [
+    { status: "committed", label: "已交付", count: counts.committed },
+    { status: "running", label: "运行中", count: counts.running },
+    { status: "pending", label: "待启动", count: counts.pending },
+    { status: "semantic_barrier", label: "科学障碍", count: counts.semantic_barrier },
+    { status: "technical_blocker", label: "执行遇阻", count: counts.technical_blocker },
+    { status: "cancelled", label: "已取消", count: counts.cancelled },
+  ].filter(item => item.count > 0);
+  const escKind = bundleSummary.escalation?.kind;
+  const escKindLabel = escKind ? (escalationKindLabels[escKind] ?? escKind) : null;
   return <div className="timeline-skeleton timeline-skeleton-bundle" data-testid="timeline-bundle-skeleton" data-tone="neutral">
     <div className="timeline-reasoning-head">
       {bundleSummary.skipped ? <span className="timeline-transition-tag">本轮无需新增工作</span>
-        : countParts.length ? <span className="timeline-skeleton-counts">共 {bundleSummary.total} 项 · {countParts.join(" · ")}</span> : null}
+        : chips.length ? <div className="bundle-count-chips">
+          <span className="bundle-count-total">共 {bundleSummary.total} 项</span>
+          {chips.map(chip => <span key={chip.status} className="bundle-count-chip" data-status={chip.status}>{chip.label} {chip.count}</span>)}
+        </div> : null}
     </div>
-    {bundleSummary.escalation ? <p className="timeline-skeleton-note" data-testid="bundle-escalation-notice" data-tone="neutral">
+    {bundleSummary.escalation ? <p className="timeline-skeleton-note escalation-callout" data-testid="bundle-escalation-notice" data-tone="neutral">
       <strong>需要上层协调说明</strong>
-      {bundleSummary.escalation.kind ? `（${bundleSummary.escalation.kind}）` : ""}
+      {escKindLabel ? `（${escKindLabel}）` : ""}
       ：{bundleSummary.escalation.reason || bundleSummary.escalation.details}
       {bundleSummary.escalation.reason && bundleSummary.escalation.details ? ` — ${bundleSummary.escalation.details}` : ""}
+      {bundleSummary.escalation.suggested_changes ? <><br /><span>建议调整：{bundleSummary.escalation.suggested_changes}</span></> : null}
     </p> : null}
     {bundleSummary.notes ? <p className="timeline-skeleton-note">{bundleSummary.notes}</p> : null}
   </div>;
@@ -844,29 +916,42 @@ function BundleSkeletonStrip({ bundleSummary }: { bundleSummary?: BundleSummaryV
 function TargetExactMetricsBlock({ target }: { target: MergedTimelineTarget }) {
   const [expanded, setExpanded] = useState(false);
   const rows: OverviewTargetMetricRow[] = target.metricsRows;
-  if (!rows.length && !target.researchNoteExcerpt && !target.blockerSummary) return null;
+  const qualitativeFallback = !rows.length && !target.researchNoteExcerpt ? (target.summary || target.notes) : null;
+  if (!rows.length && !target.researchNoteExcerpt && !target.blockerSummary && !qualitativeFallback) return null;
   const visibleRows = expanded ? rows : rows.slice(0, 4);
   const hiddenCount = Math.max(0, rows.length - visibleRows.length);
-  return <div className="timeline-target-facts" data-testid="timeline-target-metrics">
-    {target.blockerSummary ? <p className="timeline-target-blocker">受阻说明：{target.blockerSummary}</p> : null}
+  const backendTruncated = target.metricsRowsTotal > rows.length;
+  const isTechnicalBlocker = target.canonicalStatus === "technical_blocker" || target.blocked;
+  const isSemanticBarrier = target.canonicalStatus === "semantic_barrier";
+  const isCancelled = target.canonicalStatus === "cancelled";
+  return <div className="timeline-target-facts" data-testid="timeline-target-metrics" data-status={target.canonicalStatus}>
+    {target.blockerSummary ? (
+      isTechnicalBlocker
+        ? <p className="timeline-target-blocker">执行遇阻说明：{target.blockerSummary}</p>
+        : <p className="timeline-target-callout" data-tone={isSemanticBarrier ? "semantic_barrier" : isCancelled ? "cancelled" : "neutral"}>
+            <strong>{isSemanticBarrier ? "科学障碍说明" : isCancelled ? "取消说明" : "状态说明"}：</strong>{target.blockerSummary}
+          </p>
+    ) : null}
     {rows.length ? <div className="timeline-metrics-table-wrap">
       <table className="timeline-metrics-table">
         <thead><tr><th>方法 / 对照</th><th>精确指标</th><th>判定</th></tr></thead>
         <tbody>
           {visibleRows.map((row, index) => <tr key={`${row.run_key ?? ""}:${row.attempt_key ?? index}`}>
-            <td className="timeline-metric-method" title={row.summary ?? undefined}>{row.method_label}</td>
-            <td className="timeline-metric-values">{row.metrics.length
+            <td className="timeline-metric-method" data-label="方法 / 对照" title={row.summary ?? undefined}>{row.method_label}</td>
+            <td className="timeline-metric-values" data-label="精确指标">{row.metrics.length
               ? row.metrics.map(m => <span key={m.key} className="timeline-metric-chip"><em>{m.key}</em><code>{m.value_text}</code></span>)
               : <span className="timeline-metric-empty">—</span>}</td>
-            <td className="timeline-metric-verdict">{row.verdict ?? (row.evaluation_status === "measurement_accepted" ? "已验证" : "已记录")}</td>
+            <td className="timeline-metric-verdict" data-label="判定">{row.verdict ?? (row.evaluation_status === "measurement_accepted" ? "已验证" : "已记录")}</td>
           </tr>)}
         </tbody>
       </table>
       {rows.length > 4 ? <button type="button" className="timeline-metrics-expand" onClick={() => setExpanded(open => !open)}>
         {expanded ? "收起指标明细" : `展开全部 ${rows.length} 组指标（还有 ${hiddenCount} 组）`}
       </button> : null}
+      {backendTruncated ? <p className="timeline-metrics-truncated tabular-nums">共 {target.metricsRowsTotal} 组精确指标，当前预览前 {rows.length} 组；完整记录可查看下方原文。</p> : null}
     </div> : null}
-    {target.researchNoteExcerpt ? <p className="timeline-target-note">{target.researchNoteExcerpt}</p> : null}
+    {target.researchNoteExcerpt ? <p className="timeline-target-note">{target.researchNoteExcerpt}</p>
+      : qualitativeFallback ? <p className="timeline-target-note">{qualitativeFallback}</p> : null}
     {target.researchNoteVersionRef || target.resultAssetVersionRef ? <div className="timeline-target-links">
       {target.researchNoteVersionRef ? <a href={`/api/v1/research-assets/${encodeURIComponent(target.researchNoteVersionRef)}/content${target.researchNoteEntryPath ? `?path=${encodeURIComponent(target.researchNoteEntryPath)}` : ""}`} target="_blank" rel="noreferrer">查看完整研究笔记</a> : null}
       {target.resultAssetVersionRef ? <a href={`/api/v1/research-assets/${encodeURIComponent(target.resultAssetVersionRef)}/content`} target="_blank" rel="noreferrer">查看原始结果文件</a> : null}
@@ -982,19 +1067,22 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
   void summarySessions;
   const groups: { key: string; questionRef: string; ordinal: number; revisit: boolean; cycles: OverviewCycle[] }[] = [];
   const questionOrdinals = new Map<string, number>();
+  const questionVisits = new Map<string, number>();
   for (const cycle of cycles) {
     const previous = groups.at(-1);
     if (previous?.questionRef === cycle.question_ref) { previous.cycles.push(cycle); continue; }
-    const revisit = questionOrdinals.has(cycle.question_ref);
+    const visitIndex = questionVisits.get(cycle.question_ref) ?? 0;
+    questionVisits.set(cycle.question_ref, visitIndex + 1);
+    const revisit = visitIndex > 0;
     if (!revisit) questionOrdinals.set(cycle.question_ref, questionOrdinals.size + 1);
-    groups.push({ key: cycle.cycle_ref, questionRef: cycle.question_ref, ordinal: questionOrdinals.get(cycle.question_ref)!, revisit, cycles: [cycle] });
+    groups.push({ key: `${cycle.question_ref}#${visitIndex}`, questionRef: cycle.question_ref, ordinal: questionOrdinals.get(cycle.question_ref)!, revisit, cycles: [cycle] });
   }
   const questionItems = new Map(history.questions.map(item => [String(item.question_ref || item.ref), item]));
   for (const item of history.questions) {
     const questionRef = String(item.question_ref || item.ref);
     if (questionOrdinals.has(questionRef)) continue;
     questionOrdinals.set(questionRef, questionOrdinals.size + 1);
-    groups.push({ key: questionRef, questionRef, ordinal: questionOrdinals.get(questionRef)!, revisit: false, cycles: [] });
+    groups.push({ key: `${questionRef}#0`, questionRef, ordinal: questionOrdinals.get(questionRef)!, revisit: false, cycles: [] });
   }
   const [selection, setSelection] = useState<StageSelection | null>(null);
   const treeRef = useRef<HTMLDivElement>(null);
@@ -1035,8 +1123,8 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
       {questRef && !history.quests.some(item => item.quest_ref === questRef) ? <option value={questRef}>{isLiveQuest ? snapshot.research_space.current_quest.goal || questRef : questRef}</option> : null}
       {history.quests.map(item => <option key={item.quest_ref} value={item.quest_ref}>{item.goal || item.quest_ref}{item.quest_ref === liveQuestRef ? " · 当前工作" : ""}</option>)}
     </select></label><button type="button" className="overview-text-button" onClick={() => { onBrowseQuest(null); rootConversations?.returnCurrent(); onOpenOutput(false); setReturnRequest(value => value + 1); }}>返回当前工作</button></div>
-    {history.questLoading || history.questionsLoading ? <p className="overview-empty" role="status">正在读取{history.questLoading ? "Quest 列表" : "全部正式问题"}…</p> : null}
-    {history.questError || history.questionsError ? <p className="overview-empty" role="status">{history.questError ? "Quest 列表" : "问题历史"}读取失败，已显示的记录仍可阅读；列表可能不完整。<button className="overview-text-button" onClick={retryHistory}>重新读取</button></p> : null}
+    {history.questLoading || history.questionsLoading ? <p className="overview-empty" role="status">正在读取{history.questLoading ? "研究项目列表" : "全部正式问题"}…</p> : null}
+    {history.questError || history.questionsError ? <p className="overview-empty" role="status">{history.questError ? "研究项目列表" : "问题历史"}读取失败，已显示的记录仍可阅读；列表可能不完整。<button className="overview-text-button" onClick={retryHistory}>重新读取</button></p> : null}
     {readError && data ? <p className="overview-empty" role="status">时间线更新暂不可用，保留已读取记录。<button className="overview-text-button" onClick={retryHistory}>重新读取</button></p> : null}
     {sessionsUnavailable ? <p className="overview-empty" role="status">部分工作会话暂不可确认，以下保留已读取记录。</p> : null}
     {summaries.error ? <p className="timeline-summary-availability" role="status">总结读取暂不可用，保留已读取内容；稍后自动重试。</p> : null}
@@ -1076,9 +1164,9 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
               const stageBlocked = liveStatus?.state === "blocked";
               const stageNode = summaries.nodes[`stage:${cycle.cycle_ref}:${stage}`];
               const hasDeterministicStageFacts = stage === "idea"
-                ? Boolean(cycle.idea?.candidates?.length)
+                ? Boolean(cycle.idea?.candidates?.length || cycle.idea?.no_viable)
                 : stage === "plan"
-                  ? Boolean(cycle.plan?.work_briefs?.length)
+                  ? Boolean(cycle.plan?.work_briefs?.length || cycle.plan?.bundle_disposition === "no_new_work_required")
                   : stage === "reasoning"
                     ? Boolean(
                       cycle.reasoning?.essence
@@ -1088,7 +1176,7 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
                       || typeof cycle.reasoning?.key_findings_count === "number"
                       || typeof cycle.reasoning?.cruxes_count === "number",
                     )
-                    : targets.length > 0;
+                    : targets.length > 0 || Boolean(cycle.bundle_summary?.skipped);
               return <li key={stage} className="research-timeline-stage" data-stage={stage} data-blocked={stageBlocked ? "true" : undefined} style={{ "--stage-accent": stageAccents[stage] } as CSSProperties}>
               <button type="button" className="research-timeline-stage-open" aria-label={`查看${stageNames[stage]}输出`}
                 aria-pressed={roots?.selectedTimelineKind === "stage" && roots.selectedCycleRef === cycle.cycle_ref && roots.selectedStage === stage}
@@ -1102,14 +1190,14 @@ export function ResearchTimeline({ snapshot, overview, error, onRetry, rootConve
               {stage === "plan" ? <PlanSkeletonStrip plan={cycle.plan} /> : null}
               {stage === "bundle" ? <BundleSkeletonStrip bundleSummary={cycle.bundle_summary} /> : null}
               {stage === "reasoning" ? <ReasoningSkeletonStrip reasoning={cycle.reasoning} /> : null}
-              {stage === "bundle" && (targets.length > 0 || isCurrent) ? <ul className="research-timeline-targets">
-                {targets.map(target => <li key={target.ref} className="research-timeline-target" data-target-ref={target.ref} data-executing={target.executing} data-blocked={target.blocked ? "true" : undefined}>
+              {stage === "bundle" && !cycle.bundle_summary?.skipped && (targets.length > 0 || isCurrent) ? <ul className="research-timeline-targets">
+                {targets.map(target => <li key={target.ref} className="research-timeline-target" data-target-ref={target.ref} data-status={target.canonicalStatus} data-executing={target.executing} data-blocked={target.blocked ? "true" : undefined}>
                   <button className="research-timeline-target-open" type="button"
                     aria-pressed={roots?.selectedTimelineKind === "target" && roots.selectedCycleRef === cycle.cycle_ref && roots.selectedTargetRef === target.ref}
                     onClick={() => {
                     roots?.selectTimelineTarget(target.ref, cycle.cycle_ref, cycle.question_ref, target.sessionRef, target.runRef);
                     onOpenOutput(!isLiveQuest);
-                  }}><b>{target.executing ? <i className="root-running-spinner" aria-hidden="true" /> : null}{target.label}</b><TimelineSummary className="research-timeline-target-summary" nodeKey={`target:${cycle.cycle_ref}:${target.ref}`} node={summaries.nodes[`target:${cycle.cycle_ref}:${target.ref}`]} unavailable={summaries.error} hasDeterministicFacts={target.metricsRows.length > 0 || Boolean(target.researchNoteExcerpt)} /><small className="research-timeline-target-state" data-blocked={target.blocked ? "true" : undefined}>{target.status}</small></button>
+                  }}><b>{target.executing ? <i className="root-running-spinner" aria-hidden="true" /> : null}{target.label}</b><TimelineSummary className="research-timeline-target-summary" nodeKey={`target:${cycle.cycle_ref}:${target.ref}`} node={summaries.nodes[`target:${cycle.cycle_ref}:${target.ref}`]} unavailable={summaries.error} hasDeterministicFacts={target.metricsRows.length > 0 || Boolean(target.researchNoteExcerpt || target.summary || target.notes || target.blockerSummary)} /><small className="research-timeline-target-state" data-status={target.canonicalStatus} data-blocked={target.blocked ? "true" : undefined}>{target.status}</small></button>
                   <TargetExactMetricsBlock target={target} />
                 </li>)}
                 {!targets.length ? <li className="research-timeline-target"><span className="research-timeline-target-summary">{sessionsUnavailable ? "工作记录暂不可确认" : "尚无可展示的工作记录"}</span></li> : null}

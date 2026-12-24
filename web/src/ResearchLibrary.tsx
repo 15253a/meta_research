@@ -26,6 +26,74 @@ function text(value: unknown): string { return typeof value === "string" ? value
 function itemName(item: ResearchLibraryItem, fallback: string): string {
   return text(item.name) || text(item.label) || text(item.title) || text(item.display_name) || text(item.version_label) || fallback;
 }
+function numericCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+export type DirectoryBreadcrumb = { label: string; entryPath: string | null; isCurrent: boolean };
+
+export function buildDirectoryBreadcrumbs(rootLabel: string, currentEntryPath: string | null | undefined): DirectoryBreadcrumb[] {
+  const normalized = typeof currentEntryPath === "string" ? currentEntryPath.replace(/^\/+|\/+$/g, "") : "";
+  const segments = normalized ? normalized.split("/").filter(Boolean) : [];
+  const crumbs: DirectoryBreadcrumb[] = [
+    { label: rootLabel || "根目录", entryPath: null, isCurrent: segments.length === 0 },
+  ];
+  let acc = "";
+  for (let i = 0; i < segments.length; i += 1) {
+    acc = acc ? `${acc}/${segments[i]}` : segments[i];
+    crumbs.push({ label: segments[i], entryPath: acc, isCurrent: i === segments.length - 1 });
+  }
+  return crumbs;
+}
+
+export function formatByteSize(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function describeSummarySource(source: string | null | undefined, language: "zh" | "en"): string {
+  if (source === "reasoning") return language === "zh" ? "摘要来源：研究判断" : "Source: Research synthesis";
+  if (source === "objective") return language === "zh" ? "摘要来源：问题目标" : "Source: Question objective";
+  return "";
+}
+
+export function describeCustody(custody: string | null | undefined, language: "zh" | "en"): string {
+  if (custody === "linked_local") return language === "zh" ? "本地外链目录（linked_local）" : "Linked local directory (linked_local)";
+  if (custody === "managed") return language === "zh" ? "受管只读副本（managed）" : "Managed read-only copy (managed)";
+  return custody ? String(custody) : "";
+}
+
+export function describeAccessPathOmittedReason(reason: string | null | undefined, language: "zh" | "en"): string {
+  if (!reason) return "";
+  if (reason === "subtree_exceeds_limit") {
+    return language === "zh"
+      ? "当前目录体量超过整目录直接挂载上限，未展开整目录本地路径；请点入下方子目录查看并读取所需文件。"
+      : "This directory exceeds the direct mount limit, so its root local path is omitted; drill into a subdirectory to inspect files.";
+  }
+  return language === "zh"
+    ? `当前未直接展开整目录本地路径（${reason}），可继续点入子目录浏览。`
+    : `Local root path omitted (${reason}); drill into subdirectories to inspect files.`;
+}
+
+function stripReaderEntryPath(reader: ResearchContentReader): ResearchContentReader {
+  if ("arguments" in reader && reader.arguments && typeof reader.arguments === "object") {
+    const rest = { ...reader.arguments };
+    delete rest.entry_path;
+    return { operation_id: reader.operation_id, arguments: rest };
+  }
+  const rest = { ...(reader as Record<string, unknown>) };
+  delete rest.entry_path;
+  return rest as ResearchContentReader;
+}
+
+function readerBaseSignature(reader: ResearchContentReader | null | undefined): string {
+  const fields = readResearchRef(reader);
+  return JSON.stringify([fields.source_ref ?? "", fields.version_ref ?? "", fields.selection_path ?? ""]);
+}
+
 export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: { questRef: string | null; questionRef: string | null; refreshRevision?: number }) {
   const { language } = useOutputLanguage();
   const t = (zh: string, en: string) => language === "zh" ? zh : en;
@@ -43,9 +111,11 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
   const [guidanceError, setGuidanceError] = useState<string | null>(null);
   const guidancePage = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
+  const [softRefreshing, setSoftRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const [selected, setSelected] = useState<{ name: string; reader: ResearchContentReader } | null>(null);
+  const [readerRoot, setReaderRoot] = useState<{ name: string; reader: ResearchContentReader } | null>(null);
   const [body, setBody] = useState("");
   const [bodyNext, setBodyNext] = useState<number | null>(null);
   const [bodyBusy, setBodyBusy] = useState(false);
@@ -57,8 +127,10 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
   const [hideNewFromAgents, setHideNewFromAgents] = useState(false);
   const materials = useWorkMaterialDraft(`input:${questRef ?? "none"}`, questMaterialReceiver(questRef ?? ""));
   const [inputBusy, setInputBusy] = useState(false);
+  const inputBusyRef = useRef(false);
   const [inputSaved, setInputSaved] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
+  const [visibilityBusyRef, setVisibilityBusyRef] = useState<string | null>(null);
   const [visibilityError, setVisibilityError] = useState<string | null>(null);
   const history = offsets[entry] ?? [0];
   const offset = history[history.length - 1];
@@ -67,14 +139,22 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
   const scope = scopes[entry] ?? [];
   const filters = scope[scope.length - 1]?.filters;
   const queryRevisions = useRef(new Map<string, string>());
+  const lastHardScopeRef = useRef<string | null>(null);
   function expand(name: string, filters: Record<string, string>) {
     setScopes(value => ({ ...value, [entry]: [...scope, { name, filters }] }));
     setOffsets(value => ({ ...value, [entry]: [0] }));
   }
   useEffect(() => {
-    setPage(null); setSelected(null); setBody(""); setBodyMeta(null); bodyRequest.current?.abort(); requestPage.current?.abort(); guidancePage.current?.abort(); setRequestBusy(false); setRequestError(null); setGuidanceBusy(false); setGuidanceError(null);
+    const hardScopeKey = JSON.stringify([entry, questRef, query, offset, filters]);
+    const isHardChange = lastHardScopeRef.current !== hardScopeKey;
+    lastHardScopeRef.current = hardScopeKey;
+    if (isHardChange) {
+      setPage(null); setSelected(null); setReaderRoot(null); setBody(""); setBodyMeta(null); bodyRequest.current?.abort(); requestPage.current?.abort(); guidancePage.current?.abort(); setRequestBusy(false); setRequestError(null); setGuidanceBusy(false); setGuidanceError(null);
+    }
     if (!questRef) return;
-    const controller = new AbortController(); setBusy(true); setError(null);
+    const controller = new AbortController();
+    if (isHardChange) setBusy(true); else setSoftRefreshing(true);
+    setError(null);
     const queryKey = JSON.stringify([entry, questRef, query, filters]);
     const queryRevision = offset ? queryRevisions.current.get(queryKey) : undefined;
     fetchResearchLibrary(entry, questRef, query, offset, controller.signal,
@@ -87,10 +167,10 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
     }).catch(caught => {
       if (!controller.signal.aborted) setError(String(caught instanceof Error ? caught.message : caught));
     }).finally(() => {
-      if (!controller.signal.aborted) setBusy(false);
+      if (!controller.signal.aborted) { setBusy(false); setSoftRefreshing(false); }
     });
     return () => controller.abort();
-  }, [entry, questRef, query, offset, revision, filters]);
+  }, [entry, questRef, query, offset, revision, refreshRevision, filters]);
   useEffect(() => () => { bodyRequest.current?.abort(); requestPage.current?.abort(); guidancePage.current?.abort(); }, []);
   async function moreGuidance() {
     if (!questRef || page?.guidance_next_offset == null || !page.guidance_query_revision) return;
@@ -123,7 +203,16 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
     bodyRequest.current?.abort();
     const controller = new AbortController(); bodyRequest.current = controller;
     setBodyBusy(true); setBodyError(null);
-    if (next === 0) { setSelected({ name, reader }); setBody(""); setBodyNext(null); setBodyMeta(null); }
+    if (next === 0) {
+      setSelected({ name, reader });
+      setReaderRoot(prior => {
+        if (prior && readerBaseSignature(prior.reader) === readerBaseSignature(reader)) {
+          return prior;
+        }
+        return { name, reader: stripReaderEntryPath(reader) };
+      });
+      setBody(""); setBodyNext(null); setBodyMeta(null);
+    }
     try {
       const value = await fetchResearchContent(questRef, reader, next, controller.signal);
       if (controller.signal.aborted) return;
@@ -139,7 +228,8 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
     } finally { if (!controller.signal.aborted) setBodyBusy(false); }
   }
   async function saveInput() {
-    if (!questRef || (!guidance.trim() && !materials.hasMaterials)) return;
+    if (!questRef || inputBusyRef.current || (!guidance.trim() && !materials.hasMaterials)) return;
+    inputBusyRef.current = true;
     setInputBusy(true); setInputError(null); setInputSaved(false);
     try {
       const workMaterials = materials.materialCommand(hideNewFromAgents ? { visibleToAgents: false } : undefined);
@@ -155,15 +245,19 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
       materials.clear();
       setGuidance(""); setHideNewFromAgents(false); setInputSaved(true); setRevision(value => value + 1);
     } catch (caught) { setInputError(String(caught instanceof Error ? caught.message : caught)); }
-    finally { setInputBusy(false); }
+    finally { inputBusyRef.current = false; setInputBusy(false); }
   }
   async function toggleMaterialVisibility(referenceRef: string, visibleToAgents: boolean) {
+    if (visibilityBusyRef === referenceRef) return;
+    setVisibilityBusyRef(referenceRef);
     setVisibilityError(null);
     try {
       await setWorkMaterialVisibility(referenceRef, visibleToAgents);
       setRevision(value => value + 1);
     } catch (caught) {
       setVisibilityError(String(caught instanceof Error ? caught.message : caught));
+    } finally {
+      setVisibilityBusyRef(null);
     }
   }
   return <section className="research-library" aria-label={t("六大研究入口", "Research library")}>
@@ -172,14 +266,17 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
       <small>{t("语言设置用于新生成的内容；已保存的原文保持原貌。", "The language setting applies to new content. Saved originals remain unchanged.")}</small></div>
     {!questRef ? <p role="status">{t("先创建或选择研究项目，再浏览项目的研究积累。下方仍可保存资料。", "Create or select a research project to browse its knowledge. You can still save files below.")}</p> : <>
       <div className="library-tabs" role="tablist" aria-label={t("研究入口", "Research entries")}>
-        {entries.map((key, index) => <button type="button" role="tab" key={key} aria-selected={entry === key} onClick={() => { setEntry(key); setQueryDraft(queries[key] ?? ""); }}>{labels[language][index]}</button>)}
+        {entries.map((key, index) => <button type="button" role="tab" id={`library-tab-${key}`} aria-controls="library-tabpanel" key={key} aria-selected={entry === key} onClick={() => { setEntry(key); setQueryDraft(queries[key] ?? ""); }}>{labels[language][index]}</button>)}
       </div>
-      <p>{purposes[entry][language]}</p>
+      <div className="library-purpose-row">
+        <p className="library-purpose">{purposes[entry][language]}</p>
+        {softRefreshing ? <span className="library-sync-pill" role="status">{t("正在同步最新资料…", "Syncing latest…")}</span> : null}
+      </div>
       <form className="library-search" onSubmit={event => { event.preventDefault(); setQueries(value => ({ ...value, [entry]: queryDraft.trim() })); setOffsets(value => ({ ...value, [entry]: [0] })); setScopes(value => ({ ...value, [entry]: [] })); setRevision(value => value + 1); }}>
         <input aria-label={t("查找研究材料", "Find research material")} value={queryDraft} onChange={event => setQueryDraft(event.target.value)} placeholder={t("输入问题、名称或研究线索", "A question, name, or research clue")} />
-        <button disabled={busy} type="submit">{t("查找", "Search")}</button>
+        <button disabled={busy} type="submit">{busy ? t("查找中…", "Searching…") : t("查找", "Search")}</button>
       </form>
-      {scope.length ? <nav className="library-breadcrumb" aria-label={t("材料层级", "Material hierarchy")}><button onClick={() => { setScopes(value => ({ ...value, [entry]: scope.slice(0, -1) })); setOffsets(value => ({ ...value, [entry]: [0] })); }}>{t("返回上一级", "Back")}</button><span>{scope.map(value => value.name).join(" / ")}</span></nav> : null}
+      {scope.length ? <nav className="library-breadcrumb" aria-label={t("材料层级", "Material hierarchy")}><button type="button" onClick={() => { setScopes(value => ({ ...value, [entry]: scope.slice(0, -1) })); setOffsets(value => ({ ...value, [entry]: [0] })); }}>{t("返回上一级", "Back")}</button><span>{scope.map(value => value.name).join(" / ")}</span></nav> : null}
       {entry === "human" ? <form className="library-guidance" onSubmit={event => { event.preventDefault(); void saveInput(); }}>
         <h4>{t("发送指导与材料", "Send guidance and materials")}</h4>
         <p>{t("直接向研究下发指导与材料（可附文件或服务器路径，可选作用范围与力度 1–5）。普通聊天消息不会自动附加路径或进入这里。", "Send guidance and materials directly to research (with uploaded files or server paths, scope, and strength 1–5). Ordinary chat messages do not attach paths automatically.")}</p>
@@ -202,18 +299,26 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
       </form> : null}
       {entry === "human" && Array.isArray(page?.work_materials) && page.work_materials.length > 0 ? <section className="library-work-materials" aria-label={t("已登记的工作材料", "Registered work materials")}>
         <h4>{t("工作材料可见性管理", "Work material visibility")}</h4>
-        {visibilityError ? <p role="alert">{visibilityError}</p> : null}
+        {visibilityError ? <div role="alert" className="library-inline-alert"><span>{t("未能更新材料可见性，请重试。", "Could not update material visibility. Please retry.")}</span><details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><code>{visibilityError}</code></details></div> : null}
         <WorkMaterialReferences
           receipts={page.work_materials.map(ref => ({ submission_ref: ref.submission_ref, receiver: ref.receiver, references: [ref] }))}
           onToggleVisibility={toggleMaterialVisibility}
         />
       </section> : null}
-      <div className="library-columns">
-        <div className="library-results" aria-busy={busy}>
-          {busy ? <p role="status">{t("正在查找材料…", "Finding material…")}</p> : null}
-          {error ? <div role="alert"><p>{t("暂时无法读取此入口。请重新查找。", "This entry could not be loaded. Please restart the search.")}</p><button onClick={() => { setOffsets(value => ({ ...value, [entry]: [0] })); setRevision(value => value + 1); }}>{t("重新查找", "Restart search")}</button><details><summary>{t("技术详情", "Technical details")}</summary><code>{error}</code></details></div> : null}
+      <div id="library-tabpanel" role="tabpanel" aria-labelledby={`library-tab-${entry}`} className="library-columns">
+        <div className="library-results" aria-busy={busy || softRefreshing}>
+          {busy && !page ? <p className="library-status-note" role="status">{t("正在查找材料…", "Finding material…")}</p> : null}
+          {error ? <div className="library-inline-alert" role="alert"><p>{t("暂时无法读取此入口。请重新查找。", "This entry could not be loaded. Please restart the search.")}</p><button type="button" onClick={() => { setOffsets(value => ({ ...value, [entry]: [0] })); setRevision(value => value + 1); }}>{t("重新查找", "Restart search")}</button><details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><code>{error}</code></details></div> : null}
           {entry === "questions" && readResearchRef(page?.creation_basis_reader).source_ref ? <p><button type="button" onClick={() => void read(page!.creation_basis_reader!, t("问题创建依据", "Question creation basis"))}>{t("阅读问题创建依据", "Read question creation basis")}</button></p> : null}
-          {page && page.items.length === 0 ? <p>{page.next_offset != null ? t("还有记录尚未查完，请继续翻页。", "More records remain to be checked. Continue to the next page.") : query ? t("没有找到匹配材料。试试其他线索或入口。", "No matching material. Try another clue or entry.") : t("此入口尚无已保存记录。", "No saved records in this entry yet.")}</p> : null}
+          {page?.counts && Object.keys(page.counts).length > 0 ? (
+            <div className="library-drawer-counts tabular-nums" data-testid="library-drawer-counts">
+              {typeof page.source_count === "number" ? <span>{t("来源", "Sources")} <b>{page.source_count}</b></span> : null}
+              {typeof page.counts.selections === "number" ? <span>{t("选区", "Selections")} <b>{page.counts.selections}</b></span> : null}
+              {typeof page.counts.references === "number" ? <span>{t("引用", "References")} <b>{page.counts.references}</b></span> : null}
+              {typeof page.counts.derived === "number" ? <span>{t("派生", "Derived")} <b>{page.counts.derived}</b></span> : null}
+            </div>
+          ) : null}
+          {page && page.items.length === 0 ? <p className="library-empty-note">{page.next_offset != null ? t("还有记录尚未查完，请继续翻页。", "More records remain to be checked. Continue to the next page.") : query ? t("没有找到匹配材料。试试其他线索或入口。", "No matching material. Try another clue or entry.") : t("此入口尚无已保存记录。", "No saved records in this entry yet.")}</p> : null}
           {page?.items.map((item, index) => {
             const isEnvironmentReference = entry === "environments" && Boolean(item.environment_reference_ref);
             const isDatasetReference = entry === "datasets" && Boolean(item.dataset_reference_ref);
@@ -224,10 +329,28 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
             const readerFields = readResearchRef(reader);
             const historyQuestionRef = readResearchRef(item.history_reader).question_ref;
             const creationBasisFields = readResearchRef(item.creation_basis_reader);
+            const summarySourceLabel = entry === "questions" ? describeSummarySource(text(item.summary_source), language) : "";
+            const srcCount = numericCount(item.source_count);
+            const drvCount = numericCount(item.derived_count);
+            const refCount = numericCount(item.reference_count);
+            const hasRouteBCounts = (entry === "datasets" || entry === "environments") && !isResourceReference && !isSelectionDrawerItem
+              && (srcCount !== null || drvCount !== null || refCount !== null);
+            const itemCustodyLabel = describeCustody(text(item.custody), language);
             return <article className="library-card" key={text(item.ref) || text(item.question_ref) || text(item.paper_id) || String(index)}>
-              <h4>{name}</h4>
+              <div className="library-card-head">
+                <h4>{name}</h4>
+                {summarySourceLabel ? <span className="library-badge" data-summary-source={text(item.summary_source)}>{summarySourceLabel}</span> : null}
+                {itemCustodyLabel ? <span className="library-badge" data-custody={text(item.custody)}>{itemCustodyLabel}</span> : null}
+              </div>
               {entry === "questions" && item.stage ? <p className="library-muted">{[humanLabel(text(item.stage), language), text(item.disposition) ? humanLabel(text(item.disposition), language) : ""].filter(Boolean).join(" · ")}</p> : null}
               {text(item.summary) ? <p>{text(item.summary)}</p> : null}
+              {hasRouteBCounts ? (
+                <div className="library-topology-counts tabular-nums" data-testid="library-route-b-counts">
+                  {srcCount !== null ? <span className="library-count-pill">{t("来源", "Sources")} <b>{srcCount}</b></span> : null}
+                  {drvCount !== null ? <span className="library-count-pill">{t("派生", "Derived")} <b>{drvCount}</b></span> : null}
+                  {refCount !== null ? <span className="library-count-pill">{t("引用", "References")} <b>{refCount}</b></span> : null}
+                </div>
+              ) : null}
               {item.treatment_ref ? <p>{t("处理结果：", "Treatment: ")}{[text(item.disposition) ? humanLabel(text(item.disposition), language) : "", text(item.goal_impact) ? humanLabel(text(item.goal_impact), language) : ""].filter(Boolean).join(" · ")}</p> : null}
               {entry === "human" && item.request_ref && typeof item.response_count === "number" ? (
                 item.response_count > 0
@@ -236,28 +359,26 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
               ) : null}
               {entry === "environments" ? <>
                 {isEnvironmentReference ? <>
-                  <p><b>{t("研究问题：", "Question: ")}</b>{text(item.question_ref)}</p>
-                  {text(item.research_ref) ? <p><b>{t("相关研究工作：", "Related research work: ")}</b>{text(item.research_ref)}</p> : null}
+                  {text(item.purpose) || text(item.notes) ? <p>{text(item.purpose) || text(item.notes)}</p> : null}
                 </> : text(item.source) ? <p><b>{t("位置与来源：", "Location and source: ")}</b>{text(item.source)}</p> : null}
-                {text(item.notes) ? <p>{text(item.notes)}</p> : null}
-                {item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0 ? <details><summary>{t("能力与已知使用条件", "Capabilities and known conditions")}</summary><pre>{JSON.stringify(item.metadata, null, 2)}</pre></details> : null}
+                {!isEnvironmentReference && text(item.notes) ? <p>{text(item.notes)}</p> : null}
+                {item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0 ? <details className="tech-details-fold"><summary>{t("能力与已知使用条件", "Capabilities and known conditions")}</summary><pre>{JSON.stringify(item.metadata, null, 2)}</pre></details> : null}
                 {!isEnvironmentReference && !isSelectionDrawerItem && item.environment_ref ? <div className="library-drawers">
                   <button type="button" onClick={() => expand(`${name} · ${t("材料选区", "Selections")}`, { environment_ref: text(item.environment_ref), section: "selections" })}>{t("查看材料选区", "View selections")}</button>
-                  <button type="button" onClick={() => expand(`${name} · ${t("用途与研究关联", "References")}`, { environment_ref: text(item.environment_ref), section: "references" })}>{t("查看用途与研究关联", "View references")}</button>
-                  <button type="button" onClick={() => expand(`${name} · ${t("派生快照", "Derived")}`, { environment_ref: text(item.environment_ref), section: "derived" })}>{t("查看派生快照", "View derived")}</button>
+                  <button type="button" onClick={() => expand(`${name} · ${t("用途与研究关联", "References")}`, { environment_ref: text(item.environment_ref), section: "references" })}>{t("查看用途与研究关联", "View references")}{refCount !== null ? ` (${refCount})` : ""}</button>
+                  <button type="button" onClick={() => expand(`${name} · ${t("派生快照", "Derived")}`, { environment_ref: text(item.environment_ref), section: "derived" })}>{t("查看派生快照", "View derived")}{drvCount !== null ? ` (${drvCount})` : ""}</button>
                 </div> : null}
               </> : null}
               {entry === "datasets" ? <>
                 {isDatasetReference ? <>
-                  <p><b>{t("研究问题：", "Question: ")}</b>{text(item.question_ref)}</p>
-                  {text(item.research_ref) ? <p><b>{t("相关研究工作：", "Related research work: ")}</b>{text(item.research_ref)}</p> : null}
+                  {text(item.purpose) || text(item.notes) ? <p>{text(item.purpose) || text(item.notes)}</p> : null}
                 </> : text(item.source) ? <p><b>{t("位置与来源：", "Location and source: ")}</b>{text(item.source)}</p> : null}
-                {text(item.notes) ? <p>{text(item.notes)}</p> : null}
-                {item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0 ? <details><summary>{t("元数据与说明", "Metadata and notes")}</summary><pre>{JSON.stringify(item.metadata, null, 2)}</pre></details> : null}
+                {!isDatasetReference && text(item.notes) ? <p>{text(item.notes)}</p> : null}
+                {item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0 ? <details className="tech-details-fold"><summary>{t("元数据与说明", "Metadata and notes")}</summary><pre>{JSON.stringify(item.metadata, null, 2)}</pre></details> : null}
                 {!isDatasetReference && !isSelectionDrawerItem && item.dataset_ref ? <div className="library-drawers">
                   <button type="button" onClick={() => expand(`${name} · ${t("材料选区", "Selections")}`, { dataset_ref: text(item.dataset_ref), section: "selections" })}>{t("查看材料选区", "View selections")}</button>
-                  <button type="button" onClick={() => expand(`${name} · ${t("用途与研究关联", "References")}`, { dataset_ref: text(item.dataset_ref), section: "references" })}>{t("查看用途与研究关联", "View references")}</button>
-                  <button type="button" onClick={() => expand(`${name} · ${t("派生快照", "Derived")}`, { dataset_ref: text(item.dataset_ref), section: "derived" })}>{t("查看派生快照", "View derived")}</button>
+                  <button type="button" onClick={() => expand(`${name} · ${t("用途与研究关联", "References")}`, { dataset_ref: text(item.dataset_ref), section: "references" })}>{t("查看用途与研究关联", "View references")}{refCount !== null ? ` (${refCount})` : ""}</button>
+                  <button type="button" onClick={() => expand(`${name} · ${t("派生快照", "Derived")}`, { dataset_ref: text(item.dataset_ref), section: "derived" })}>{t("查看派生快照", "View derived")}{drvCount !== null ? ` (${drvCount})` : ""}</button>
                 </div> : null}
               </> : null}
               {entry === "literature" && item.paper_id && !filters?.paper_id ? <div className="library-drawers">
@@ -265,48 +386,115 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
                 <button type="button" onClick={() => expand(`${name} · ${t("阅读判断", "Judgments")}`, { paper_id: text(item.paper_id), section: "judgments" })}>{t("查看阅读判断", "View judgments")}</button>
                 <button type="button" onClick={() => expand(`${name} · ${t("阅读笔记", "Notes")}`, { paper_id: text(item.paper_id), section: "notes" })}>{t("查看阅读笔记", "View notes")}</button>
               </div> : null}
-              {entry === "baselines" && item.baseline_ref && !item.variant_ref ? <button onClick={() => expand(name, { baseline_ref: text(item.baseline_ref) })}>{t("查看方法变体", "View method variants")}</button> : null}
-              {entry === "baselines" && item.variant_ref && item.baseline_ref && !item.variant_run_ref && !item.evaluation_ref && !Array.isArray(item.runs) ? <button onClick={() => expand(name, { baseline_ref: text(item.baseline_ref), variant_ref: text(item.variant_ref) })}>{t("查看实施与评价", "View runs and evaluations")}</button> : null}
-              {entry === "baselines" && item.variant_run_ref && !Array.isArray(item.runs) ? <button type="button" onClick={() => expand(itemName(item, t("实施产物", "Run artifacts")), { formal_ref: text(item.variant_run_ref) })}>{t("查看实施产物", "View run artifacts")}</button> : null}
-              {reader && readerFields.source_ref ? <button type="button" onClick={() => void read(reader, name)}>{entry === "environments" ? t("阅读说明或材料", "Read documentation or material") : t("阅读原文", "Read original")}</button> : isResourceReference ? null : <p className="library-muted">{entry === "environments" ? t("展开上方抽屉查看材料选区、关联与派生；无数字材料时可参考位置与来源。", "Expand drawers above for selections, references, and derived snapshots; refer to location and source when no digital material is attached.") : t("展开详情查看快照与关联。", "Expand details for snapshots and relationships.")}</p>}
-              {historyQuestionRef ? <button onClick={() => expand(name, { question_ref: historyQuestionRef })}>{t("阅读研究历史", "Read research history")}</button> : null}
-              {creationBasisFields.source_ref ? <button type="button" onClick={() => void read(item.creation_basis_reader!, `${name} · ${t("创建依据", "Creation basis")}`)}>{t("阅读创建依据", "Read creation basis")}</button> : null}
-              {Array.isArray(item.readers) && item.readers.length > 1 ? <details><summary>{entry === "environments" ? t("此环境关联的所有材料", "All material for this environment") : t("此快照的所有材料", "All material in this snapshot")}</summary>{(item.readers as ResearchContentReader[]).map((value, idx) => {
+              <div className="library-card-actions">
+                {entry === "baselines" && item.baseline_ref && !item.variant_ref ? <button type="button" onClick={() => expand(name, { baseline_ref: text(item.baseline_ref) })}>{t("查看方法变体", "View method variants")}</button> : null}
+                {entry === "baselines" && item.variant_ref && item.baseline_ref && !item.variant_run_ref && !item.evaluation_ref && !Array.isArray(item.runs) ? <button type="button" onClick={() => expand(name, { baseline_ref: text(item.baseline_ref), variant_ref: text(item.variant_ref) })}>{t("查看实施与评价", "View runs and evaluations")}</button> : null}
+                {entry === "baselines" && item.variant_run_ref && !Array.isArray(item.runs) ? <button type="button" onClick={() => expand(itemName(item, t("实施产物", "Run artifacts")), { formal_ref: text(item.variant_run_ref) })}>{t("查看实施产物", "View run artifacts")}</button> : null}
+                {reader && readerFields.source_ref ? <button type="button" className="library-primary-action" onClick={() => void read(reader, name)}>{entry === "environments" ? t("阅读说明或材料", "Read documentation or material") : t("阅读原文", "Read original")}</button> : isResourceReference ? null : <p className="library-muted">{entry === "environments" ? t("展开上方抽屉查看材料选区、关联与派生；无数字材料时可参考位置与来源。", "Expand drawers above for selections, references, and derived snapshots; refer to location and source when no digital material is attached.") : t("展开上方入口或技术详情查看完整信息。", "Expand entries above or technical details for full records.")}</p>}
+                {historyQuestionRef ? <button type="button" onClick={() => expand(name, { question_ref: historyQuestionRef })}>{t("阅读研究历史", "Read research history")}</button> : null}
+                {creationBasisFields.source_ref ? <button type="button" onClick={() => void read(item.creation_basis_reader!, `${name} · ${t("创建依据", "Creation basis")}`)}>{t("阅读创建依据", "Read creation basis")}</button> : null}
+              </div>
+              {Array.isArray(item.readers) && item.readers.length > 1 ? <details className="tech-details-fold"><summary>{entry === "environments" ? t("此环境关联的所有材料", "All material for this environment") : t("此快照的所有材料", "All material in this snapshot")}</summary>{(item.readers as ResearchContentReader[]).map((value, idx) => {
                 const subFields = readResearchRef(value);
                 return <button key={idx} type="button" onClick={() => void read(value, subFields.selection_path ? `${name} · ${subFields.selection_path}` : name)}>{t("读取材料", "Read material")} {idx + 1}{subFields.selection_path ? ` (${subFields.selection_path})` : ""}</button>;
               })}</details> : null}
               {Array.isArray(item.runs) ? <section className="library-runs"><h5>{t("实际实施", "Runs")}</h5>{(item.runs as ResearchLibraryItem[]).map((run, idx) => {
                 const runReaderFields = readResearchRef(run.reader);
-                return <div key={idx}><b>{itemName(run, t("实施", "Run") + " " + (idx + 1))}</b>{text(run.summary) ? <p>{text(run.summary)}</p> : null}{run.reader && runReaderFields.source_ref ? <button onClick={() => void read(run.reader!, name)}>{t("阅读实施记录", "Read run")}</button> : runReaderFields.ref ? <button onClick={() => expand(itemName(run, t("实施产物", "Run artifacts")), { formal_ref: runReaderFields.ref! })}>{t("查看实施产物", "View run artifacts")}</button> : null}<details><summary>{t("实施与产物详情", "Run and artifact details")}</summary><pre>{JSON.stringify(run, null, 2)}</pre></details></div>;
+                return <div key={idx}><b>{itemName(run, t("实施", "Run") + " " + (idx + 1))}</b>{text(run.summary) ? <p>{text(run.summary)}</p> : null}{run.reader && runReaderFields.source_ref ? <button type="button" onClick={() => void read(run.reader!, name)}>{t("阅读实施记录", "Read run")}</button> : runReaderFields.ref ? <button type="button" onClick={() => expand(itemName(run, t("实施产物", "Run artifacts")), { formal_ref: runReaderFields.ref! })}>{t("查看实施产物", "View run artifacts")}</button> : null}<details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><pre>{JSON.stringify(run, null, 2)}</pre></details></div>;
               })}{item.runs_next_offset != null ? <button type="button" onClick={() => expand(name, { baseline_ref: text(item.baseline_ref), variant_ref: text(item.variant_ref), section: "runs" })}>{t("查看全部实施", "View all runs")}</button> : null}</section> : null}
-              {Array.isArray(item.evaluations) && item.evaluations.length > 0 ? <section className="library-runs"><h5>{t("研究评估", "Evaluations")}</h5>{(item.evaluations as ResearchLibraryItem[]).map((evaluation, idx) => <div key={idx}><b>{itemName(evaluation, t("评估", "Evaluation") + " " + (idx + 1))}</b>{text(evaluation.summary) ? <p>{text(evaluation.summary)}</p> : null}<details><summary>{t("评估详情", "Evaluation details")}</summary><pre>{JSON.stringify(evaluation, null, 2)}</pre></details></div>)}{item.evaluations_next_offset != null ? <button type="button" onClick={() => expand(name, { baseline_ref: text(item.baseline_ref), variant_ref: text(item.variant_ref), section: "evaluations" })}>{t("查看全部评价", "View all evaluations")}</button> : null}</section> : null}
-              <details><summary>{isResourceReference ? t("用途与研究关联详情", "Use and research relationship details") : entry === "environments" ? t("资源与关联详情", "Resource and relationship details") : t("快照与关联详情", "Snapshot and relationship details")}</summary><pre>{JSON.stringify(item, null, 2)}</pre></details>
+              {Array.isArray(item.evaluations) && item.evaluations.length > 0 ? <section className="library-runs"><h5>{t("研究评估", "Evaluations")}</h5>{(item.evaluations as ResearchLibraryItem[]).map((evaluation, idx) => <div key={idx}><b>{itemName(evaluation, t("评估", "Evaluation") + " " + (idx + 1))}</b>{text(evaluation.summary) ? <p>{text(evaluation.summary)}</p> : null}<details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><pre>{JSON.stringify(evaluation, null, 2)}</pre></details></div>)}{item.evaluations_next_offset != null ? <button type="button" onClick={() => expand(name, { baseline_ref: text(item.baseline_ref), variant_ref: text(item.variant_ref), section: "evaluations" })}>{t("查看全部评价", "View all evaluations")}</button> : null}</section> : null}
+              <details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><pre>{JSON.stringify(item, null, 2)}</pre></details>
             </article>;
           })}
-          {entry === "human" && page?.request_next_cursor ? <button disabled={requestBusy || busy} onClick={() => void moreRequests()}>{requestBusy ? t("正在读取回复…", "Reading responses…") : t("更多请求回复", "More request responses")}</button> : null}
-          {entry === "human" && page?.guidance_next_offset != null ? <button disabled={guidanceBusy || busy} onClick={() => void moreGuidance()}>{guidanceBusy ? t("正在读取指导…", "Reading guidance…") : t("更多正式指导", "More formal guidance")}</button> : null}
-          {guidanceError ? <div role="alert">{t("指导列表已变化或暂时不可读。请重新查找。", "The guidance list changed or is unavailable. Restart the search.")}<button onClick={() => { setOffsets(value => ({ ...value, [entry]: [0] })); setRevision(value => value + 1); }}>{t("重新查找", "Restart search")}</button><details><summary>{t("技术详情", "Technical details")}</summary><code>{guidanceError}</code></details></div> : null}
-          {requestError ? <div role="alert">{t("无法读取更多回复，请重试。", "Could not read more responses. Please retry.")}<details><summary>{t("技术详情", "Technical details")}</summary><code>{requestError}</code></details></div> : null}
+          {entry === "human" && page?.request_next_cursor ? <button type="button" disabled={requestBusy || busy} onClick={() => void moreRequests()}>{requestBusy ? t("正在读取回复…", "Reading responses…") : t("更多请求回复", "More request responses")}</button> : null}
+          {entry === "human" && page?.guidance_next_offset != null ? <button type="button" disabled={guidanceBusy || busy} onClick={() => void moreGuidance()}>{guidanceBusy ? t("正在读取指导…", "Reading guidance…") : t("更多正式指导", "More formal guidance")}</button> : null}
+          {guidanceError ? <div className="library-inline-alert" role="alert">{t("指导列表已变化或暂时不可读。请重新查找。", "The guidance list changed or is unavailable. Restart the search.")}<button type="button" onClick={() => { setOffsets(value => ({ ...value, [entry]: [0] })); setRevision(value => value + 1); }}>{t("重新查找", "Restart search")}</button><details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><code>{guidanceError}</code></details></div> : null}
+          {requestError ? <div className="library-inline-alert" role="alert">{t("无法读取更多回复，请重试。", "Could not read more responses. Please retry.")}<details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><code>{requestError}</code></details></div> : null}
           <nav className="library-pagination" aria-label={t("结果分页", "Result pages")}>
-            <button disabled={busy || history.length < 2} onClick={() => setOffsets(value => ({ ...value, [entry]: history.slice(0, -1) }))}>{t("上一页", "Previous")}</button>
-            <button disabled={busy || pageNext == null} onClick={() => { if (pageNext != null) setOffsets(value => ({ ...value, [entry]: [...history, pageNext] })); }}>{t("下一页", "Next")}</button>
+            <button type="button" disabled={busy || history.length < 2} onClick={() => setOffsets(value => ({ ...value, [entry]: history.slice(0, -1) }))}>{t("上一页", "Previous")}</button>
+            <button type="button" disabled={busy || pageNext == null} onClick={() => { if (pageNext != null) setOffsets(value => ({ ...value, [entry]: [...history, pageNext] })); }}>{t("下一页", "Next")}</button>
           </nav>
         </div>
         <section className="library-original" aria-live="polite">
           <h4>{selected?.name ?? t("精确原文", "Exact original")}</h4>
-          {!selected ? <p className="library-muted">{t("选择一份材料，阅读保留的原始内容。", "Choose material to read its preserved content.")}</p> : <>
-            {bodyMeta?.kind === "directory" ? <div><p>{t("这是一个资料目录，选择文件或子目录继续读取。", "This material is a directory. Choose a file or subdirectory to read.")}</p>{(Array.isArray(bodyMeta.items) ? bodyMeta.items as { path: string; kind?: string; size?: number; reader?: ResearchContentReader }[] : []).map(value => <p key={value.path}><button type="button" onClick={() => void read(value.reader ?? withReaderEntryPath(selected.reader, value.path), value.path)}>{value.kind === "directory" ? `${value.path}/` : value.path}</button></p>)}</div> : null}
-            {bodyMeta?.kind === "selections" ? <div><p>{t("此版本包含多个材料范围，选择一个范围读取原文。", "This version contains multiple selected scopes. Choose one to read.")}</p>{(Array.isArray(bodyMeta.items) ? bodyMeta.items as { selection_ref?: string; selection?: { path?: string | null }; reader?: ResearchContentReader }[] : []).map((entry, idx) => {
-              const scopeLabel = entry.selection?.path || t("整个资产", "Entire asset");
-              return readResearchRef(entry.reader).source_ref ? <p key={entry.selection_ref || `${scopeLabel}-${idx}`}><button type="button" onClick={() => void read(entry.reader!, `${selected.name} · ${scopeLabel}`)}>{scopeLabel}</button></p> : null;
-            })}</div> : null}
-            {bodyMeta?.text === null ? <p>{t("这是二进制材料，不支持按文本展开，可原位读取只读路径或直接下载原件。", "This binary material cannot be expanded as text; read the read-only path in place or download the original.")}{typeof bodyMeta.hint === "string" && bodyMeta.hint ? <><br /><small>{bodyMeta.hint}</small></> : null}{typeof bodyMeta.access_path === "string" && bodyMeta.access_path ? <><br /><code>{bodyMeta.access_path}</code></> : null}<br /><a href={researchContentDownloadUrl(questRef, selected.reader, typeof bodyMeta.entry_path === "string" ? bodyMeta.entry_path : undefined)}>{t("下载原件", "Download original")}</a></p> : body ? <ReadableOriginal body={body} language={language} onTreatments={(constraintRef) => expand(selected.name, { constraint_ref: constraintRef })} /> : null}
-            {!body && bodyMeta?.text !== null && bodyMeta?.complete === true && bodyMeta?.kind !== "directory" && bodyMeta?.kind !== "selections" ? <p>{t("此原文为空。", "This original is empty.")}</p> : null}
-            {bodyBusy ? <p role="status">{t("正在读取…", "Reading…")}</p> : null}
-            {bodyError ? <div role="alert"><p>{t("原文暂时不可读。已读内容保留，可重试。", "The original is temporarily unavailable. Previously read content is retained.")}</p><button onClick={() => void read(selected.reader, selected.name, bodyNext ?? 0)}>{t("重试读取", "Retry reading")}</button><details><summary>{t("技术详情", "Technical details")}</summary><code>{bodyError}</code></details></div> : null}
-            {bodyNext != null ? <button disabled={bodyBusy} onClick={() => void read(selected.reader, selected.name, bodyNext)}>{t("继续读取", "Read more")}</button> : null}
-            <details><summary>{t("精确引用", "Exact reference")}</summary><pre>{JSON.stringify(selected.reader, null, 2)}</pre></details>
-          </>}
+          {!selected ? <p className="library-muted">{t("选择一份材料，阅读保留的原始内容。", "Choose material to read its preserved content.")}</p> : (() => {
+            const activeEntryPath = (typeof bodyMeta?.entry_path === "string" && bodyMeta.entry_path)
+              ? bodyMeta.entry_path
+              : readResearchRef(selected.reader).entry_path ?? null;
+            const rootInfo = readerRoot ?? { name: selected.name, reader: stripReaderEntryPath(selected.reader) };
+            const dirCrumbs = buildDirectoryBreadcrumbs(rootInfo.name, activeEntryPath);
+            const parentCrumb = dirCrumbs.length > 1 ? dirCrumbs[dirCrumbs.length - 2] : null;
+            const navigateToCrumb = (crumb: DirectoryBreadcrumb) => {
+              const targetReader = crumb.entryPath
+                ? withReaderEntryPath(rootInfo.reader, crumb.entryPath)
+                : rootInfo.reader;
+              void read(targetReader, crumb.entryPath ?? rootInfo.name, 0);
+            };
+            const custodyLabel = describeCustody(typeof bodyMeta?.custody === "string" ? bodyMeta.custody : null, language);
+            const subtreeSizeLabel = typeof bodyMeta?.subtree_bytes === "number" ? formatByteSize(bodyMeta.subtree_bytes) : "";
+            const totalBytesLabel = typeof bodyMeta?.total_bytes === "number" ? formatByteSize(bodyMeta.total_bytes) : "";
+            const omittedReasonLabel = describeAccessPathOmittedReason(typeof bodyMeta?.access_path_omitted_reason === "string" ? bodyMeta.access_path_omitted_reason : null, language);
+            const accessPath = typeof bodyMeta?.access_path === "string" && bodyMeta.access_path ? bodyMeta.access_path : null;
+            return <>
+              {dirCrumbs.length > 1 ? (
+                <nav className="library-dir-breadcrumb" aria-label={t("目录层级", "Directory breadcrumb")} data-testid="library-dir-breadcrumb">
+                  {parentCrumb ? (
+                    <button type="button" className="library-dir-up" disabled={bodyBusy} onClick={() => navigateToCrumb(parentCrumb)}>
+                      ← {t("返回上一级目录", "Up one level")}
+                    </button>
+                  ) : null}
+                  <ol className="library-dir-crumb-list">
+                    {dirCrumbs.map((crumb, idx) => (
+                      <li key={crumb.entryPath ?? "__root__"}>
+                        {idx > 0 ? <span className="library-dir-sep" aria-hidden="true">/</span> : null}
+                        {crumb.isCurrent ? (
+                          <span aria-current="location" className="library-dir-current">{crumb.label}</span>
+                        ) : (
+                          <button type="button" className="library-dir-crumb-btn" disabled={bodyBusy} onClick={() => navigateToCrumb(crumb)}>{crumb.label}</button>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                </nav>
+              ) : null}
+              {(custodyLabel || subtreeSizeLabel || totalBytesLabel || typeof bodyMeta?.total === "number" || accessPath || omittedReasonLabel) ? (
+                <div className="library-meta-strip" data-testid="library-content-meta">
+                  <div className="library-meta-pills tabular-nums">
+                    {custodyLabel ? <span className="library-badge" data-custody={String(bodyMeta?.custody ?? "")}>{custodyLabel}</span> : null}
+                    {subtreeSizeLabel ? <span className="library-meta-stat">{t("目录体量", "Subtree size")} <b>{subtreeSizeLabel}</b></span> : null}
+                    {!subtreeSizeLabel && totalBytesLabel ? <span className="library-meta-stat">{t("文件大小", "File size")} <b>{totalBytesLabel}</b></span> : null}
+                    {typeof bodyMeta?.total === "number" ? <span className="library-meta-stat">{t("当前层条目", "Items")} <b>{bodyMeta.total}</b></span> : null}
+                  </div>
+                  {accessPath ? <div className="library-access-path"><span>{t("本地只读路径", "Local read-only path")}</span><code>{accessPath}</code></div> : null}
+                  {omittedReasonLabel ? <p className="library-omitted-note" role="note" data-testid="library-access-path-omitted">{omittedReasonLabel}</p> : null}
+                </div>
+              ) : null}
+              {bodyMeta?.kind === "directory" ? <div className="library-directory-view">
+                <p className="library-muted">{t("这是一个资料目录，选择文件或子目录继续读取。", "This material is a directory. Choose a file or subdirectory to read.")}</p>
+                <ul className="library-dir-list">
+                  {(Array.isArray(bodyMeta.items) ? bodyMeta.items as { path: string; kind?: string; size?: number; reader?: ResearchContentReader }[] : []).map(value => (
+                    <li key={value.path} className="library-dir-row">
+                      <button type="button" className="library-dir-item-btn" onClick={() => void read(value.reader ?? withReaderEntryPath(selected.reader, value.path), value.path)}>
+                        <span className="library-dir-item-kind" aria-hidden="true">{value.kind === "directory" ? "▸" : "·"}</span>
+                        <span className="library-dir-item-name">{value.kind === "directory" ? `${value.path}/` : value.path}</span>
+                      </button>
+                      {typeof value.size === "number" ? <span className="library-dir-item-size tabular-nums">{formatByteSize(value.size)}</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              </div> : null}
+              {bodyMeta?.kind === "selections" ? <div><p className="library-muted">{t("此版本包含多个材料范围，选择一个范围读取原文。", "This version contains multiple selected scopes. Choose one to read.")}</p>{(Array.isArray(bodyMeta.items) ? bodyMeta.items as { selection_ref?: string; selection?: { path?: string | null }; reader?: ResearchContentReader }[] : []).map((entry, idx) => {
+                const scopeLabel = entry.selection?.path || t("整个资产", "Entire asset");
+                return readResearchRef(entry.reader).source_ref ? <p key={entry.selection_ref || `${scopeLabel}-${idx}`}><button type="button" onClick={() => void read(entry.reader!, `${selected.name} · ${scopeLabel}`)}>{scopeLabel}</button></p> : null;
+              })}</div> : null}
+              {bodyMeta?.text === null ? <div className="library-binary-box"><p>{t("这是二进制材料，不支持按文本展开，可原位读取只读路径或直接下载原件。", "This binary material cannot be expanded as text; read the read-only path in place or download the original.")}</p>{typeof bodyMeta.hint === "string" && bodyMeta.hint ? <p className="library-muted">{bodyMeta.hint}</p> : null}<a className="library-download-link" href={researchContentDownloadUrl(questRef, selected.reader, typeof bodyMeta.entry_path === "string" ? bodyMeta.entry_path : undefined)}>{t("下载原件", "Download original")}</a></div> : body ? <ReadableOriginal body={body} language={language} onTreatments={(constraintRef) => expand(selected.name, { constraint_ref: constraintRef })} /> : null}
+              {!body && bodyMeta?.text !== null && bodyMeta?.complete === true && bodyMeta?.kind !== "directory" && bodyMeta?.kind !== "selections" ? <p className="library-muted">{t("此原文为空。", "This original is empty.")}</p> : null}
+              {bodyBusy ? <p className="library-status-note" role="status">{t("正在读取…", "Reading…")}</p> : null}
+              {bodyError ? <div className="library-inline-alert" role="alert"><p>{t("原文暂时不可读。已读内容保留，可重试。", "The original is temporarily unavailable. Previously read content is retained.")}</p><button type="button" onClick={() => void read(selected.reader, selected.name, bodyNext ?? 0)}>{t("重试读取", "Retry reading")}</button><details className="tech-details-fold"><summary>{t("技术详情", "Technical details")}</summary><code>{bodyError}</code></details></div> : null}
+              {bodyNext != null ? <button type="button" disabled={bodyBusy} onClick={() => void read(selected.reader, selected.name, bodyNext)}>{bodyBusy ? t("正在读取…", "Reading…") : t("继续读取", "Read more")}</button> : null}
+              <details className="tech-details-fold"><summary>{t("技术详情 · 精确引用", "Technical details · Exact reference")}</summary><pre>{JSON.stringify(selected.reader, null, 2)}</pre></details>
+            </>;
+          })()}
         </section>
       </div>
     </>}

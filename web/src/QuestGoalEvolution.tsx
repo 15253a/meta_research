@@ -38,15 +38,17 @@ function historyRows(page: QuestGoalHistory): GoalRow[] {
 
 function GoalRows({ rows, current }: { rows: GoalRow[]; current: string }) {
   return <ol className="quest-goal-lines">{rows.map(row => <li key={row.ref} data-goal-revision={row.ref} data-current={row.ref === current}>
-    <b>{row.version === null ? "版本待确认" : `v${row.version}`}</b>
+    <b className="tabular-nums">{row.version === null ? "版本待确认" : `v${row.version}`}</b>
     <details className="quest-goal-copy">
       <summary aria-label={row.version === null ? "查看目标全文" : `查看 v${row.version} 目标全文`}>
-        <span className="quest-goal-preview" title={row.text}>{row.text}</span><span className="quest-goal-chevron" aria-hidden="true">⌄</span>
+        <span className="quest-goal-preview" title={row.text}>{row.text}</span>
+        {row.background ? <span className="quest-goal-bg-hint">含背景</span> : null}
+        <span className="quest-goal-chevron" aria-hidden="true">⌄</span>
       </summary>
       <div className="quest-goal-full">
         <p>{row.text}</p>
-        {row.background ? <div><b>研究背景</b><p>{row.background}</p></div> : null}
-        {row.judgment ? <div><b>调整依据</b><p>{row.judgment}</p></div> : null}
+        {row.background ? <div className="quest-goal-section"><b>研究背景</b><p>{row.background}</p></div> : null}
+        {row.judgment ? <div className="quest-goal-section"><b>调整依据</b><p>{row.judgment}</p></div> : null}
       </div>
     </details>
     {row.ref === current ? <small>当前</small> : null}

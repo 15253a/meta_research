@@ -1057,7 +1057,7 @@ function GoalHistory({ questRef, initial }: { questRef: string; initial: QuestGo
       return (
       <li key={revision.goal_revision_ref}>
         <b>版本 {revision.sequence ?? 0} · {revision.goal.goal}</b>
-        {background ? <p>研究背景：{background}</p> : null}
+        {background ? <div className="goal-background-block"><strong>研究背景</strong>{background}</div> : null}
         <p>完成标准：{revision.goal.completion_criteria}</p>
         {revision.judgment ? <p>调整理由：{revision.judgment}</p> : null}
         {revision.criteria_review ? <p>标准评审：{revision.criteria_review}</p> : null}
@@ -1108,7 +1108,7 @@ function ReturnSummary({ snapshot }: { snapshot: PublicSnapshot }) {
       <article>
         <h2>当前目标</h2>
         <b>{quest.status === "ready" ? quest.goal : quest.reason?.code ?? "unavailable"}</b>
-        {questBackground ? <p>研究背景：{questBackground}</p> : null}
+        {questBackground ? <div className="goal-background-block"><strong>研究背景</strong>{questBackground}</div> : null}
         <span>{quest.status === "ready"
           ? `完成标准：${quest.completion_criteria} · 版本 ${quest.sequence ?? 0}`
           : "当前目标暂不可用"}</span>
@@ -3232,6 +3232,7 @@ function BundleStageCard({
   const exhaustion = bundleStage.bundle_exhaustion;
   const formalPlan = request?.accepted_formal_plan_binding ?? {};
   const [terminalTargetRef, setTerminalTargetRef] = useState<string | null>(null);
+  const terminalOpenerRef = useRef<HTMLElement | null>(null);
   const [terminalMinimized, setTerminalMinimized] = useState(false);
   const [targetPage, setTargetPage] = useState(0);
   const targetPageSize = 6;
@@ -3316,6 +3317,7 @@ function BundleStageCard({
                 humanRequests={humanRequests}
                 terminalOpen={target.target_ref === terminalTargetRef}
                 onOpenTerminal={() => {
+                  terminalOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
                   setTerminalTargetRef(target.target_ref);
                   setTerminalMinimized(false);
                 }}
@@ -3348,7 +3350,14 @@ function BundleStageCard({
           blockedByHumanRequest={humanRequestModalOpen}
           activityPaused={activityPaused}
           onMinimize={() => setTerminalMinimized((current) => !current)}
-          onClose={() => setTerminalTargetRef(null)}
+          onClose={() => {
+            setTerminalTargetRef(null);
+            const opener = terminalOpenerRef.current;
+            terminalOpenerRef.current = null;
+            if (opener?.isConnected) {
+              requestAnimationFrame(() => { if (opener.isConnected) opener.focus({ preventScroll: true }); });
+            }
+          }}
         />
       ) : null}
       <details className="lumen-idea-details">
@@ -3780,16 +3789,19 @@ function ReasoningFollowupDock({
   const showAutonomous = autonomousCreation !== null || checkpoint !== null || createdQuestionRef !== null;
   const showCompletion = questCompletion !== null || completionCandidate;
   const [busy, setBusy] = useState<"start" | "confirmed" | "rejected" | null>(null);
+  const submittingRef = useRef(false);
   const [commandError, setCommandError] = useState<string | null>(null);
 
   if (!showAutonomous && !showCompletion) return null;
 
   const beginCompletion = async () => {
     if (
-      !completionCandidate
+      submittingRef.current
+      || !completionCandidate
       || typeof transition?.ref !== "string"
       || typeof reasoningStage?.reasoning_acceptance.outcome_ref !== "string"
     ) return;
+    submittingRef.current = true;
     setBusy("start");
     setCommandError(null);
     try {
@@ -3805,13 +3817,16 @@ function ReasoningFollowupDock({
           : "quest_completion_start_unavailable",
       );
     } finally {
+      submittingRef.current = false;
       setBusy(null);
     }
   };
 
   const decide = async (decision: "confirmed" | "rejected", acknowledgePendingGuidance = false) => {
+    if (submittingRef.current) return;
     const preview = questCompletion?.human_confirmation.preview;
     if (!questCompletion || !preview || preview.status !== "current") return;
+    submittingRef.current = true;
     setBusy(decision);
     setCommandError(null);
     try {
@@ -3829,6 +3844,7 @@ function ReasoningFollowupDock({
           : "quest_completion_decision_unavailable",
       );
     } finally {
+      submittingRef.current = false;
       setBusy(null);
     }
   };
@@ -3877,7 +3893,7 @@ function ReasoningFollowupDock({
           >
             <header>
               <div>
-                <small>AUTONOMOUS QUESTION</small>
+                <small>后续研究问题</small>
                 <h2>自动形成下一问题</h2>
               </div>
             </header>
@@ -3931,11 +3947,29 @@ function ReasoningFollowupDock({
           >
             <header>
               <div>
-                <small>CANDIDATE COMPLETION</small>
-                <h2>{questCompletion?.status === "ended" ? "Quest 已结束" : "审阅 Quest 结束提案"}</h2>
+                <small>{questCompletion?.status === "ended" ? "已完成结题" : "待人类确认结题"}</small>
+                <h2>{questCompletion?.status === "ended" ? "研究项目已结束" : "审阅 Quest 结束提案"}</h2>
               </div>
+              <span className="status-state" data-state={questCompletion?.status === "ended" ? "completed" : decision ? "advancing" : "awaiting_quest_completion"}>
+                <i />{questCompletion?.status === "ended" ? "已完成" : decision ? "核验归档中" : "待你确认"}
+              </span>
             </header>
             <p>{completionStatusCopy(questCompletion)}</p>
+            {typeof questCompletion?.candidate_completion?.rationale === "string" && questCompletion.candidate_completion.rationale.trim() ? (
+              <p className="lumen-followup-rationale">{questCompletion.candidate_completion.rationale}</p>
+            ) : null}
+            {Array.isArray(questCompletion?.candidate_completion?.deliverables) && questCompletion.candidate_completion.deliverables.length > 0 ? (
+              <div className="delivery-card-files">
+                <b>拟交付文件（<span className="tabular-nums">{questCompletion.candidate_completion.deliverables.length}</span> 项）</b>
+                <ul>
+                  {questCompletion.candidate_completion.deliverables.map((item, idx) => {
+                    const query = item.path ? `?path=${encodeURIComponent(item.path)}` : "";
+                    const href = `/api/v1/research-assets/${encodeURIComponent(item.version_ref)}/content${query}`;
+                    return <li key={`${item.version_ref}:${item.path ?? idx}`}><a href={href} target="_blank" rel="noreferrer">{item.title || item.path || item.version_ref}</a></li>;
+                  })}
+                </ul>
+              </div>
+            ) : null}
             {!questCompletion && completionCandidate ? (
               <button
                 className="lumen-followup-primary"
@@ -3950,13 +3984,13 @@ function ReasoningFollowupDock({
             {questCompletion && preview?.status === "current" && !decision ? (
               <div className="lumen-completion-decision" role="group" aria-label="Quest 结束决定">
                 <div>
-                  <small>EXPLICIT HUMAN DECISION</small>
-                  <b>{questCompletion.pending_guidance?.has_pending ? "待审批期间收到新的研究指导或材料" : "当前 preview 已绑定 Goal 与里程碑"}</b>
+                  <small>需要你的明确决定</small>
+                  <b>{questCompletion.pending_guidance?.has_pending ? "待审批期间收到新的研究指导或材料" : "当前研究目标、里程碑与拟交付成果已锁定，确认后正式结题"}</b>
                 </div>
                 {questCompletion.pending_guidance?.has_pending ? (
                   <>
                     <button
-                      className="lumen-followup-secondary"
+                      className="lumen-followup-primary"
                       type="button"
                       disabled={busy !== null}
                       onClick={() => void decide("rejected", false)}
@@ -3964,7 +3998,7 @@ function ReasoningFollowupDock({
                       {busy === "rejected" ? "正在记录…" : "继续研究，重新评估"}
                     </button>
                     <button
-                      className="lumen-followup-primary"
+                      className="lumen-followup-secondary"
                       type="button"
                       disabled={busy !== null}
                       onClick={() => void decide("confirmed", true)}
@@ -3995,7 +4029,12 @@ function ReasoningFollowupDock({
               </div>
             ) : null}
 
-            {commandError ? <p className="lumen-followup-error" role="alert">{commandError}</p> : null}
+            {commandError ? (
+              <div className="lumen-followup-error" role="alert">
+                <span>操作未能完成，请稍后重试。</span>
+                <details className="tech-details-fold"><summary>技术详情</summary><code>{commandError}</code></details>
+              </div>
+            ) : null}
             <details>
               <summary>查看技术阶段与核验记录</summary>
               <ol className="lumen-boundary-beam compact" aria-label="结束研究任务的技术阶段">
@@ -5414,7 +5453,7 @@ function DetailedApp() {
           onBrowseHumanRequests={(requestRef) => openHumanRequests(requestRef ?? null)}
         />
         {questionTreeOpen && snapshot?.question_tree.loaded === false ? (
-          <main className="lumen-main" role="status"><p>{error ? "问题树读取失败，保留当前运行摘要。" : "正在读取问题树与历史…"}</p><button onClick={() => void reload()}>刷新详情</button> <a href="/">返回运行摘要</a></main>
+          <main id="main-content" className="lumen-main" tabIndex={-1} role="status"><p>{error ? "问题树读取失败，保留当前运行摘要。" : "正在读取问题树与历史…"}</p><button onClick={() => void reload()}>刷新详情</button> <a href="/">返回运行摘要</a></main>
         ) : null}
         {questionTreeOpen && snapshot && snapshot.question_tree.loaded !== false ? (
           <QuestionTree
@@ -5487,6 +5526,7 @@ function DetailedApp() {
       {assetsOpen && snapshot ? (
         <ResearchAssetsWorkbench
           initial={snapshot.research_assets}
+          snapshotRevision={snapshot.revision}
           currentQuestRef={snapshot.research_space.current_question?.quest_ref
             ?? snapshot.question_tree.items[0]?.quest_ref
             ?? snapshot.quest_creation.current?.quest_ref ?? null}

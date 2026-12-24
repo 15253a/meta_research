@@ -16,6 +16,7 @@ import {
   resolveAuthoritativeBlockWithRefresh,
 } from "./api";
 import {
+  createBlockCardLockController,
   findAuthoritativeBlocksForStage,
   findHardBlockAlerts,
   formatBlockActionLabelZh,
@@ -281,18 +282,23 @@ export function RootConversations({ model, connected, polling = false, targetRet
   const authBlocks = findAuthoritativeBlocksForStage(model.context.authoritativeBlocks, model.selectedStage ?? foreground?.stage);
   const hardBlockAlerts = findHardBlockAlerts(model.context.checks, foreground, model.context.healthAlerts);
   const hardBlock = hardBlockAlerts[0] ?? null;
-  const [unlockBusyKey, setUnlockBusyKey] = useState<string | null>(null);
-  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const blockLockRef = useRef(createBlockCardLockController());
+  const [lockedBlockActions, setLockedBlockActions] = useState<Record<string, string>>({});
+  const [blockErrors, setBlockErrors] = useState<Record<string, string>>({});
+  const [blockFeedback, setBlockFeedback] = useState<Record<string, string>>({});
   const handleBlockAction = async (block: AuthoritativeBlock, action: string) => {
-    const busyKey = `${block.block_id}:${action}`;
-    setUnlockBusyKey(busyKey);
-    setUnlockError(null);
+    if (!blockLockRef.current.tryAcquire(block.block_id, action)) return;
+    setLockedBlockActions(blockLockRef.current.snapshot());
+    setBlockErrors(prev => { const next = { ...prev }; delete next[block.block_id]; return next; });
+    setBlockFeedback(prev => { const next = { ...prev }; delete next[block.block_id]; return next; });
     try {
       await resolveAuthoritativeBlockWithRefresh(block, action, model.refresh);
+      setBlockFeedback(prev => ({ ...prev, [block.block_id]: "已提交恢复操作，正在同步最新状态…" }));
     } catch (error) {
-      setUnlockError(error instanceof Error ? error.message : "解锁操作失败，请重试。");
+      setBlockErrors(prev => ({ ...prev, [block.block_id]: error instanceof Error ? error.message : "unlock_failed" }));
     } finally {
-      setUnlockBusyKey(null);
+      blockLockRef.current.release(block.block_id);
+      setLockedBlockActions(blockLockRef.current.snapshot());
     }
   };
   const failure = hardBlock
@@ -375,27 +381,49 @@ export function RootConversations({ model, connected, polling = false, targetRet
         {stateTag ? <span className={stateTag.cls}>{stateTag.text}</span> : null}
       </button>;
     })}</nav> : null}
-    {authBlocks.length > 0 ? <div className="root-worker-notice root-worker-hard-block" data-testid="research-authoritative-blocks">
-      {authBlocks.map(block => (
-        <div key={`${block.block_id}:${block.generation}`} role="status">
-          <b>{block.summary_zh}</b>
-          <span>{block.action_hint_zh}</span>
-          <div>
-            {block.allowed_actions.map(action => (
-              <button
-                key={action}
-                type="button"
-                disabled={unlockBusyKey === `${block.block_id}:${action}`}
-                onClick={() => void handleBlockAction(block, action)}
-              >
-                {unlockBusyKey === `${block.block_id}:${action}` ? "处理中…" : formatBlockActionLabelZh(action)}
-              </button>
-            ))}
-          </div>
-          <details><summary>技术详情</summary><code>{block.block_id} · {block.block_reason} (gen={block.generation})</code></details>
-        </div>
-      ))}
-      {unlockError ? <p className="error">{unlockError}</p> : null}
+    {authBlocks.length > 0 ? <div className="authoritative-block-list root-auth-blocks" role="region" aria-label="需要你确认恢复的阻塞项" data-testid="research-authoritative-blocks">
+      {authBlocks.map(block => {
+        const activeAction = lockedBlockActions[block.block_id] ?? null;
+        const cardLocked = activeAction !== null;
+        const cardError = blockErrors[block.block_id] ?? null;
+        const cardFeedback = blockFeedback[block.block_id] ?? null;
+        const scopeLabel = block.scope_kind === "stage" ? "阶段推进" : block.scope_kind === "target" ? "工作项" : "共享资源";
+        return (
+          <article
+            key={`${block.block_id}:${block.generation}`}
+            className="authoritative-block-card"
+            data-submitting={cardLocked ? "true" : "false"}
+            aria-busy={cardLocked}
+            role="alert"
+          >
+            <div className="authoritative-block-card-head">
+              <b>{block.summary_zh}</b>
+              <span className="authoritative-block-scope">{scopeLabel}</span>
+            </div>
+            <p className="authoritative-block-hint">{block.action_hint_zh}</p>
+            <div className="authoritative-block-actions">
+              {block.allowed_actions.map(action => (
+                <button
+                  key={action}
+                  type="button"
+                  disabled={cardLocked}
+                  onClick={() => void handleBlockAction(block, action)}
+                >
+                  {activeAction === action ? "正在提交…" : formatBlockActionLabelZh(action)}
+                </button>
+              ))}
+            </div>
+            {cardFeedback ? <p className="authoritative-block-feedback" role="status">{cardFeedback}</p> : null}
+            {cardError ? (
+              <div className="authoritative-block-error" role="alert">
+                <span>未能完成解锁操作，请重试。</span>
+                <details className="authoritative-block-tech"><summary>技术详情</summary><code>{cardError}</code></details>
+              </div>
+            ) : null}
+            <details className="authoritative-block-tech"><summary>技术详情</summary><code>{block.block_id} · {block.block_reason} (gen={block.generation})</code></details>
+          </article>
+        );
+      })}
     </div> : hardBlock ? <div className="root-worker-notice root-worker-hard-block" data-testid="research-current-worker-blocker">
       <div role="status">
         <b>{retrySummary ?? (usageLimit ? "模型额度已用尽" : `${hardBlock.component_label}受阻`)}</b>
@@ -414,7 +442,7 @@ export function RootConversations({ model, connected, polling = false, targetRet
     {selectedExecuting && model.selected?.output_pending ? <p className="root-follow-label root-output-pending" role="status">当前输出仍在写入，已有记录可继续阅读；新内容会自动更新。</p> : null}
     {model.selectedUnavailable && model.selected ? <div className="root-session-warning" role="status">所选根会话暂不可读取，保留已读取内容和阅读位置。<button onClick={model.refresh}>重新读取所选会话</button></div> : null}
     </div>
-    {model.selected && model.questRef ? <RootSessionTimeline key={`${model.scope}:${model.selected.session_ref}:${model.manualSelection ? "selected" : "current"}`} questRef={model.questRef} session={model.selected} scope={sessionScope(model.selected, model.context)} active={model.active} stale={!sessionKnown(model.selected) || model.selectedUnavailable} readingCache={model.readingCache} followCurrent={!model.manualSelection} onReadHistory={model.pinReading} overviewTarget={selectedOverviewTarget} />
+    {model.selected && model.questRef ? <RootSessionTimeline key={`${model.scope}:${model.selected.session_ref}`} questRef={model.questRef} session={model.selected} scope={sessionScope(model.selected, model.context)} active={model.active} stale={!sessionKnown(model.selected) || model.selectedUnavailable} readingCache={model.readingCache} followCurrent={!model.manualSelection} onReadHistory={model.pinReading} overviewTarget={selectedOverviewTarget} />
       : model.selectedTimelineKind ? <p className="research-output-empty">{model.selectedRef ? "所选会话暂不可读取。" : !model.data ? "正在读取所选工作会话…" : model.error || model.data.limited ? "所选工作会话暂不可确认，请重新读取。" : model.selectedTimelineKind === "target" ? "所选工作项尚无会话。" : "所选轮次的此阶段尚无会话。"}</p>
       : model.selectedStage === "reasoning" && model.selectedRole && !model.selectedRef ? <section className="research-conversation root-pending-role" aria-label={`${reasoningRoleLabels[model.selectedRole]} 待启动会话`} data-root-role={model.selectedRole}>
         <h3>{reasoningRoleLabels[model.selectedRole]}</h3>
@@ -429,22 +457,24 @@ function RootTargetMetricsCard({ target }: { target: OverviewCycleTarget }) {
   const rows = extractExactMetricRows(target.metrics_rows);
   if (!rows.length && !target.research_note_excerpt) return null;
   const shown = expanded ? rows : rows.slice(0, 4);
+  const totalCount = typeof target.metrics_rows_total === "number" ? target.metrics_rows_total : rows.length;
   return <details className="root-target-metrics-card" open data-testid="right-target-metrics-card">
-    <summary><b>{target.target_key} · 指标与笔记</b><span>{rows.length ? `${rows.length} 组精确指标` : "研究笔记摘要"}</span></summary>
+    <summary><b>{target.target_key} · 指标与笔记</b><span className="tabular-nums">{rows.length ? `${totalCount} 组精确指标` : "研究笔记摘要"}</span></summary>
     <div className="root-target-metrics-body">
       {rows.length ? <table className="timeline-metrics-table">
         <thead><tr><th>方法 / 对照</th><th>精确指标</th><th>判定</th></tr></thead>
         <tbody>
           {shown.map((row, idx) => <tr key={`${row.run_key ?? ""}:${row.attempt_key ?? idx}`}>
-            <td className="timeline-metric-method" title={row.summary ?? undefined}>{row.method_label}</td>
-            <td className="timeline-metric-values">{row.metrics.map(m => <span key={m.key} className="timeline-metric-chip"><em>{m.key}</em><code>{m.value_text}</code></span>)}</td>
-            <td className="timeline-metric-verdict">{row.verdict ?? "已记录"}</td>
+            <td className="timeline-metric-method" data-label="方法 / 对照" title={row.summary ?? undefined}>{row.method_label}</td>
+            <td className="timeline-metric-values" data-label="精确指标">{row.metrics.map(m => <span key={m.key} className="timeline-metric-chip"><em>{m.key}</em><code>{m.value_text}</code></span>)}</td>
+            <td className="timeline-metric-verdict" data-label="判定">{row.verdict ?? "已记录"}</td>
           </tr>)}
         </tbody>
       </table> : null}
       {rows.length > 4 ? <button type="button" className="timeline-metrics-expand" onClick={() => setExpanded(open => !open)}>
         {expanded ? "收起指标明细" : `展开全部 ${rows.length} 组指标`}
       </button> : null}
+      {totalCount > rows.length ? <p className="timeline-metrics-truncated tabular-nums">共 {totalCount} 组精确指标，当前预览前 {rows.length} 组。</p> : null}
       {target.research_note_excerpt ? <p className="timeline-target-note">{target.research_note_excerpt}</p> : null}
     </div>
   </details>;
@@ -464,6 +494,26 @@ function RootSessionTimeline({ questRef, session, scope, active, stale, readingC
   const [historyEnd, setHistoryEnd] = useState<number | null>(reading.historyEnd);
   const [follow, setFollow] = useState(reading.follow);
   const [detailsOpen, setDetailsOpen] = useState(reading.detailsOpen);
+  const [resumeSeq, setResumeSeq] = useState(0);
+  const prevFollowCurrentRef = useRef(followCurrent);
+  useEffect(() => {
+    const wasFollowing = prevFollowCurrentRef.current;
+    prevFollowCurrentRef.current = followCurrent;
+    if (!wasFollowing && followCurrent) {
+      reading.historyEnd = null;
+      reading.follow = true;
+      reading.scrollTop = null;
+      reading.detailsOpen = false;
+      for (const output of reading.operations.values()) {
+        output.browseOffset = null;
+        output.visibleCount = 80;
+      }
+      setHistoryEnd(null);
+      setFollow(true);
+      setDetailsOpen(false);
+      setResumeSeq(v => v + 1);
+    }
+  }, [followCurrent, reading]);
   const [outputSources, setOutputSources] = useState(() => new Map([...reading.operations].flatMap(([ref, state]) => {
     const identity = signedOutputIdentity(state.page);
     return identity ? [[ref, identity] as const] : [];
@@ -602,7 +652,7 @@ function RootSessionTimeline({ questRef, session, scope, active, stale, readingC
       {operations.slice(start, end).map((operation, index) => <RootOperationOutput key={operation.operation_ref} questRef={questRef} sessionRef={session.session_ref}
         repeatedSource={outputSources.has(operation.operation_ref) && operations.slice(0, start + index).some(earlier => outputSources.get(earlier.operation_ref) === outputSources.get(operation.operation_ref))}
         onOutputSource={recordOutputSource}
-        operation={operation} sessionState={stale ? "unknown" : session.status} ordinal={start + index + 1} active={active} followLive={follow} onOutput={onOutput} readingCache={reading.operations} onReadHistory={() => pauseReading()}
+        operation={operation} sessionState={stale ? "unknown" : session.status} ordinal={start + index + 1} active={active} followLive={follow} resumeSeq={resumeSeq} onOutput={onOutput} readingCache={reading.operations} onReadHistory={() => pauseReading()}
         detailsHost={detailsHost} clockHost={index === end - start - 1 ? clockHost : null}
         onShowHistory={() => { reading.detailsOpen = true; setDetailsOpen(true); pauseReading(); }} />)}
       {end < operations.length ? <button className="root-load-earlier" onClick={() => setHistoryEnd(Math.min(operations.length, end + 4))}>读取后续工作 · 还有 {operations.length - end} 次</button> : null}
@@ -617,7 +667,7 @@ function RootSessionTimeline({ questRef, session, scope, active, stale, readingC
   </section>;
 }
 
-function RootOperationOutput({ questRef, sessionRef, operation, sessionState, ordinal, active, followLive = true, onOutput, readingCache, onReadHistory, detailsHost, clockHost, onShowHistory, repeatedSource, onOutputSource }: { questRef: string; sessionRef: string; operation: RootOperation; sessionState?: RootSession["status"] | "unknown"; ordinal: number; active: boolean; followLive?: boolean; onOutput: () => void; readingCache: Map<string, OperationReadingState>; onReadHistory?: () => void; detailsHost: HTMLDivElement | null; clockHost: HTMLDivElement | null; onShowHistory: () => void; repeatedSource: boolean; onOutputSource: (ref: string, identity: string | null) => void }) {
+function RootOperationOutput({ questRef, sessionRef, operation, sessionState, ordinal, active, followLive = true, resumeSeq = 0, onOutput, readingCache, onReadHistory, detailsHost, clockHost, onShowHistory, repeatedSource, onOutputSource }: { questRef: string; sessionRef: string; operation: RootOperation; sessionState?: RootSession["status"] | "unknown"; ordinal: number; active: boolean; followLive?: boolean; resumeSeq?: number; onOutput: () => void; readingCache: Map<string, OperationReadingState>; onReadHistory?: () => void; detailsHost: HTMLDivElement | null; clockHost: HTMLDivElement | null; onShowHistory: () => void; repeatedSource: boolean; onOutputSource: (ref: string, identity: string | null) => void }) {
   const [reading] = useState(() => {
     const state = readingCache.get(operation.operation_ref) ?? { page: null, chunks: [], browseOffset: null, tailOffset: 0, clock: null, visibleCount: 80 };
     readingCache.set(operation.operation_ref, state);
@@ -634,6 +684,23 @@ function RootOperationOutput({ questRef, sessionRef, operation, sessionState, or
   const tailOffset = useRef(reading.tailOffset);
   const chunksRef = useRef<{ offset: number; text: string }[]>(reading.chunks);
   const retryRequested = useRef(false);
+  const appliedResumeSeq = useRef(resumeSeq);
+  useEffect(() => {
+    if (resumeSeq === appliedResumeSeq.current) return;
+    appliedResumeSeq.current = resumeSeq;
+    setVisibleCount(80);
+    if (browseOffset !== null) {
+      chunksRef.current = [];
+      last.current = null;
+      setChunks([]);
+      setPage(null);
+      setBrowseOffset(null);
+      reading.page = null;
+      reading.chunks = [];
+      reading.browseOffset = null;
+    }
+    setRetry(value => value + 1);
+  }, [resumeSeq, browseOffset, reading]);
   useEffect(() => {
     onOutputSource(operation.operation_ref, signedOutputIdentity(page));
   }, [onOutputSource, operation.operation_ref, page?.transport_invocation_hash, page?.phase]);

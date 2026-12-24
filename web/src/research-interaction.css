@@ -118,7 +118,7 @@
 .lumen-target-terminal-body > footer { flex: 0 0 auto; padding: 8px 12px; gap: 8px; }
 .lumen-target-terminal-body > footer small { font-size: 10px; }
 .lumen-target-terminal-body > footer nav code { font-size: 9px; }
-.research-flow button:focus-visible, .research-primary-actions button:focus-visible, .research-human-request:focus-visible { outline: 3px solid #b7b3fa; outline-offset: 3px; }
+.research-flow button:focus-visible, .research-primary-actions button:focus-visible, .research-human-request:focus-visible { outline: 2.5px solid var(--focus, #4f46e5); outline-offset: 2px; }
 @media (max-width: 880px) {
   .research-current-heading h1 { font-size: 24px; }
   .research-primary-actions { padding-inline: 0; }
