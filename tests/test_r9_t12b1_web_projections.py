@@ -676,3 +676,156 @@ def test_backend_display_labels_are_general_research_with_scanner_negative_self_
     assert _scan_narrowed_backend_labels(runtime_status._HEALTH_REASON_MAP) == []
     assert _scan_narrowed_backend_labels(runtime_status._REJECTION_CODE_LABELS) == []
     assert "replan_required" not in research_overview._TRANSITION_KIND_LABELS
+
+
+def test_bundle_stage_snapshot_exposes_homomorphic_canonical_status_and_bundle_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bundle_stage.query_current() and /api/v1/snapshot expose homomorphic 4+2 canonical_status & bundle_summary."""
+    from test_target_root_finalizer import (
+        _admit_independent_target_root,
+        _current_bundle_runtime,
+    )
+
+    # 1. Cancelled target: legacy target["status"] stays "running" while canonical_status == "cancelled"
+    #    and bundle_summary matches RuntimeStatusReader + ResearchOverviewReader identically.
+    rt_cancel = _current_bundle_runtime(tmp_path / "bundle-snapshot-cancelled")
+    try:
+        target, candidate, formal_plan, admission, handle = _admit_independent_target_root(rt_cancel)
+        launch = rt_cancel.owners.agent_runtime.query_admitted_target_launch(target.target_ref)
+        rt_cancel.target_root_lifecycle.activate(
+            launch_ref=launch.launch_ref,
+            handle=handle,
+            candidate=candidate,
+            formal_plan=formal_plan,
+            idempotency_key="activate-t12b1-cancel-homomorphic",
+        )
+        rt_cancel.target_root_lifecycle.request_cancel(
+            target.target_ref, "Cancelled for homomorphic snapshot projection check."
+        )
+        monkeypatch.setattr(
+            rt_cancel.owners.agent_runtime.harness_runs._target_provider_ceiling_receipt_verifier,
+            "verify_signed_transport_receipt",
+            lambda *a, **kw: {"termination_reason": "completed"},
+        )
+        assert rt_cancel.harnesses.cancel_target_root(admission.run.request_ref)
+        rt_cancel.target_root_lifecycle.mark_cancelled(target_ref=target.target_ref)
+
+        current = rt_cancel.bundle_stage.query_current()
+        snapshot = rt_cancel.projection.query_snapshot()
+        assert snapshot["bundle_stage"] == current
+
+        row = next(
+            item
+            for item in current["target_graph"]["targets"]
+            if item["target_ref"] == target.target_ref
+        )
+        assert row["status"] == "running"  # Existing legacy status preserved
+        assert row.get("canonical_status") == "cancelled"
+
+        expected_counts = {
+            "committed": 0,
+            "semantic_barrier": 0,
+            "technical_blocker": 0,
+            "cancelled": 1,
+            "running": 0,
+            "pending": 0,
+        }
+        assert isinstance(current.get("bundle_summary"), dict)
+        assert current["bundle_summary"]["counts"] == expected_counts
+        assert current["bundle_summary"]["total"] == 1
+
+        rt_status = RuntimeStatusReader(rt_cancel._database).query()
+        assert rt_status["bundle_summary"]["counts"] == expected_counts
+    finally:
+        rt_cancel.close()
+
+    # 2. SemanticBarrier handoff on admitted target: canonical_status == "semantic_barrier"
+    #    and bundle_summary matches RuntimeStatusReader + ResearchOverviewReader identically.
+    rt_sem = _current_bundle_runtime(tmp_path / "bundle-snapshot-sem-barrier")
+    try:
+        target, candidate, formal_plan, _admission, handle = _admit_independent_target_root(rt_sem)
+        launch = rt_sem.owners.agent_runtime.query_admitted_target_launch(target.target_ref)
+        rt_sem.target_root_lifecycle.activate(
+            launch_ref=launch.launch_ref,
+            handle=handle,
+            candidate=candidate,
+            formal_plan=formal_plan,
+            idempotency_key="activate-t12b1-sem-homomorphic",
+        )
+        now = time.time()
+        with rt_sem._database.write() as c:
+            hm_cols = [
+                r[1]
+                for r in c.exec_driver_sql("PRAGMA table_info(ar_target_handoff_manifests)").all()
+            ]
+            ho_json = json.dumps(
+                {
+                    "target_ref": target.target_ref,
+                    "terminal": {
+                        "kind": "SemanticBarrier",
+                        "origin": "agent",
+                        "reason": "Source corpus lacks required stratification labels.",
+                        "route_dispositions": [],
+                    },
+                }
+            )
+            vals = {
+                "manifest_ref": "handoff_t12b1_homomorphic_sem",
+                "target_ref": target.target_ref,
+                "target_run_ref": handle.target_run_ref,
+                "launch_ref": launch.launch_ref,
+                "root_session_ref": handle.root_session_ref,
+                "target_attempt_ref": handle.execution_attempt_ref,
+                "target_fence_ref": handle.execution_fence_ref,
+                "handoff_json": ho_json,
+                "handoff_hash": canonical_hash(ho_json),
+                "semantic_barrier_fact_ref": "sem_fact_t12b1_homomorphic",
+                "receipt_ref": "rcpt_t12b1_homomorphic_sem",
+                "receipt_hash": canonical_hash({"mref": "handoff_t12b1_homomorphic_sem"}),
+                "created_at": now,
+                "recorded_at": now,
+                "published_at": now,
+            }
+            used = [col for col in hm_cols if col in vals]
+            c.execute(
+                text(
+                    f"INSERT INTO ar_target_handoff_manifests ({', '.join(used)}) "
+                    f"VALUES ({', '.join(':' + col for col in used)})"
+                ),
+                {col: vals[col] for col in used},
+            )
+
+        current = rt_sem.bundle_stage.query_current()
+        row = next(
+            item
+            for item in current["target_graph"]["targets"]
+            if item["target_ref"] == target.target_ref
+        )
+        assert row.get("canonical_status") == "semantic_barrier"
+        expected_sem_counts = {
+            "committed": 0,
+            "semantic_barrier": 1,
+            "technical_blocker": 0,
+            "cancelled": 0,
+            "running": 0,
+            "pending": 0,
+        }
+        assert current["bundle_summary"]["counts"] == expected_sem_counts
+        assert RuntimeStatusReader(rt_sem._database).query()["bundle_summary"]["counts"] == expected_sem_counts
+
+        overview_reader = research_overview.ResearchOverviewReader(
+            rt_sem.owners.research_graph,
+            rt_sem.owners.advancement_engine,
+            rt_sem.owners.research_memory,
+            rt_sem.owners.agent_runtime,
+        )
+        overview = overview_reader.query(launch.quest_ref)
+        cycle_item = next(
+            c for c in overview["cycles"] if c["cycle_ref"] == current["eligibility"]["cycle_ref"]
+        )
+        assert cycle_item["bundle_summary"]["counts"] == expected_sem_counts
+    finally:
+        rt_sem.close()
+

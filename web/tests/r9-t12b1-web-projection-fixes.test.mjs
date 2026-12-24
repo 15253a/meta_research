@@ -284,6 +284,7 @@ test("No fake completion rate, canonical 4+2 bundle counts, and 5 distinct objec
   const { summarizeBundleTargetCounts, researchProductCopy, bundleFactRows, activityStatusCopy } =
     loadDeclarations("../src/main.tsx", [
       "isRunBlocked",
+      "canonicalBundleTargetStatus",
       "summarizeBundleTargetCounts",
       "formatBundleTargetDistributionText",
       "researchProductCopy",
@@ -381,4 +382,221 @@ test("Frontend general-research copy & protocol-jargon gate passes (with negativ
   );
   const violations = scanFrontendCopyGates(loaded);
   assert.deepEqual(violations, [], `Frontend copy/jargon/status violations found: ${violations.join(", ")}`);
+});
+
+test("Review P1 #1: workspace Bundle projection consumes homomorphic bundle_summary and canonical_status even when raw producer status is legacy blocked/running", () => {
+  const { summarizeBundleTargetCounts, researchProductCopy, bundleFactRows } = loadDeclarations(
+    "../src/main.tsx",
+    [
+      "isRunBlocked",
+      "canonicalBundleTargetStatus",
+      "summarizeBundleTargetCounts",
+      "formatBundleTargetDistributionText",
+      "researchProductCopy",
+      "bundleFactRows",
+    ],
+  );
+
+  // Realistic bundle_stage.query_current() payload where legacy `status` is still "running"/"blocked"/"ready"
+  // while homomorphic `canonical_status` and `bundle_summary` carry exact 4+2 states.
+  const realShapeBundle = {
+    eligibility: { status: "eligible", cycle_ref: "cycle_1", formal_plan_ref: "plan_1" },
+    stage_run_request: { request_ref: "req_1", status: "issued" },
+    run: { run_ref: "run_1", status: "running" },
+    disposition: { status: "partial_blocked", report_disposition: null },
+    bundle_summary: {
+      total: 4,
+      counts: {
+        committed: 1,
+        semantic_barrier: 1,
+        technical_blocker: 1,
+        cancelled: 1,
+        running: 0,
+        pending: 0,
+      },
+      report_accepted: false,
+      skipped: false,
+      escalation: null,
+      notes: null,
+    },
+    target_graph: {
+      status: "accepted",
+      graph_ref: "graph_1",
+      frontier: [],
+      targets: [
+        { target_ref: "t_commit", target_key: "k1", status: "committed", canonical_status: "committed", spec_hash: "h1", dependency_refs: [] },
+        { target_ref: "t_sem", target_key: "k2", status: "blocked", canonical_status: "semantic_barrier", spec_hash: "h2", dependency_refs: [] },
+        { target_ref: "t_tech", target_key: "k3", status: "blocked", canonical_status: "technical_blocker", spec_hash: "h3", dependency_refs: [] },
+        { target_ref: "t_cancel", target_key: "k4", status: "running", canonical_status: "cancelled", spec_hash: "h4", dependency_refs: [] },
+      ],
+    },
+    target_commits: [{ target_ref: "t_commit", commit_ref: "c1", target_spec_hash: "h1" }],
+    baseline_pool: [],
+    stage_commit: null,
+  };
+
+  // Both with bundle_summary present AND when falling back to target.canonical_status alone:
+  const expected = {
+    committed: 1,
+    semantic_barrier: 1,
+    technical_blocker: 1,
+    cancelled: 1,
+    running: 0,
+    pending: 0,
+  };
+  assert.deepEqual({ ...summarizeBundleTargetCounts(realShapeBundle) }, expected);
+  assert.deepEqual(
+    { ...summarizeBundleTargetCounts({ ...realShapeBundle, bundle_summary: null }) },
+    expected,
+    "fallback counting must read canonical_status instead of misclassifying legacy blocked/running as pending/running",
+  );
+
+  const product = researchProductCopy({ kind: "Bundle", projection: realShapeBundle });
+  assert.match(product.detail, /已交付 1/);
+  assert.match(product.detail, /科学障碍 1/);
+  assert.match(product.detail, /执行遇阻 1/);
+  assert.match(product.detail, /已取消 1/);
+  assert.doesNotMatch(product.detail, /运行中|待启动/);
+
+  const factRows = bundleFactRows(realShapeBundle, "target-closure");
+  const closureRow = factRows.find((row) => row.slot === "target-closure");
+  assert.ok(closureRow);
+  assert.equal(closureRow.status, "settled");
+});
+
+test("Review P1 #2: WritingRequest pagination blocks cross-revision page splicing in both poll/response orders", () => {
+  const { appendWritingAssetsPage } = loadDeclarations("../src/WritingRequest.tsx", [
+    "appendWritingAssetsPage",
+  ]);
+  assert.equal(
+    typeof appendWritingAssetsPage,
+    "function",
+    "WritingRequest.tsx must export appendWritingAssetsPage enforcing 3-way inventory_revision match",
+  );
+
+  const mkItem = (id) => ({
+    version_ref: `asset_${id}`,
+    content_hash: `hash_${id}`,
+    version_number: 1,
+    display_name: `file-${id}.md`,
+  });
+
+  // Case A: normal same-revision pagination (req=7, cur=7, next=7) appends page 3 cleanly
+  const rev7Pages12 = {
+    revision: 10,
+    inventory_revision: 7,
+    offset: 0,
+    limit: 2,
+    total_count: 6,
+    has_more: true,
+    items: [mkItem("r7_1"), mkItem("r7_2"), mkItem("r7_3"), mkItem("r7_4")],
+  };
+  const rev7Page3 = {
+    revision: 10,
+    inventory_revision: 7,
+    offset: 4,
+    limit: 2,
+    total_count: 6,
+    has_more: false,
+    items: [mkItem("r7_5"), mkItem("r7_6")],
+  };
+  const appended = appendWritingAssetsPage(rev7Pages12, rev7Page3, 7);
+  assert.deepEqual(
+    Array.from(appended.items.map((i) => i.version_ref)),
+    ["asset_r7_1", "asset_r7_2", "asset_r7_3", "asset_r7_4", "asset_r7_5", "asset_r7_6"],
+  );
+  assert.equal(appended.has_more, false);
+  assert.equal(appended.offset, 0);
+
+  // Case B: poll arrived FIRST with rev 8 page 1, THEN page-3 request (started at rev 7) returns rev 8 page 3.
+  // Must NOT splice rev 8 page 3 onto rev 8 page 1 (which would skip page 2 and deadlock offset).
+  const rev8Page1 = {
+    revision: 12,
+    inventory_revision: 8,
+    offset: 0,
+    limit: 2,
+    total_count: 7,
+    has_more: true,
+    items: [mkItem("r8_1"), mkItem("r8_2")],
+  };
+  const rev8Page3 = {
+    revision: 12,
+    inventory_revision: 8,
+    offset: 4,
+    limit: 2,
+    total_count: 7,
+    has_more: true,
+    items: [mkItem("r8_5"), mkItem("r8_6")],
+  };
+  const afterPollFirst = appendWritingAssetsPage(rev8Page1, rev8Page3, 7);
+  assert.deepEqual(
+    Array.from(afterPollFirst.items.map((i) => i.version_ref)),
+    ["asset_r8_1", "asset_r8_2"],
+    "must not append rev-7-offset page 3 onto rev-8 page 1",
+  );
+  assert.equal(afterPollFirst.inventory_revision, 8);
+
+  // Case C: page-3 response arrived FIRST with rev 8, BEFORE poll updated current (still rev 7).
+  // Must NOT splice rev-8 page 3 into rev-7 pages 1-2 or overwrite inventory_revision to 8.
+  const afterPageFirst = appendWritingAssetsPage(rev7Pages12, rev8Page3, 7);
+  assert.deepEqual(
+    Array.from(afterPageFirst.items.map((i) => i.version_ref)),
+    ["asset_r7_1", "asset_r7_2", "asset_r7_3", "asset_r7_4"],
+    "must not splice rev-8 page 3 into rev-7 pages 1-2",
+  );
+  assert.equal(afterPageFirst.inventory_revision, 7, "must not stamp rev 8 onto mixed rev-7 list");
+
+  // Case D: stale rev-7 page-3 response arriving after poll moved current to rev 8.
+  const afterStaleOld = appendWritingAssetsPage(rev8Page1, rev7Page3, 7);
+  assert.deepEqual(Array.from(afterStaleOld.items.map((i) => i.version_ref)), ["asset_r8_1", "asset_r8_2"]);
+});
+
+test("Review P1 #3: ExperimentLogs translates all underlying Harness execution statuses and never leaks raw enums", () => {
+  const { targetStatus } = loadDeclarations("../src/ExperimentLogs.tsx", [
+    "EXECUTION_STATUS_LABELS",
+    "TARGET_STATUS_LABELS",
+    "targetStatus",
+  ]);
+  assert.equal(typeof targetStatus, "function");
+
+  const baseTarget = {
+    target_ref: "t1",
+    target_key: "k1",
+    spec_hash: "h1",
+    dependency_refs: [],
+    status: "running",
+    canonical_status: "running",
+  };
+
+  // All 7 valid ar_harness_runs.status values must translate to natural Chinese (never raw English)
+  for (const [raw, expected] of [
+    ["admitting", "准备启动"],
+    ["admitted", "待启动"],
+    ["running", "运行中"],
+    ["suspended", "已暂停"],
+    ["executed", "已结束"],
+    ["failed", "执行失败"],
+    ["revoked", "已替换"],
+  ]) {
+    assert.equal(targetStatus(baseTarget, raw), expected, `executionStatus=${raw} must translate cleanly`);
+  }
+
+  // Unknown executionStatus must fall back neutrally, never echoing raw enum
+  const unknownExec = targetStatus(baseTarget, "unexpected_raw_enum");
+  assert.equal(unknownExec, "状态待确认");
+  assert.doesNotMatch(unknownExec, /unexpected_raw_enum/);
+
+  // Without executionStatus, Target research status reads canonical_status first and falls back neutrally
+  assert.equal(
+    targetStatus({ ...baseTarget, status: "blocked", canonical_status: "semantic_barrier", blocker: { code: "target_semantic_change_required" } }),
+    "遇到科学障碍",
+  );
+  assert.equal(
+    targetStatus({ ...baseTarget, status: "running", canonical_status: "cancelled" }),
+    "已取消",
+  );
+  assert.equal(
+    targetStatus({ ...baseTarget, status: "unknown_protocol_enum", canonical_status: undefined }),
+    "状态待确认",
+  );
 });

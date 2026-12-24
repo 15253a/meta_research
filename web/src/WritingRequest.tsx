@@ -62,6 +62,31 @@ export function mergeWritingAssetsInventory(
   };
 }
 
+/**
+ * Append a paginated page response ONLY when request revision, current state revision,
+ * and response revision all match — preventing cross-revision page splicing or offset deadlocks
+ * regardless of whether parent polling or the page request resolves first.
+ */
+export function appendWritingAssetsPage(
+  current: ResearchAssetsView,
+  next: ResearchAssetsView,
+  requestInventoryRevision: ResearchAssetsView["inventory_revision"],
+): ResearchAssetsView {
+  if (
+    current.inventory_revision !== requestInventoryRevision
+    || next.inventory_revision !== requestInventoryRevision
+  ) {
+    return current;
+  }
+  const items = new Map<string, ResearchAssetItem>(
+    current.items.map((item) => [item.version_ref, item]),
+  );
+  for (const item of next.items) {
+    items.set(item.version_ref, item);
+  }
+  return { ...next, offset: current.offset, items: [...items.values()] };
+}
+
 export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, onSent }: {
   assets: ResearchAssetsView;
   scopeRef: string | null;
@@ -76,6 +101,8 @@ export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, o
   // Kept outside the resumable draft: closing this dialog discards an unsubmitted key.
   const [apiKey, setApiKey] = useState("");
   const [inventory, setInventory] = useState(assets);
+  const inventoryRef = useRef(inventory);
+  inventoryRef.current = inventory;
   const [materialRef, setMaterialRef] = useState("");
   const [materialRole, setMaterialRole] = useState<CompanionWritingMaterial["role"]>("source");
   const [loading, setLoading] = useState(false);
@@ -155,14 +182,15 @@ export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, o
     try {
       const next = await fetchResearchAssets(undefined, nextOffset, inventory.limit);
       if (token !== moreTokenRef.current) return;
-      setInventory((current) => {
-        if (current.inventory_revision !== requestInventoryRevision && next.inventory_revision !== current.inventory_revision) {
-          return current;
+      if (next.inventory_revision !== requestInventoryRevision) {
+        if (inventoryRef.current.inventory_revision === requestInventoryRevision) {
+          const fresh = await fetchResearchAssets(undefined, 0, inventory.limit);
+          if (token !== moreTokenRef.current) return;
+          setInventory((current) => mergeWritingAssetsInventory(current, fresh, false));
         }
-        const items = new Map<string, ResearchAssetItem>(current.items.map(item => [item.version_ref, item]));
-        next.items.forEach(item => items.set(item.version_ref, item));
-        return { ...next, offset: current.offset, items: [...items.values()] };
-      });
+        return;
+      }
+      setInventory((current) => appendWritingAssetsPage(current, next, requestInventoryRevision));
     } catch (caught) {
       if (token === moreTokenRef.current) setError(errorText(caught));
     } finally {

@@ -836,6 +836,12 @@ function researchWorkCopy(stage: CurrentStageSurface | null): {
   };
 }
 
+function canonicalBundleTargetStatus(
+  target: Pick<BundleTargetProjection, "status" | "canonical_status">,
+): string {
+  return (target.canonical_status ?? target.status ?? "").toLowerCase();
+}
+
 function summarizeBundleTargetCounts(bundleStage: BundleStageProjection): {
   committed: number;
   semantic_barrier: number;
@@ -844,6 +850,25 @@ function summarizeBundleTargetCounts(bundleStage: BundleStageProjection): {
   running: number;
   pending: number;
 } {
+  const authoritative = bundleStage.bundle_summary?.counts;
+  if (
+    authoritative
+    && typeof authoritative.committed === "number"
+    && typeof authoritative.semantic_barrier === "number"
+    && typeof authoritative.technical_blocker === "number"
+    && typeof authoritative.cancelled === "number"
+    && typeof authoritative.running === "number"
+    && typeof authoritative.pending === "number"
+  ) {
+    return {
+      committed: authoritative.committed,
+      semantic_barrier: authoritative.semantic_barrier,
+      technical_blocker: authoritative.technical_blocker,
+      cancelled: authoritative.cancelled,
+      running: authoritative.running,
+      pending: authoritative.pending,
+    };
+  }
   const counts = {
     committed: 0,
     semantic_barrier: 0,
@@ -854,7 +879,7 @@ function summarizeBundleTargetCounts(bundleStage: BundleStageProjection): {
   };
   const committedRefs = new Set(bundleStage.target_commits.map((item) => item.target_ref));
   for (const target of bundleStage.target_graph.targets) {
-    const raw = (target.status || "").toLowerCase();
+    const raw = canonicalBundleTargetStatus(target);
     if (committedRefs.has(target.target_ref) || raw === "committed") {
       counts.committed += 1;
     } else if (raw === "semantic_barrier") {
@@ -1177,7 +1202,7 @@ function targetActivity(
     source: "bundle_target",
     label: target.target_key,
     lane: "target",
-    status: target.status,
+    status: target.canonical_status ?? target.status,
     updatedAt: null,
   };
 }
@@ -2671,7 +2696,13 @@ function bundleFactRows(
           : "尚未派发工作任务",
       status: skipped
         ? "not_attempted"
-        : bundleStage.disposition.status,
+        : allSettled
+          ? "settled"
+          : counts.running > 0
+            ? "running"
+            : targetCount > 0
+              ? "in_progress"
+              : "not_attempted",
     },
     {
       slot: "stage-commit",
@@ -2809,16 +2840,17 @@ function BundleTargetCard({
   onOpenTerminal: () => void;
 }) {
   const facts = targetResearchFacts(target, targetCommit, humanRequests);
+  const effectiveStatus = canonicalBundleTargetStatus(target);
 
   return (
     <article
       className="lumen-bundle-target"
-      data-target-status={target.status}
+      data-target-status={effectiveStatus}
       data-target-ref={target.target_ref}
     >
       <div className="lumen-bundle-target-summary">
         <span className="lumen-bundle-target-mark" aria-hidden="true">
-          {target.status === "committed" ? "✓" : target.status === "ready" ? "→" : "·"}
+          {effectiveStatus === "committed" ? "✓" : target.status === "ready" ? "→" : "·"}
         </span>
         <p>
           <b>{target.target_key}</b>
@@ -3016,7 +3048,7 @@ function TargetTerminalDialog({
     "semantic_barrier",
     "technical_blocker",
     "cancelled",
-  ].includes(target.status.toLowerCase());
+  ].includes(canonicalBundleTargetStatus(target));
   useEffect(() => {
     if (
       paused

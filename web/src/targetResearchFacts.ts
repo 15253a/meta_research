@@ -234,10 +234,11 @@ export function mergeOverviewTimelineTargets(params: {
       || `工作项 ${index + 1}`;
     const liveCommit = liveTarget && commitList.find(item => item.target_ref === targetRef && item.target_spec_hash === liveTarget.spec_hash
       && (!liveTarget.target_run_ref || item.target_run_ref === liveTarget.target_run_ref));
-    const isCommitted = Boolean(liveCommit || ov?.status === "committed" || ov?.commit_ref);
-    const isSemanticBarrier = !isCommitted && ov?.status === "semantic_barrier";
-    const isTechnicalBlocker = !isCommitted && ov?.status === "technical_blocker";
-    const isCancelled = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && ov?.status === "cancelled";
+    const liveCanonical = (liveTarget?.canonical_status ?? liveTarget?.status ?? "").toLowerCase();
+    const isCommitted = Boolean(liveCommit || ov?.status === "committed" || ov?.commit_ref || liveCanonical === "committed");
+    const isSemanticBarrier = !isCommitted && (ov?.status === "semantic_barrier" || liveCanonical === "semantic_barrier");
+    const isTechnicalBlocker = !isCommitted && (ov?.status === "technical_blocker" || liveCanonical === "technical_blocker");
+    const isCancelled = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && (ov?.status === "cancelled" || liveCanonical === "cancelled");
     const isBlocked = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && !isCancelled && Boolean(
       liveTarget?.blocker
       || ov?.blocker
@@ -255,7 +256,7 @@ export function mergeOverviewTimelineTargets(params: {
       : ov?.status === "running" ? "执行中"
       : ov?.status === "completed" ? "已结束"
       : !liveTarget && !ov ? (hasSettledSummary ? "已形成记录" : "状态待确认")
-      : liveTarget?.status === "running" ? "等待执行记录"
+      : liveCanonical === "running" ? "等待执行记录"
       : "等待启动";
     const metricsRows = extractExactMetricRows(ov?.metrics_rows);
     return {
@@ -318,10 +319,11 @@ export function targetResearchFacts(target: BundleTargetProjection, candidate?: 
     && runtimeStatus.health.checks.some(check => ["target_run_worker", "target_root_lifecycle"].includes(check.name) && check.status === "unavailable");
   const retrySummary = runtimeFailure && retry?.target_ref === target.target_ref && retry.run_ref === target.target_run_ref ? retry.summary : null;
   const execution = exactTargetExecution(target);
-  const technicalFailure = !commit && execution?.status === "failed" || Boolean(runtimeFailure) || !commit && (target.status === "technical_blocker" || Boolean(blockerCode && !coordination && !blockerCode.startsWith("target_high_risk_authorization")));
+  const canonicalStatus = (target.canonical_status ?? target.status).toLowerCase();
+  const technicalFailure = !commit && execution?.status === "failed" || Boolean(runtimeFailure) || !commit && (canonicalStatus === "technical_blocker" || Boolean(blockerCode && !coordination && !blockerCode.startsWith("target_high_risk_authorization")));
   const result = commit ? null : "研究结果尚未接纳";
   const acceptance = "研究记录已接纳";
-  const summary = runtimePaused ? "研究已暂停，保留 Target 记录" : retrySummary || (runtimeFailure ? "Target 推进受阻" : openRequests.length ? "有待人类答复的求助" : technicalFailure ? "技术执行受阻" : coordination ? "等待研究调整" : commit ? acceptance : (execution?.status === "running" && executionConfirmed !== false || target.current_execution === undefined && executionConfirmed === true) ? "Target 正在开展工作" : execution?.status === "stopped" ? "Target 执行已停止，研究结果尚未接纳" : execution?.status === "completed" ? "Target 执行已结束，研究结果尚未接纳" : target.status === "running" ? "Target 执行状态待确认" : "等待研究工作接续");
+  const summary = runtimePaused ? "研究已暂停，保留 Target 记录" : retrySummary || (runtimeFailure ? "Target 推进受阻" : openRequests.length ? "有待人类答复的求助" : technicalFailure ? "技术执行受阻" : coordination ? "等待研究调整" : commit ? acceptance : (execution?.status === "running" && executionConfirmed !== false || target.current_execution === undefined && executionConfirmed === true) ? "Target 正在开展工作" : execution?.status === "stopped" ? "Target 执行已停止，研究结果尚未接纳" : execution?.status === "completed" ? "Target 执行已结束，研究结果尚未接纳" : canonicalStatus === "cancelled" ? "Target 已取消" : canonicalStatus === "running" ? "Target 执行状态待确认" : "等待研究工作接续");
   const resultAsset = sourceIdentity(measurement.result_asset);
   const artifactRefs = [...new Set([...refs(measurement.checkpoint_refs), ...records(manifest.entries).map(item => ref(record(item.binding).version_ref)).filter((item): item is string => Boolean(item)), ...refs([resultAsset.version_ref])])];
   const readableAssets = [...new Map([

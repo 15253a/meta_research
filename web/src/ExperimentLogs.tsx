@@ -32,12 +32,50 @@ function friendlyError(code: string) {
   if (code === "experiment_log_not_found") return "这个日志文件暂时不可读，正在重新查找。";
   return "暂时无法读取日志，保留最后一次读取的内容，稍后自动重试。";
 }
-function targetStatus(target: BundleTargetProjection, executionStatus?: string) {
-  if (!executionStatus && target.blocker) return "等待处理";
-  return ({ admitted: "待启动", pending: "待启动", running: "运行中", in_progress: "运行中", committed: "结果已接纳",
-    semantic_barrier: "遇到科学障碍", technical_blocker: "执行遇阻",
-    cancelled: "已取消", queued: "待启动", ready: "待启动", succeeded: "已结束",
-    completed: "已结束", executed: "已结束", awaiting_acceptance: "已结束，等待接纳", accepting: "等待接纳" } as Record<string, string>)[executionStatus ?? target.status] ?? executionStatus ?? target.status;
+const EXECUTION_STATUS_LABELS: Record<string, string> = {
+  admitting: "准备启动",
+  admitted: "待启动",
+  running: "运行中",
+  suspended: "已暂停",
+  executed: "已结束",
+  failed: "执行失败",
+  revoked: "已替换",
+};
+
+const TARGET_STATUS_LABELS: Record<string, string> = {
+  admitted: "待启动",
+  pending: "待启动",
+  queued: "待启动",
+  ready: "待启动",
+  running: "运行中",
+  in_progress: "运行中",
+  committed: "结果已接纳",
+  semantic_barrier: "遇到科学障碍",
+  technical_blocker: "执行遇阻",
+  cancelled: "已取消",
+  succeeded: "已结束",
+  completed: "已结束",
+  executed: "已结束",
+  awaiting_acceptance: "已结束，等待接纳",
+  accepting: "等待接纳",
+};
+
+export function targetStatus(target: BundleTargetProjection, executionStatus?: string): string {
+  if (executionStatus) {
+    return EXECUTION_STATUS_LABELS[executionStatus.toLowerCase()] ?? "状态待确认";
+  }
+  const canonical = (target.canonical_status ?? target.status ?? "").toLowerCase();
+  if (
+    canonical === "committed"
+    || canonical === "semantic_barrier"
+    || canonical === "technical_blocker"
+    || canonical === "cancelled"
+    || canonical === "running"
+  ) {
+    return TARGET_STATUS_LABELS[canonical];
+  }
+  if (target.blocker) return "等待处理";
+  return TARGET_STATUS_LABELS[canonical] ?? "状态待确认";
 }
 
 async function readJson<T>(url: string, signal: AbortSignal): Promise<T> {

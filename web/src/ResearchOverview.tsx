@@ -383,7 +383,7 @@ export function ResearchBrief({ snapshot, overview, error, rootConversations, on
   const failed = !rootConversations?.error && !rootConversations?.context.stale && !rootConversations?.data?.limited && exactCycle
     && rootConversations?.sessions.some(session => session.cycle_ref === foreground?.cycle_ref
       && session.question_ref === foreground?.question_ref && session.is_current !== false && spectrumStage(session.stage) === stage && session.status === "failed"
-      && (session.kind === "target" ? snapshot.bundle_stage?.target_graph.targets.some(target => target.target_ref === session.target_ref && target.target_run_ref === session.run_ref && target.status === "technical_blocker")
+      && (session.kind === "target" ? snapshot.bundle_stage?.target_graph.targets.some(target => target.target_ref === session.target_ref && target.target_run_ref === session.run_ref && (target.canonical_status ?? target.status) === "technical_blocker")
         : session.kind === "stage" && projection?.run?.run_ref === session.run_ref));
   const authBlock = findAuthoritativeBlocksForStage(
     rootConversations?.context.authoritativeBlocks ?? snapshot.authoritative_blocks,
@@ -476,7 +476,7 @@ function currentStageStatus(stage: OverviewStage, snapshot: PublicSnapshot, mode
     && (session.kind === "stage" || stage === "bundle" && session.kind === "target")
     && exactCycle && session.is_executing && spectrumStage(session.stage) === stage
     && (session.kind === "target" ? snapshot.bundle_stage?.target_graph.targets.some(target => target.target_ref === session.target_ref
-      && target.target_run_ref === session.run_ref && target.status === "running") : projection?.run?.run_ref === session.run_ref));
+      && target.target_run_ref === session.run_ref && (target.canonical_status ?? target.status) === "running") : projection?.run?.run_ref === session.run_ref));
   const runtime = cycleRuntime(snapshot);
   const controlAllowsExecution = foreground?.status === "active" && foreground.grant_status === "active";
   if (active && controlAllowsExecution && !runtime.executionPrevented && (stage === "bundle" || runtime.running)) return { state: "running", label: "执行中" };

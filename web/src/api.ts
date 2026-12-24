@@ -1262,6 +1262,7 @@ export type BundleTargetProjection = {
   dependency_refs: string[];
   target_run_ref?: string | null;
   status: string;
+  canonical_status?: string;
   receipt?: IdeaReceipt | null;
   blocker?: null | { code?: string; [key: string]: unknown };
   [key: string]: unknown;
@@ -1487,6 +1488,7 @@ export type BundleStageProjection = {
     [key: string]: unknown;
   };
   target_commits: BundleTargetCommitProjection[];
+  bundle_summary?: BundleSummaryView | null;
   baseline_pool: Array<{
     target_commit_ref: string;
     target_ref: string;
