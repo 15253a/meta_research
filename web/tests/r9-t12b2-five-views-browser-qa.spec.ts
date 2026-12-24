@@ -302,6 +302,31 @@ test("View 1 & 4a: StatusHome Overview shows running elapsed, 4+2 chips, neutral
   await expect(btn1).toBeEnabled();
   await expect(btn2).toBeEnabled();
 
+  // P1-08: Hover primary authoritative-block button and assert computed WCAG AA contrast >= 4.5:1
+  await btn1.hover();
+  const hoverContrast = await btn1.evaluate((el) => {
+    const parseRgb = (str: string): [number, number, number] => {
+      const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+    };
+    const lum = (rgb: [number, number, number]) => {
+      const [r, g, b] = rgb.map((v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const cs = getComputedStyle(el);
+    const l1 = lum(parseRgb(cs.color));
+    const l2 = lum(parseRgb(cs.backgroundColor));
+    return {
+      color: cs.color,
+      bg: cs.backgroundColor,
+      ratio: (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05),
+    };
+  });
+  expect(hoverContrast.ratio, `Primary authoritative-block hover contrast (${hoverContrast.color} on ${hoverContrast.bg}) must be >= 4.5`).toBeGreaterThanOrEqual(4.5);
+
   await runA11yAndLayoutAudit(page, "StatusHome-Running-1440");
   await maybeShot(page, "01-overview-running-blocks-1440.png", true);
 
@@ -316,8 +341,33 @@ test("View 1 & 4a: StatusHome Overview shows running elapsed, 4+2 chips, neutral
   releaseUnlock();
   await expect(blockList).toHaveCount(0);
 
-  // Mobile responsive check (zero horizontal overflow)
+  // P1-07: Mobile 390x844 first-screen priority & zero overlap with language switcher
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const titleBox = await page.locator("#current-task-title").boundingBox();
+  const elapsedBox = await page.getByTestId("current-task-elapsed").boundingBox();
+  const distBox = await page.getByTestId("status-home-bundle-distribution").boundingBox();
+  expect(titleBox && titleBox.y + titleBox.height, "Mobile 390px current task heading must fit above the 844px fold").toBeLessThanOrEqual(844);
+  expect(elapsedBox && elapsedBox.y + elapsedBox.height, "Mobile 390px elapsed duration must fit above the 844px fold").toBeLessThanOrEqual(844);
+  expect(distBox && distBox.y + distBox.height, "Mobile 390px 4+2 distribution chips must fit above the 844px fold").toBeLessThanOrEqual(844);
+
+  const langBox = await page.locator(".status-home .output-language-control").boundingBox();
+  const stageBoxes = await page.locator(".spectrum-stage").evaluateAll((nodes) =>
+    nodes.map((n) => {
+      const r = n.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    }),
+  );
+  expect(langBox, "StatusHome must expose in-flow OutputLanguageControl").not.toBeNull();
+  for (const sb of stageBoxes) {
+    const overlaps =
+      langBox!.x < sb.right &&
+      langBox!.x + langBox!.width > sb.left &&
+      langBox!.y < sb.bottom &&
+      langBox!.y + langBox!.height > sb.top;
+    expect(overlaps, "OutputLanguageControl must never overlap any spectrum stage card").toBe(false);
+  }
+
   await runA11yAndLayoutAudit(page, "StatusHome-Running-390");
   await maybeShot(page, "01b-overview-running-390.png", true);
 
@@ -336,8 +386,8 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
   const nowIso = new Date().toISOString();
   const makeCompletion = (ended: boolean) => ({
     context_ref: "qctx_qa_001",
-    status: ended ? "ended" : "awaiting_human",
-    quest: { quest_ref: "q_qa_1", status: ended ? "completed" : "active" },
+    status: ended ? "ended" : "awaiting_human_confirmation",
+    quest: { quest_ref: "q_qa_1", status: ended ? "ended" : "active" },
     candidate_completion_ref: "cand_qa_001",
     candidate_completion: {
       title: "跨队列特征校准与可复现验证研究已完成全部核心里程碑",
@@ -402,13 +452,16 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
           cycle_ref: "c_qa_3",
           status: isEnded ? "completed" : "active",
         },
-        pending_quest_completion: {
-          quest_ref: "q_qa_1",
-          source_outcome_ref: "out_qa_3",
-          candidate_completion_ref: "cand_qa_001",
-          context_ref: "qctx_qa_001",
-          decision: isEnded ? "confirmed" : null,
-        },
+        // Real backend runtime_status.py clears pending_quest_completion to null once ended!
+        pending_quest_completion: isEnded
+          ? null
+          : {
+              quest_ref: "q_qa_1",
+              source_outcome_ref: "out_qa_3",
+              candidate_completion_ref: "cand_qa_001",
+              context_ref: "qctx_qa_001",
+              decision: null,
+            },
         health: { status: "ready", checks: [{ name: "database", status: "ready" }] },
       });
     }
@@ -457,6 +510,14 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
   releaseDecision();
   await expect(card).toHaveAttribute("data-card-state", "completed");
   await expect(card).toContainText("已确认结题");
+
+  // P1-03: Reload after completion when status.pending_quest_completion === null -> archived deliverables card MUST remain!
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const reloadedCard = page.getByTestId("delivery-confirmation-card");
+  await expect(reloadedCard).toBeVisible();
+  await expect(reloadedCard).toHaveAttribute("data-card-state", "completed");
+  await expect(reloadedCard).toContainText("已确认结题");
+  await expect(reloadedCard).toContainText("最终综合研究报告.md");
 
   const completedBadgeBg = await page
     .locator('[data-testid="runtime-status"] .status-state')
@@ -516,8 +577,8 @@ test("View 2: Timeline displays 4+2 badges, non-red semantic_barrier, neutral es
           ],
         },
         bundle_summary: {
-          total: 4,
-          counts: { committed: 1, semantic_barrier: 1, technical_blocker: 1, cancelled: 1, running: 0, pending: 0 },
+          total: 5,
+          counts: { committed: 1, semantic_barrier: 1, technical_blocker: 1, cancelled: 1, running: 0, pending: 1 },
           report_accepted: true,
           skipped: false,
           escalation: {
@@ -557,6 +618,16 @@ test("View 2: Timeline displays 4+2 badges, non-red semantic_barrier, neutral es
                 verdict: "优于基线",
                 evaluation_status: "measurement_accepted",
               },
+              {
+                run_key: "r2",
+                method_label: "Baseline-ZScore",
+                metrics: [
+                  { key: "Macro-F1", value_text: "0.7810" },
+                  { key: "ECE", value_text: "0.0490" },
+                ],
+                verdict: "基准对照",
+                evaluation_status: "measurement_accepted",
+              },
             ],
             metrics_rows_total: 6,
             metrics_rows_truncated: true,
@@ -581,6 +652,12 @@ test("View 2: Timeline displays 4+2 badges, non-red semantic_barrier, neutral es
             status: "cancelled",
             blocker: { code: "target_cancelled", summary_zh: "主路线已显著收敛，本备选按计划取消" },
           },
+          {
+            target_ref: "t_qa_auth_wait",
+            target_key: "全队列 4 卡高风险消融",
+            status: "pending",
+            blocker: { code: "target_high_risk_authorization_required", summary_zh: "等待人类批准高风险单次执行授权" },
+          },
         ],
       },
     ],
@@ -598,14 +675,17 @@ test("View 2: Timeline displays 4+2 badges, non-red semantic_barrier, neutral es
     if (url.pathname === "/api/v1/events" || url.pathname.includes("projection/stream")) {
       return route.fulfill({ contentType: "text/event-stream", body: ": qa\n\n" });
     }
-    if (url.pathname === "/api/v1/research-library/quests" || url.pathname === "/api/v1/quests") {
+    if (url.pathname === "/api/v1/research-timeline/quests" || url.pathname === "/api/v1/research-library/quests" || url.pathname === "/api/v1/quests") {
       return json({
+        schema_ref: "meta-research/timeline-quests/v1",
+        status: "ready",
         items: [{ quest_ref: questRef, goal: snapshot.research_space.current_quest.goal }],
         next_offset: null,
       });
     }
-    if (url.pathname === "/api/v1/research-library/questions") {
+    if (url.pathname === "/api/v1/research-timeline/questions" || url.pathname === "/api/v1/research-library/questions") {
       return json({
+        status: "ready",
         items: [{ question_ref: questionRef, name: "跨队列特征归一化稳健性验证", status: "active", summary_source: "reasoning" }],
         next_offset: null,
       });
@@ -674,10 +754,16 @@ test("View 2: Timeline displays 4+2 badges, non-red semantic_barrier, neutral es
   await expect(timeline.getByTestId("bundle-escalation-notice")).toContainText("范围调整");
   await expect(timeline.getByTestId("bundle-escalation-notice")).toHaveAttribute("data-tone", "neutral");
 
-  // Exact trailing zeros visible inline without clicking
+  // Exact trailing zeros visible inline without clicking + P2-01 honest run-record count
   await expect(timeline).toContainText("0.8500");
   await expect(timeline).toContainText("0.0210");
-  await expect(timeline).toContainText("共 6 组精确指标");
+  await expect(timeline).toContainText("共 6 条运行记录，已载入 2 条，当前展示 2 条");
+
+  // P1-02: Pending target awaiting high-risk authorization MUST stay pending & neutral (NOT red technical_blocker)
+  const authWaitTarget = timeline.locator('[data-target-ref="t_qa_auth_wait"]');
+  await expect(authWaitTarget).toHaveAttribute("data-status", "pending");
+  await expect(authWaitTarget.locator(".timeline-target-blocker")).toHaveCount(0);
+  await expect(authWaitTarget).toContainText("等待人类批准高风险单次执行授权");
 
   // Semantic barrier rendered neutrally (NOT red .timeline-target-blocker)
   const semTarget = timeline.locator('[data-target-ref="t_qa_sem"]');
@@ -699,13 +785,16 @@ test("View 2: Timeline displays 4+2 badges, non-red semantic_barrier, neutral es
   await runA11yAndLayoutAudit(page, "Workspace-Timeline-1440");
   await maybeShot(page, "02-workspace-timeline-1440.png", false);
 
-  // Scroll the main pane and timeline scroll container directly onto the Bundle 4+2 targets & exact metrics table
+  // Scroll timeline directly onto Bundle skeleton + escalation + exact metrics table
   await timeline.scrollIntoViewIfNeeded();
   await timeline.getByTestId("timeline-bundle-skeleton").scrollIntoViewIfNeeded();
   await page.waitForTimeout(150);
   await maybeShot(page, "02b-workspace-timeline-targets-1440.png", false);
 
-  await timeline.locator('[data-target-ref="t_qa_tech"]').scrollIntoViewIfNeeded();
+  // Scroll the timeline scroll container so t_qa_commit exact metrics table sits at the top of the pane
+  await timeline.locator('[data-target-ref="t_qa_commit"]').evaluate((el) => {
+    el.scrollIntoView({ block: "start", behavior: "instant" });
+  });
   await page.waitForTimeout(150);
   await maybeShot(page, "02c-workspace-timeline-metrics-1440.png", false);
 
@@ -897,18 +986,21 @@ test("View 3: ResearchLibrary shows Route-B counts, summary_source, directory br
   await expect(dialog.locator(".library-dir-row", { hasText: "src/" })).toContainText("1.50 MB");
   await expect(dialog.locator(".library-dir-row", { hasText: "README.md" })).toContainText("1.4 KB");
 
-  // Drill into src/ -> verify breadcrumb & return to parent
+  // Drill into src/ -> verify breadcrumb, right-pane heading focus (P2-02), and return to parent
   await dialog.getByRole("button", { name: "src/", exact: true }).click();
   const crumb = dialog.getByTestId("library-dir-breadcrumb");
   await expect(crumb).toBeVisible();
   await expect(crumb).toContainText("返回上一级目录");
   await expect(dialog.locator(".library-dir-row", { hasText: "src/preprocess.py" })).toContainText("4.0 KB");
+  await expect(dialog.locator(".library-original h4")).toBeFocused();
 
   await runA11yAndLayoutAudit(page, "ResearchLibrary-Subdir-1440");
   await maybeShot(page, "03-research-library-directory-1440.png", false);
 
-  // Trigger a parent snapshot revision bump while right-pane subdirectory is open:
-  // ResearchLibrary must soft-reload left list WITHOUT destroying the open right-pane directory!
+  // Trigger a parent snapshot revision bump while focus is on the search box:
+  // ResearchLibrary must soft-reload left list WITHOUT destroying right-pane directory OR stealing focus!
+  const searchInput = dialog.locator(".library-search input");
+  await searchInput.focus();
   snapshotRevision += 1;
   await page.evaluate(() => {
     window.dispatchEvent(new Event("online"));
@@ -917,11 +1009,13 @@ test("View 3: ResearchLibrary shows Route-B counts, summary_source, directory br
   await expect(dialog).toContainText("多中心临床队列数据集（已同步更新）");
   await expect(crumb).toBeVisible();
   await expect(dialog.locator(".library-dir-item-btn", { hasText: "src/preprocess.py" })).toBeVisible();
+  await expect(searchInput).toBeFocused();
 
-  // Navigate back up one level using breadcrumb button
+  // Navigate back up one level using breadcrumb button -> focus moves cleanly to directory heading
   await crumb.getByRole("button", { name: /返回上一级目录/ }).click();
   await expect(dialog.locator(".library-dir-item-btn", { hasText: "README.md" })).toBeVisible();
   await expect(dialog.getByTestId("library-dir-breadcrumb")).toHaveCount(0);
+  await expect(dialog.locator(".library-original h4")).toBeFocused();
 
   // Press Escape -> modal closes cleanly
   await page.keyboard.press("Escape");
@@ -933,19 +1027,36 @@ test("View 4b: High-Risk Authorization renders pure natural language, folds raw 
   const errors = attachErrorGuards(page);
   const snapshot = JSON.parse(await readFile(new URL("./snapshot-before.json", import.meta.url), "utf8"));
   const original = snapshot.human_collaboration.human_requests.items[0];
+  // P1-01: Real backend execute_high_risk_target contract (bundle_contract.py:139 + semantic_owner_gateway.py:1815)
   const highRiskReq = {
     ...original,
     request_ref: "hr_high_risk_qa_1",
     kind: "capability_authorization",
-    obligation: "需在独立算力节点执行大规模全队列消融（预计占用 4 张 GPU 约 45 分钟），请确认是否批准本次单次执行。",
+    obligation: "请决定是否批准本次高风险单次研究任务执行授权。",
     required_authorization: {
-      capability: "high_risk_target_execution",
+      capability: "execute_high_risk_target",
       scope: {
-        target_key: "full_cohort_ablation_4gpu",
-        destination: "a100-node-01:/scratch/work_01",
-        duration: "单次运行（不超过 60 分钟）",
-        exclusions: ["禁止修改原始挂载数据集", "禁止向外部网络上传中间权重"],
-        summary: "仅运行当前工作项的 4 卡消融脚本并写回独立受控产物目录。",
+        authorization_mode: "single_target",
+        quest_ref: snapshot.research_control.foreground.quest_ref,
+        stage_request_ref: "sr_bundle_qa_1",
+        graph_ref: "graph_qa_1",
+        target_ref: "t_qa_auth_wait",
+        target_spec_hash: "b".repeat(64),
+      },
+    },
+    target_assertion: {
+      schema_ref: "meta-research/root-agent-human-request-target/v1",
+      condition: {
+        schema_ref: "meta-research/target-execution-assertion/v1",
+        target_ref: "t_qa_auth_wait",
+        risk_class: "high",
+      },
+      help_context: {
+        background:
+          "当前工作来自已接受的研究计划。\n实验目的：在独立算力节点执行全队列 4 卡消融验证并输出可复现指标。\n约束：仅写入受控产物目录，不改动原始挂载数据集。",
+        problem: "当前精确工作被标记为高风险（4 卡长时间算力占用），执行前需要单次授权。",
+        requested_delivery: "请决定为当前精确工作授予或拒绝单次执行授权。",
+        impact: "授权并通过精确绑定检查后可恢复当前工作；其他独立普通工作继续推进。",
       },
     },
     responses: [],
@@ -981,12 +1092,14 @@ test("View 4b: High-Risk Authorization renders pure natural language, folds raw 
 
   const outer = page.getByRole("dialog", { name: "需要你处理的事项", exact: true });
   await expect(outer).toBeVisible();
+  await expect(outer).toContainText("高风险单次授权");
   await expect(outer).toContainText("高风险单次研究任务执行");
-  await expect(outer).toContainText("full_cohort_ablation_4gpu");
+  await expect(outer).toContainText("全队列 4 卡消融验证");
   await expect(outer).toContainText("同意后：");
   await expect(outer).toContainText("拒绝后：");
-  // Raw JSON stays folded inside collapsed <details>
+  // Raw JSON & 64-hex target_spec_hash stay folded inside collapsed <details>
   await expect(outer.locator(".hc-auth-summary-card details.tech-details-fold")).not.toHaveAttribute("open", "");
+  await expect(outer.locator(".hc-auth-summary-card details.tech-details-fold pre")).toBeHidden();
 
   await runA11yAndLayoutAudit(page, "HumanCollab-HighRisk-Card-1440");
   await maybeShot(page, "04a-human-collab-high-risk-1440.png", false);
@@ -996,8 +1109,9 @@ test("View 4b: High-Risk Authorization renders pure natural language, folds raw 
   await acceptBtn.click();
   const review = page.getByRole("dialog", { name: "审阅正式回应", exact: true });
   await expect(review).toBeVisible();
+  await expect(review).toContainText("高风险单次授权");
   await expect(review).toContainText("高风险单次研究任务执行");
-  await expect(review).toContainText("full_cohort_ablation_4gpu");
+  await expect(review).toContainText("全队列 4 卡消融验证");
   await expect(review.locator("details.tech-details-fold")).not.toHaveAttribute("open", "");
   // Raw JSON <pre> inside collapsed details must NOT be visible before expanding
   await expect(review.locator("details.tech-details-fold pre")).toBeHidden();

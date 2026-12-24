@@ -20,6 +20,8 @@
 .status-state[data-state=stale],.status-state[data-state=failed],.status-state[data-state=waiting] { color:var(--status-blocker-fg); background:var(--status-blocker-bg); border-color:var(--status-blocker-border); }
 .status-home button { border:1px solid var(--line, #dde3ee); border-radius:9px; padding:8px 14px; background:var(--paper); color:var(--ink-secondary); cursor:pointer; transition:background var(--transition-fast), border-color var(--transition-fast), transform var(--transition-fast); }
 .status-home button:hover:not(:disabled) { background:var(--surface-hover); border-color:#c6d0e2; }
+.status-home .authoritative-block-actions button:hover:not(:disabled) { background:#f8e2e0; border-color:var(--status-blocker-border); color:var(--status-blocker-fg); }
+.status-home .authoritative-block-actions button:first-child:hover:not(:disabled) { background:#911c13; border-color:#911c13; color:#ffffff; }
 .status-home button:active:not(:disabled) { transform:translateY(0.5px); }
 .status-home button:disabled { opacity:.55; cursor:not-allowed; }
 .status-home-caption { color:var(--ink-muted, #525f76); font-size:12.5px; font-weight:500; margin:24px 0 8px; }
@@ -50,7 +52,8 @@
 .status-home-links b { display:flex; justify-content:space-between; gap:10px; font-size:14.5px; font-weight:600; color:var(--ink); }
 .status-home-links p { font-size:12px; line-height:1.65; color:var(--ink-muted); margin:8px 0 0; }
 .status-home a:focus-visible,.status-home button:focus-visible { outline:2.5px solid var(--focus, #4f46e5); outline-offset:3px; }
-.status-home-footer { display:flex; justify-content:space-between; gap:24px; padding:28px 2px 6px; color:var(--ink-subtle); font-size:12px; }
+.status-home-footer { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:16px 24px; padding:28px 2px 6px; color:var(--ink-subtle); font-size:12px; }
+.status-home-footer-tools { display:flex; flex-direction:column; align-items:flex-end; gap:8px; }
 .status-home-footer b { font-weight:600; color:var(--ink-secondary); }
 .status-home-footer p { line-height:1.6; margin:6px 0; font-variant-numeric:tabular-nums; }
 .status-home-footer ul { padding-left:20px; overflow-wrap:anywhere; max-width:440px; }
@@ -61,7 +64,8 @@
 .status-home-delivery-card { margin-top:22px; border:1px solid var(--status-confirm-border); border-top:3.5px solid #c07814; border-radius:20px; background:var(--paper); box-shadow:var(--shadow-card); overflow:hidden; }
 .status-home-delivery-card[data-card-state=completed] { border-color:var(--status-committed-border); border-top-color:var(--status-committed-fg); }
 .status-home-delivery-card[data-card-state=advancing] { border-color:var(--status-running-border); border-top-color:var(--status-running-fg); }
-.status-home-delivery-card.is-error { border-color:var(--status-blocker-border); border-top-color:var(--status-blocker-fg); }
+.status-home-delivery-card[data-card-state=paused] { border-color:var(--status-pending-border); border-top-color:var(--status-pending-fg); }
+.status-home-delivery-card[data-card-state=stale], .status-home-delivery-card.is-error { border-color:var(--status-blocker-border); border-top-color:var(--status-blocker-fg); }
 .status-home-delivery-inner { padding:24px 30px 26px; display:flex; flex-direction:column; gap:14px; }
 .status-home-delivery-inner h2 { margin:0; font-size:20px; font-weight:600; line-height:1.45; color:var(--ink); overflow-wrap:anywhere; }
 .status-home-delivery-lead { margin:0; font-size:14px; line-height:1.75; color:var(--ink-secondary); white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -75,6 +79,8 @@
 .delivery-card-pending-guidance { padding:11px 14px; border-radius:var(--radius-sm); border:1px solid var(--status-confirm-border); background:var(--status-confirm-bg); color:var(--status-confirm-fg); font-size:13px; line-height:1.65; }
 .delivery-card-pending-guidance p { margin:4px 0 0; }
 .delivery-card-transition-note { margin:0; padding:11px 14px; border-radius:var(--radius-sm); border:1px solid var(--status-running-border); background:var(--status-running-bg); color:var(--status-running-fg); font-size:13px; font-weight:500; }
+.delivery-card-transition-note[data-phase=rejected] { border-color:var(--status-pending-border); background:var(--status-pending-bg); color:var(--status-pending-fg); }
+.delivery-card-transition-note[data-phase=stale] { border-color:var(--status-confirm-border); background:var(--status-confirm-bg); color:var(--status-confirm-fg); }
 .delivery-card-decision-box { padding-top:12px; border-top:1px solid var(--line-subtle); display:flex; flex-direction:column; gap:12px; }
 .delivery-card-consequence { margin:0; font-size:12.5px; line-height:1.65; color:var(--ink-muted); }
 .status-home-actions { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
@@ -87,4 +93,4 @@
   .status-home-current, .status-home button, .status-home-links a, .status-home-primary-link { transition:none; }
   .status-home-links a:hover { transform:none; }
 }
-@media(max-width:650px) { .status-home-header { min-height:72px; padding:0 20px; } .status-home main { padding:28px 18px; } .status-home-current { padding:22px; } .status-home-delivery-inner { padding:20px 18px; } .status-home-facts { grid-template-columns:1fr; gap:16px; } .status-home-links { grid-template-columns:1fr; gap:10px; } .status-home-links a { padding:18px 20px; } .status-home-footer { flex-direction:column; gap:5px; } }
+@media(max-width:650px) { .status-home-header { min-height:64px; padding:0 16px; } .status-home main { padding:16px 14px 32px; } .status-home-current { padding:16px 15px; } .status-home-delivery-inner { padding:18px 16px; } .status-home-facts { grid-template-columns:1fr; gap:10px; } .status-home-links { grid-template-columns:1fr; gap:10px; } .status-home-links a { padding:16px 18px; } .status-home-footer { flex-direction:column; gap:10px; } .status-home-footer-tools { align-items:flex-start; } }

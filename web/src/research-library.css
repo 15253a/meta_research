@@ -2,7 +2,7 @@
 .output-language-control label { display:flex; gap:8px; align-items:center; }
 .output-language-control select { min-height:34px; border:1px solid var(--line, #dde3ee); border-radius:8px; background:var(--paper, #fff); color:var(--ink, #172033); padding:4px 10px; }
 .output-language-control.floating { position:fixed; bottom:14px; left:12px; z-index:200; padding:6px 8px; background:#fffffff5; border:1px solid var(--line, #dde3ee); border-radius:11px; box-shadow:0 4px 16px rgba(23, 32, 51, 0.08); }
-body:has(.status-home) .output-language-control.floating { left:auto; right:20px; bottom:16px; }
+body:has(.status-home) .output-language-control.floating { display:none; }
 body:not(:has(.status-home)) .output-language-control.floating { width:76px; padding:5px; }
 body:not(:has(.status-home)) .output-language-control.floating label { flex-direction:column; gap:3px; }
 body:not(:has(.status-home)) .output-language-control.floating label > span { display:none; }
@@ -35,6 +35,8 @@ body:not(:has(.status-home)) .output-language-control.floating select { width:10
 .library-card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
 .library-card h4,.library-original h4,.library-guidance h4 { margin:0; font-size:15.5px; font-weight:600; color:var(--ink); line-height:1.45; }
 .library-original h4,.library-guidance h4 { margin-bottom:10px; }
+.library-original h4:focus { outline:none; }
+.library-original h4:focus-visible { outline:2px solid var(--focus, #4f46e5); outline-offset:3px; border-radius:4px; }
 .library-card p { margin:7px 0; line-height:1.65; font-size:13.5px; color:var(--ink-secondary); }
 .library-card h4,.library-card p,.library-runs b,.library-original h4,.library-original button { overflow-wrap:anywhere; }
 .library-badge { display:inline-flex; align-items:center; padding:2px 9px; border-radius:999px; font-size:11.5px; font-weight:600; line-height:1.45; border:1px solid var(--status-pending-border); background:var(--status-pending-bg); color:var(--status-pending-fg); white-space:nowrap; }

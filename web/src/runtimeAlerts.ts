@@ -312,6 +312,86 @@ export async function resolveAuthoritativeBlockWithRefresh(
   }
 }
 
+export type QuestCompletionPhase = "ended" | "rejected" | "stale" | "verifying" | "awaiting";
+
+export type QuestCompletionStateSummary = {
+  phase: QuestCompletionPhase;
+  cardState: "completed" | "advancing" | "awaiting_quest_completion" | "paused" | "stale";
+  badgeText: string;
+  eyebrowText: string;
+  runtimeLabel: string;
+  transitionNote: string | null;
+};
+
+/** Project the 5 distinct quest-completion phases without conflating rejection, staleness, and post-confirmation verification. */
+export function describeQuestCompletionState(
+  view: {
+    status?: string | null;
+    human_confirmation?: {
+      status?: string | null;
+      decision?: { decision?: string | null } | null;
+    } | null;
+  } | null | undefined,
+): QuestCompletionStateSummary {
+  const rawStatus = (view?.status ?? "").toLowerCase();
+  const humanStatus = (view?.human_confirmation?.status ?? "").toLowerCase();
+  const decisionKind = (view?.human_confirmation?.decision?.decision ?? "").toLowerCase();
+
+  if (rawStatus === "ended") {
+    return {
+      phase: "ended",
+      cardState: "completed",
+      badgeText: "已确认结题",
+      eyebrowText: "已完成结题",
+      runtimeLabel: "研究已完成",
+      transitionNote: null,
+    };
+  }
+  if (rawStatus === "rejected" || decisionKind === "rejected" || humanStatus === "rejected") {
+    return {
+      phase: "rejected",
+      cardState: "paused",
+      badgeText: "已暂不结题",
+      eyebrowText: "研究继续推进",
+      runtimeLabel: "已选择继续研究",
+      transitionNote: "你已选择暂不结束，研究将继续保持开启并重新评估。",
+    };
+  }
+  if (rawStatus === "stale" || rawStatus === "domain_rejected" || humanStatus === "stale") {
+    return {
+      phase: "stale",
+      cardState: "stale",
+      badgeText: "候选已失效",
+      eyebrowText: "结题候选已过期",
+      runtimeLabel: "旧结题候选已失效",
+      transitionNote: "目标或研究结论已更新，旧候选不能直接结束项目；待新结论形成后会重新生成确认卡。",
+    };
+  }
+  if (
+    rawStatus === "human_confirmed"
+    || rawStatus === "domain_accepted"
+    || decisionKind === "confirmed"
+    || humanStatus === "confirmed"
+  ) {
+    return {
+      phase: "verifying",
+      cardState: "advancing",
+      badgeText: "核验归档中",
+      eyebrowText: "结题核验中",
+      runtimeLabel: "结题核验归档中",
+      transitionNote: "你的确认已记录，系统正在完成最终结题核验与归档，请稍候片刻…",
+    };
+  }
+  return {
+    phase: "awaiting",
+    cardState: "awaiting_quest_completion",
+    badgeText: "待你确认结题",
+    eyebrowText: "待人类确认结题",
+    runtimeLabel: "待人类确认结题",
+    transitionNote: null,
+  };
+}
+
 export function formatSubmissionRevisionBanner(
   revision: SubmissionRevisionInfo | null | undefined,
 ): { severity: "warn" | "info"; count: number; text: string; detail: string | null; code: string; operatorRequired: boolean } | null {

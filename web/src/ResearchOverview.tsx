@@ -17,6 +17,7 @@ import {
   type OverviewTargetMetricRow,
 } from "./targetResearchFacts";
 import {
+  describeQuestCompletionState,
   findAuthoritativeBlocksForStage,
   findHardBlockAlerts,
   formatSubmissionRevisionBanner,
@@ -264,12 +265,13 @@ function latestFinding(items: OverviewFinding[]) {
   return items.find(item => typeof item.text === "string" && item.text.trim());
 }
 
-type ResearchRuntimeState =
+export type ResearchRuntimeState =
   | "absent"
   | "unknown"
   | "paused"
   | "waiting"
   | "running"
+  | "advancing"
   | "completed"
   | "awaiting_quest_completion"
   | "awaiting_bundle_synthesis"
@@ -278,16 +280,23 @@ type ResearchRuntimeState =
   | "blocked";
 
 export function cycleRuntime(snapshot: PublicSnapshot): { state: ResearchRuntimeState; label: string; running: boolean; executionPrevented?: boolean } {
+  const foreground = snapshot.research_control.foreground;
   const completion = snapshot.quest_completion?.current;
-  if (completion) {
-    if (completion.status === "ended") {
-      return { state: "completed", label: "研究已完成", running: false, executionPrevented: true };
+  const completionMatchesQuest = Boolean(
+    completion && (!foreground?.quest_ref || !completion.quest?.quest_ref || completion.quest.quest_ref === foreground.quest_ref),
+  );
+  if (completion && completionMatchesQuest) {
+    const phase = describeQuestCompletionState(completion);
+    if (phase.phase === "ended") {
+      return { state: "completed", label: phase.runtimeLabel, running: false, executionPrevented: true };
     }
-    if (completion.human_confirmation?.decision?.decision !== "rejected") {
-      return { state: "awaiting_quest_completion", label: "待人类确认结题", running: false, executionPrevented: true };
+    if (phase.phase === "verifying") {
+      return { state: "advancing", label: phase.runtimeLabel, running: false, executionPrevented: true };
+    }
+    if (phase.phase === "awaiting") {
+      return { state: "awaiting_quest_completion", label: phase.runtimeLabel, running: false, executionPrevented: true };
     }
   }
-  const foreground = snapshot.research_control.foreground;
   if (!foreground) return { state: "absent", label: "尚未进入研究轮次", running: false };
   if (snapshot.research_control.status !== "ready") return { state: "unknown", label: "当前运行状态暂不可确认", running: false, executionPrevented: true };
   const stageKey = foreground.stage.toLowerCase() as OverviewStage;
@@ -467,14 +476,17 @@ export function StageHistoryStrip({ snapshot, overview, error, loading, onRetry,
 }
 
 function currentStageStatus(stage: OverviewStage, snapshot: PublicSnapshot, model?: RootConversationsModel): { state: ResearchRuntimeState; label: string } {
-  const completion = snapshot.quest_completion?.current;
-  if (completion) {
-    if (completion.status === "ended") return { state: "completed", label: "研究已完成" };
-    if (completion.human_confirmation?.decision?.decision !== "rejected") {
-      return { state: "awaiting_quest_completion", label: "待人类确认结题" };
-    }
-  }
   const foreground = snapshot.research_control.foreground;
+  const completion = snapshot.quest_completion?.current;
+  const completionMatchesQuest = Boolean(
+    completion && (!foreground?.quest_ref || !completion.quest?.quest_ref || completion.quest.quest_ref === foreground.quest_ref),
+  );
+  if (completion && completionMatchesQuest) {
+    const phase = describeQuestCompletionState(completion);
+    if (phase.phase === "ended") return { state: "completed", label: phase.runtimeLabel };
+    if (phase.phase === "verifying") return { state: "advancing", label: phase.runtimeLabel };
+    if (phase.phase === "awaiting") return { state: "awaiting_quest_completion", label: phase.runtimeLabel };
+  }
   if (model?.context.stale || model?.error) return { state: "unknown", label: "状态待确认" };
   const observedControl = model?.context.foreground ?? foreground;
   if (["paused", "suspended"].includes(observedControl?.status ?? "") || observedControl?.grant_status === "suspended") return { state: "paused", label: "已暂停" };
@@ -921,7 +933,7 @@ function TargetExactMetricsBlock({ target }: { target: MergedTimelineTarget }) {
   const visibleRows = expanded ? rows : rows.slice(0, 4);
   const hiddenCount = Math.max(0, rows.length - visibleRows.length);
   const backendTruncated = target.metricsRowsTotal > rows.length;
-  const isTechnicalBlocker = target.canonicalStatus === "technical_blocker" || target.blocked;
+  const isTechnicalBlocker = target.canonicalStatus === "technical_blocker";
   const isSemanticBarrier = target.canonicalStatus === "semantic_barrier";
   const isCancelled = target.canonicalStatus === "cancelled";
   return <div className="timeline-target-facts" data-testid="timeline-target-metrics" data-status={target.canonicalStatus}>
@@ -929,7 +941,7 @@ function TargetExactMetricsBlock({ target }: { target: MergedTimelineTarget }) {
       isTechnicalBlocker
         ? <p className="timeline-target-blocker">执行遇阻说明：{target.blockerSummary}</p>
         : <p className="timeline-target-callout" data-tone={isSemanticBarrier ? "semantic_barrier" : isCancelled ? "cancelled" : "neutral"}>
-            <strong>{isSemanticBarrier ? "科学障碍说明" : isCancelled ? "取消说明" : "状态说明"}：</strong>{target.blockerSummary}
+            <strong>{isSemanticBarrier ? "科学障碍说明" : isCancelled ? "取消说明" : target.canonicalStatus === "pending" ? "等待说明" : "状态说明"}：</strong>{target.blockerSummary}
           </p>
     ) : null}
     {rows.length ? <div className="timeline-metrics-table-wrap">
@@ -946,9 +958,9 @@ function TargetExactMetricsBlock({ target }: { target: MergedTimelineTarget }) {
         </tbody>
       </table>
       {rows.length > 4 ? <button type="button" className="timeline-metrics-expand" onClick={() => setExpanded(open => !open)}>
-        {expanded ? "收起指标明细" : `展开全部 ${rows.length} 组指标（还有 ${hiddenCount} 组）`}
+        {expanded ? "收起指标明细" : `展开全部 ${rows.length} 条记录（还有 ${hiddenCount} 条）`}
       </button> : null}
-      {backendTruncated ? <p className="timeline-metrics-truncated tabular-nums">共 {target.metricsRowsTotal} 组精确指标，当前预览前 {rows.length} 组；完整记录可查看下方原文。</p> : null}
+      {backendTruncated ? <p className="timeline-metrics-truncated tabular-nums">共 {target.metricsRowsTotal} 条运行记录，已载入 {rows.length} 条，当前展示 {visibleRows.length} 条；完整记录可查看下方原文。</p> : null}
     </div> : null}
     {target.researchNoteExcerpt ? <p className="timeline-target-note">{target.researchNoteExcerpt}</p>
       : qualitativeFallback ? <p className="timeline-target-note">{qualitativeFallback}</p> : null}

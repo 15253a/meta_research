@@ -23,7 +23,7 @@ import { ResearchIcon, SpectrumStages, spectrumStage } from "./Spectrum";
 import { resolveGoalBackground } from "./QuestGoalEvolution";
 import { ResearchMotionProvider, ResearchMotionControl } from "./ResearchMotion";
 import { conversationContext, useWorkspaceStatus } from "./workspaceStatus";
-import { stageSectionLabelZh } from "./runtimeAlerts";
+import { describeQuestCompletionState, stageSectionLabelZh } from "./runtimeAlerts";
 import {
   adaptManualQuestionCreation,
   cancelManualQuestionCreation,
@@ -3791,6 +3791,21 @@ function ReasoningFollowupDock({
   const [busy, setBusy] = useState<"start" | "confirmed" | "rejected" | null>(null);
   const submittingRef = useRef(false);
   const [commandError, setCommandError] = useState<string | null>(null);
+  const [localCompletion, setLocalCompletion] = useState<QuestCompletionView | null>(null);
+
+  // Use POST-returned completion immediately until snapshot catches up to the same or newer state.
+  const activeCompletion = (() => {
+    if (!localCompletion) return questCompletion;
+    if (!questCompletion) return localCompletion;
+    if (questCompletion.context_ref !== localCompletion.context_ref) return questCompletion;
+    if (questCompletion.status === "ended" || questCompletion.status === localCompletion.status) {
+      return questCompletion;
+    }
+    if (questCompletion.human_confirmation.decision && !localCompletion.human_confirmation.decision) {
+      return questCompletion;
+    }
+    return localCompletion;
+  })();
 
   if (!showAutonomous && !showCompletion) return null;
 
@@ -3805,10 +3820,11 @@ function ReasoningFollowupDock({
     setBusy("start");
     setCommandError(null);
     try {
-      await startQuestCompletion({
+      const started = await startQuestCompletion({
         source_outcome_ref: reasoningStage.reasoning_acceptance.outcome_ref,
         candidate_completion_ref: transition.ref,
       });
+      setLocalCompletion(started);
       onChanged();
     } catch (caught) {
       setCommandError(
@@ -3824,18 +3840,19 @@ function ReasoningFollowupDock({
 
   const decide = async (decision: "confirmed" | "rejected", acknowledgePendingGuidance = false) => {
     if (submittingRef.current) return;
-    const preview = questCompletion?.human_confirmation.preview;
-    if (!questCompletion || !preview || preview.status !== "current") return;
+    const preview = activeCompletion?.human_confirmation.preview;
+    if (!activeCompletion || !preview || preview.status !== "current") return;
     submittingRef.current = true;
     setBusy(decision);
     setCommandError(null);
     try {
-      await decideQuestCompletion(questCompletion.context_ref, {
+      const updated = await decideQuestCompletion(activeCompletion.context_ref, {
         preview_ref: preview.ref,
         preview_hash: preview.hash,
         decision,
         ...(acknowledgePendingGuidance ? { acknowledge_pending_guidance: true } : {}),
       });
+      setLocalCompletion(updated);
       onChanged();
     } catch (caught) {
       setCommandError(
@@ -3849,8 +3866,9 @@ function ReasoningFollowupDock({
     }
   };
 
-  const preview = questCompletion?.human_confirmation.preview;
-  const decision = questCompletion?.human_confirmation.decision;
+  const preview = activeCompletion?.human_confirmation.preview;
+  const decision = activeCompletion?.human_confirmation.decision;
+  const completionState = describeQuestCompletionState(activeCompletion);
   const checkpointStatus = recordText(checkpoint ?? {}, "status") ?? "checkpoint";
   const autonomousQuestion = objectValue(autonomousCreation?.proposal?.question);
   const anchor = objectValue(autonomousCreation?.question_anchor);
@@ -3865,8 +3883,8 @@ function ReasoningFollowupDock({
     autonomousCreation?.content_acceptance.status === "accepted" || directPublished;
   const completionConfirmed = decision?.decision === "confirmed";
   const completionDomainAccepted =
-    questCompletion?.domain_acceptance.status === "accepted";
-  const milestoneBasis = questCompletion?.candidate_completion
+    activeCompletion?.domain_acceptance.status === "accepted";
+  const milestoneBasis = activeCompletion?.candidate_completion
     .completion_milestone_basis_refs ?? [];
 
   return (
@@ -3943,26 +3961,32 @@ function ReasoningFollowupDock({
           <article
             className="lumen-followup-card completion"
             data-testid="quest-completion-card"
-            data-quest-completion-state={questCompletion?.status ?? "candidate"}
+            data-quest-completion-state={activeCompletion?.status ?? "candidate"}
           >
             <header>
               <div>
-                <small>{questCompletion?.status === "ended" ? "已完成结题" : "待人类确认结题"}</small>
-                <h2>{questCompletion?.status === "ended" ? "研究项目已结束" : "审阅 Quest 结束提案"}</h2>
+                <small>{completionState.eyebrowText}</small>
+                <h2>{completionState.phase === "ended"
+                  ? "研究项目已结束"
+                  : completionState.phase === "rejected"
+                    ? "已选择继续研究"
+                    : completionState.phase === "stale"
+                      ? "结题候选已失效"
+                      : "审阅 Quest 结束提案"}</h2>
               </div>
-              <span className="status-state" data-state={questCompletion?.status === "ended" ? "completed" : decision ? "advancing" : "awaiting_quest_completion"}>
-                <i />{questCompletion?.status === "ended" ? "已完成" : decision ? "核验归档中" : "待你确认"}
+              <span className="status-state" data-state={completionState.cardState}>
+                <i />{completionState.badgeText}
               </span>
             </header>
-            <p>{completionStatusCopy(questCompletion)}</p>
-            {typeof questCompletion?.candidate_completion?.rationale === "string" && questCompletion.candidate_completion.rationale.trim() ? (
-              <p className="lumen-followup-rationale">{questCompletion.candidate_completion.rationale}</p>
+            <p>{completionStatusCopy(activeCompletion)}</p>
+            {typeof activeCompletion?.candidate_completion?.rationale === "string" && activeCompletion.candidate_completion.rationale.trim() ? (
+              <p className="lumen-followup-rationale">{activeCompletion.candidate_completion.rationale}</p>
             ) : null}
-            {Array.isArray(questCompletion?.candidate_completion?.deliverables) && questCompletion.candidate_completion.deliverables.length > 0 ? (
+            {Array.isArray(activeCompletion?.candidate_completion?.deliverables) && activeCompletion.candidate_completion.deliverables.length > 0 ? (
               <div className="delivery-card-files">
-                <b>拟交付文件（<span className="tabular-nums">{questCompletion.candidate_completion.deliverables.length}</span> 项）</b>
+                <b>拟交付文件（<span className="tabular-nums">{activeCompletion.candidate_completion.deliverables.length}</span> 项）</b>
                 <ul>
-                  {questCompletion.candidate_completion.deliverables.map((item, idx) => {
+                  {activeCompletion.candidate_completion.deliverables.map((item, idx) => {
                     const query = item.path ? `?path=${encodeURIComponent(item.path)}` : "";
                     const href = `/api/v1/research-assets/${encodeURIComponent(item.version_ref)}/content${query}`;
                     return <li key={`${item.version_ref}:${item.path ?? idx}`}><a href={href} target="_blank" rel="noreferrer">{item.title || item.path || item.version_ref}</a></li>;
@@ -3970,7 +3994,7 @@ function ReasoningFollowupDock({
                 </ul>
               </div>
             ) : null}
-            {!questCompletion && completionCandidate ? (
+            {!activeCompletion && completionCandidate ? (
               <button
                 className="lumen-followup-primary"
                 type="button"
@@ -3981,13 +4005,13 @@ function ReasoningFollowupDock({
               </button>
             ) : null}
 
-            {questCompletion && preview?.status === "current" && !decision ? (
+            {activeCompletion && completionState.phase === "awaiting" && preview?.status === "current" ? (
               <div className="lumen-completion-decision" role="group" aria-label="Quest 结束决定">
                 <div>
                   <small>需要你的明确决定</small>
-                  <b>{questCompletion.pending_guidance?.has_pending ? "待审批期间收到新的研究指导或材料" : "当前研究目标、里程碑与拟交付成果已锁定，确认后正式结题"}</b>
+                  <b>{activeCompletion.pending_guidance?.has_pending ? "待审批期间收到新的研究指导或材料" : "当前研究目标、里程碑与拟交付成果已锁定，确认后正式结题"}</b>
                 </div>
-                {questCompletion.pending_guidance?.has_pending ? (
+                {activeCompletion.pending_guidance?.has_pending ? (
                   <>
                     <button
                       className="lumen-followup-primary"
@@ -4040,25 +4064,25 @@ function ReasoningFollowupDock({
               <ol className="lumen-boundary-beam compact" aria-label="结束研究任务的技术阶段">
                 <li data-state={decision ? "done" : preview ? "current" : "pending"}><b>HC</b><small>decision</small></li>
                 <li data-state={completionDomainAccepted ? "done" : completionConfirmed ? "current" : "pending"}><b>RG</b><small>semantics</small></li>
-                <li data-state={questCompletion?.ending_transition ? "done" : completionDomainAccepted ? "current" : "pending"}><b>AE</b><small>ending</small></li>
+                <li data-state={activeCompletion?.ending_transition ? "done" : completionDomainAccepted ? "current" : "pending"}><b>AE</b><small>ending</small></li>
               </ol>
               <dl>
-                <IdeaDetail label="Status" value={questCompletion?.status ?? "candidate"} />
-                <IdeaDetail label="Completion context" value={questCompletion?.context_ref} />
-                <IdeaDetail label="Candidate" value={questCompletion?.candidate_completion_ref ?? transition?.ref} />
-                <IdeaDetail label="Candidate hash" value={questCompletion?.candidate_completion_hash ?? transition?.hash} />
-                <IdeaDetail label="Source outcome" value={recordText(questCompletion?.source ?? {}, "scientific_outcome_ref") ?? reasoningStage?.reasoning_acceptance.outcome_ref} />
-                <IdeaDetail label="Goal revision" value={recordText(questCompletion?.goal_revision ?? {}, "goal_revision_ref")} />
-                <IdeaDetail label="Goal" value={typeof questCompletion?.goal_revision?.goal === "string" ? questCompletion.goal_revision.goal : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "goal")} />
-                <IdeaDetail label="研究背景" value={resolveGoalBackground(questCompletion?.goal_revision)} />
-                <IdeaDetail label="Completion criteria" value={typeof questCompletion?.goal_revision?.completion_criteria === "string" ? questCompletion.goal_revision.completion_criteria : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "completion_criteria")} />
+                <IdeaDetail label="Status" value={activeCompletion?.status ?? "candidate"} />
+                <IdeaDetail label="Completion context" value={activeCompletion?.context_ref} />
+                <IdeaDetail label="Candidate" value={activeCompletion?.candidate_completion_ref ?? transition?.ref} />
+                <IdeaDetail label="Candidate hash" value={activeCompletion?.candidate_completion_hash ?? transition?.hash} />
+                <IdeaDetail label="Source outcome" value={recordText(activeCompletion?.source ?? {}, "scientific_outcome_ref") ?? reasoningStage?.reasoning_acceptance.outcome_ref} />
+                <IdeaDetail label="Goal revision" value={recordText(activeCompletion?.goal_revision ?? {}, "goal_revision_ref")} />
+                <IdeaDetail label="Goal" value={typeof activeCompletion?.goal_revision?.goal === "string" ? activeCompletion.goal_revision.goal : recordText(objectValue(activeCompletion?.goal_revision?.goal) ?? {}, "goal")} />
+                <IdeaDetail label="研究背景" value={resolveGoalBackground(activeCompletion?.goal_revision)} />
+                <IdeaDetail label="Completion criteria" value={typeof activeCompletion?.goal_revision?.completion_criteria === "string" ? activeCompletion.goal_revision.completion_criteria : recordText(objectValue(activeCompletion?.goal_revision?.goal) ?? {}, "completion_criteria")} />
                 <IdeaDetail label="Milestone basis" value={milestoneBasis.length ? milestoneBasis.join(" · ") : null} />
                 <IdeaDetail label="Preview" value={preview?.ref} />
                 <IdeaDetail label="Human receipt" value={receiptRef(decision?.receipt)} />
-                <IdeaDetail label="RG completion" value={recordText(questCompletion?.domain_acceptance ?? {}, "completion_ref")} />
-                <IdeaDetail label="RG receipt" value={receiptRef(questCompletion?.domain_acceptance.receipt)} />
-                <IdeaDetail label="AE ending" value={recordText(questCompletion?.ending_transition ?? {}, "transition_ref")} />
-                <IdeaDetail label="AE receipt" value={receiptRef(questCompletion?.ending_transition?.receipt)} />
+                <IdeaDetail label="RG completion" value={recordText(activeCompletion?.domain_acceptance ?? {}, "completion_ref")} />
+                <IdeaDetail label="RG receipt" value={receiptRef(activeCompletion?.domain_acceptance.receipt)} />
+                <IdeaDetail label="AE ending" value={recordText(activeCompletion?.ending_transition ?? {}, "transition_ref")} />
+                <IdeaDetail label="AE receipt" value={receiptRef(activeCompletion?.ending_transition?.receipt)} />
               </dl>
             </details>
           </article>
@@ -4399,6 +4423,7 @@ function WorkspaceMain({
         {hasOutput && !hidden ? <div id="research-output-panel" className="research-output-panel" hidden={outputHidden}>
           <PanelErrorBoundary name="研究过程">
             <RootConversations model={historicalOutput ? historicalConversations : rootConversations} connected={connected} polling={Boolean(runtimeStatus.status && !runtimeStatus.error)} targetRetry={historicalOutput ? null : targetRetry} overviewTargets={historicalOutput ? historicalOverviewTargets : allOverviewTargets}
+              onRefreshStatus={async () => { await runtimeStatus.refresh(); retry(); }}
               onReturnCurrent={returnCurrentOutput} onHide={() => { setOutputHidden(true); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[aria-controls="research-output-panel"][aria-expanded="false"]')?.focus()); }} />
           </PanelErrorBoundary>
         </div> : null}

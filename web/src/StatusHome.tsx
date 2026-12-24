@@ -14,6 +14,7 @@ import { canObserveActiveTarget, observedActiveTarget, TARGET_OBSERVATION_INTERV
 import {
   createBlockCardLockController,
   describeHealthCheckZh,
+  describeQuestCompletionState,
   findHardBlockAlerts,
   formatBlockActionLabelZh,
   formatSubmissionRevisionBanner,
@@ -26,6 +27,7 @@ import "./status-home.css";
 import { ResearchMotionControl } from "./ResearchMotion";
 import { MetaTrace } from "./MetaTrace";
 import { HostResources } from "./HostResources";
+import { OutputLanguageControl } from "./OutputLanguage";
 
 type Health = { status: string; checks: HealthCheckItem[] };
 export type RuntimeStatus = {
@@ -258,7 +260,7 @@ export function StatusHome() {
   const [rootObservation, setRootObservation] = useState<{ scope: string; data: RootSessions } | null>(null);
   const [error, setError] = useState(false);
   const [manualRefreshing, setManualRefreshing] = useState(false);
-  const refresh = useRef<(manual?: boolean) => void>(() => undefined);
+  const refresh = useRef<(manual?: boolean) => Promise<void>>(async () => undefined);
   const refreshRoots = useRef<() => void>(() => undefined);
   const refreshCompletion = useRef<() => void>(() => undefined);
   const [completionView, setCompletionView] = useState<QuestCompletionView | null>(null);
@@ -268,12 +270,11 @@ export function StatusHome() {
   const completionStartedRef = useRef<string | null>(null);
   useEffect(() => {
     let stopped = false;
-    let running = false;
+    let inFlight: Promise<void> | null = null;
     let failures = 0;
     let timer: number | undefined;
-    const reload = async (manual = false) => {
-      if (stopped || running) return;
-      running = true;
+    const runFetch = async (manual = false) => {
+      if (stopped) return;
       window.clearTimeout(timer);
       if (manual) setManualRefreshing(true);
       try {
@@ -288,7 +289,6 @@ export function StatusHome() {
       } catch {
         if (!stopped) { setError(true); failures += 1; }
       } finally {
-        running = false;
         if (!stopped) {
           if (manual) setManualRefreshing(false);
           // Schedule from completion; slow or failed requests never accumulate.
@@ -296,7 +296,19 @@ export function StatusHome() {
         }
       }
     };
-    refresh.current = (manual = false) => void reload(manual);
+    const reload = async (manual = false): Promise<void> => {
+      if (stopped) return;
+      if (inFlight) {
+        await inFlight;
+        if (stopped) return;
+      }
+      const p = runFetch(manual).finally(() => {
+        if (inFlight === p) inFlight = null;
+      });
+      inFlight = p;
+      await p;
+    };
+    refresh.current = (manual = false) => reload(manual);
     const onVisible = () => { if (!document.hidden) void reload(false); };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("online", onVisible);
@@ -370,8 +382,12 @@ export function StatusHome() {
   const pendingCandidateRef = pendingCompletion?.candidate_completion_ref ?? null;
   const pendingOutcomeRef = pendingCompletion?.source_outcome_ref ?? null;
   const pendingDecision = pendingCompletion?.decision ?? null;
+  const isCompletedState = !error && status?.state === "completed";
+  const foregroundQuestRef = status?.foreground?.quest_ref ?? null;
   useEffect(() => {
-    if (!pendingCandidateRef || !pendingOutcomeRef || pendingDecision === "rejected") {
+    const canLoadPending = Boolean(pendingCandidateRef && pendingOutcomeRef && pendingDecision !== "rejected");
+    const canLoadArchived = !canLoadPending && isCompletedState && Boolean(foregroundQuestRef);
+    if (!canLoadPending && !canLoadArchived) {
       refreshCompletion.current = () => undefined;
       setCompletionView(null);
       setCompletionError(null);
@@ -386,12 +402,23 @@ export function StatusHome() {
       try {
         const existing = await fetchCurrentQuestCompletion(controller.signal);
         if (stopped) return;
+        if (canLoadArchived) {
+          // Real backend returns pending_quest_completion: null after quest completion;
+          // read-only GET /quest-completions/current supplies the archived ended deliverables.
+          if (existing && existing.status === "ended" && existing.quest?.quest_ref === foregroundQuestRef) {
+            setCompletionView(existing);
+          } else {
+            setCompletionView(null);
+          }
+          setCompletionError(null);
+          return;
+        }
         if (existing && existing.candidate_completion_ref === pendingCandidateRef) {
           setCompletionView(existing);
           setCompletionError(null);
           return;
         }
-        if (completionStartedRef.current !== pendingCandidateRef) {
+        if (pendingCandidateRef && pendingOutcomeRef && completionStartedRef.current !== pendingCandidateRef) {
           completionStartedRef.current = pendingCandidateRef;
           const started = await startQuestCompletion({
             source_outcome_ref: pendingOutcomeRef,
@@ -404,7 +431,9 @@ export function StatusHome() {
         }
       } catch (caught) {
         if (!stopped && !controller.signal.aborted) {
-          setCompletionError(caught instanceof ProductError ? caught.code : "quest_completion_unavailable");
+          if (canLoadPending) {
+            setCompletionError(caught instanceof ProductError ? caught.code : "quest_completion_unavailable");
+          }
         }
       } finally {
         loadingCompletion = false;
@@ -419,7 +448,7 @@ export function StatusHome() {
       refreshCompletion.current = () => undefined;
       controller.abort();
     };
-  }, [pendingCandidateRef, pendingOutcomeRef, pendingDecision]);
+  }, [pendingCandidateRef, pendingOutcomeRef, pendingDecision, isCompletedState, foregroundQuestRef]);
   const handleDeliveryDecision = async (
     decision: "confirmed" | "rejected",
     acknowledgePendingGuidance = false,
@@ -455,20 +484,30 @@ export function StatusHome() {
   const checkAlert = findHardBlockAlerts(status?.health.checks, status?.foreground, status?.health_alerts)[0] ?? null;
   const revisionBanner = formatSubmissionRevisionBanner(status?.submission_revision);
   const blockLockRef = useRef(createBlockCardLockController());
+  const submittedBlockGensRef = useRef<Set<string>>(new Set());
   const [lockedBlockActions, setLockedBlockActions] = useState<Record<string, string>>({});
+  const [submittedBlockGens, setSubmittedBlockGens] = useState<Record<string, boolean>>({});
   const [blockErrors, setBlockErrors] = useState<Record<string, string>>({});
   const [blockFeedback, setBlockFeedback] = useState<Record<string, string>>({});
   const handleUnlockAction = async (block: AuthoritativeBlock, action: string) => {
+    const genKey = `${block.block_id}:${block.generation}`;
+    if (submittedBlockGensRef.current.has(genKey)) return;
     if (!blockLockRef.current.tryAcquire(block.block_id, action)) return;
     setLockedBlockActions(blockLockRef.current.snapshot());
     setBlockErrors(prev => { const next = { ...prev }; delete next[block.block_id]; return next; });
     setBlockFeedback(prev => { const next = { ...prev }; delete next[block.block_id]; return next; });
     try {
-      await resolveAuthoritativeBlockWithRefresh(block, action, async () => {
-        refresh.current(false);
+      const result = await resolveAuthoritativeBlockWithRefresh(block, action, async () => {
+        await refresh.current(false);
         refreshRoots.current();
       });
-      setBlockFeedback(prev => ({ ...prev, [block.block_id]: "已提交恢复操作，正在同步最新状态…" }));
+      if (result === null) {
+        setBlockFeedback(prev => ({ ...prev, [block.block_id]: "该阻塞项状态已变化，正在刷新最新状态…" }));
+      } else {
+        submittedBlockGensRef.current.add(genKey);
+        setSubmittedBlockGens(prev => ({ ...prev, [genKey]: true }));
+        setBlockFeedback(prev => ({ ...prev, [block.block_id]: "已提交恢复操作，正在同步最新状态…" }));
+      }
     } catch (err) {
       setBlockErrors(prev => ({ ...prev, [block.block_id]: err instanceof Error ? err.message : "unlock_failed" }));
     } finally {
@@ -524,13 +563,15 @@ export function StatusHome() {
         {authBlocks.length > 0 ? (
           <div className="authoritative-block-list" role="region" aria-label="需要你确认恢复的阻塞项" data-testid="status-home-authoritative-blocks">
             {authBlocks.map(block => {
+              const genKey = `${block.block_id}:${block.generation}`;
               const activeAction = lockedBlockActions[block.block_id] ?? null;
-              const cardLocked = activeAction !== null;
+              const alreadySubmitted = Boolean(submittedBlockGens[genKey]);
+              const cardLocked = activeAction !== null || alreadySubmitted;
               const cardError = blockErrors[block.block_id] ?? null;
               const cardFeedback = blockFeedback[block.block_id] ?? null;
               return (
                 <article
-                  key={`${block.block_id}:${block.generation}`}
+                  key={genKey}
                   className="authoritative-block-card"
                   data-submitting={cardLocked ? "true" : "false"}
                   aria-busy={cardLocked}
@@ -674,25 +715,23 @@ export function StatusHome() {
           </div>
         </section>
       ) : null}
-      {pendingCompletion && completionView ? (() => {
+      {((pendingCompletion && pendingDecision !== "rejected") || (isCompleted && completionView?.status === "ended")) && completionView ? (() => {
         const cardCopy = completionCardCopy(completionView);
-        const ended = completionView.status === "ended";
-        const decided = Boolean(completionView.human_confirmation.decision);
-        const cardState = ended ? "completed" : decided ? "advancing" : "awaiting_quest_completion";
-        const badgeText = ended ? "已确认结题" : decided ? "正在完成结题核验" : "待你确认结题";
+        const completionState = describeQuestCompletionState(completionView);
+        const canDecide = completionState.phase === "awaiting" && completionView.human_confirmation.preview?.status === "current";
         return (
         <section
           id="delivery-confirmation-card"
           className="status-home-delivery-card"
-          data-card-state={cardState}
+          data-card-state={completionState.cardState}
           data-testid="delivery-confirmation-card"
           aria-labelledby="delivery-confirmation-title"
         >
           <div className="status-home-delivery-inner">
             <div className="status-home-topline">
               <p className="status-home-caption">研究交付物与结题确认</p>
-              <span className="status-state" data-state={cardState}>
-                <i />{badgeText}
+              <span className="status-state" data-state={completionState.cardState}>
+                <i />{completionState.badgeText}
               </span>
             </div>
             <h2 id="delivery-confirmation-title">{cardCopy.title}</h2>
@@ -730,12 +769,12 @@ export function StatusHome() {
                 <p>你可以先让研究结合这些新输入重新评估，也可以仍按当前候选交付物直接确认结束。</p>
               </div>
             ) : null}
-            {!ended && decided ? (
-              <p className="delivery-card-transition-note" role="status">
-                你的决定已记录，系统正在完成最终结题核验与归档，请稍候片刻…
+            {completionState.transitionNote ? (
+              <p className="delivery-card-transition-note" data-phase={completionState.phase} role="status">
+                {completionState.transitionNote}
               </p>
             ) : null}
-            {!ended && !decided && completionView.human_confirmation.preview?.status === "current" ? (
+            {canDecide ? (
               <div className="delivery-card-decision-box">
                 <p className="delivery-card-consequence">
                   确认结束后，系统将封存本次研究结论与交付物；若认为证据尚不充分，可选择继续研究并退回重新评估。
@@ -811,7 +850,10 @@ export function StatusHome() {
       <footer className="status-home-footer">
         <div><b>{status ? error ? "工作器状态 · 上次记录" : status.health.status === "ready" ? "工作器在线" : "部分工作器暂不可用" : "工作器状态待确认"}</b>
           <p>上次成功查询：<time dateTime={status?.observed_at}>{status ? timeLabel(status.observed_at) : "尚无"}</time>{status ? ` · 状态版本 ${status.revision}` : ""}</p></div>
-        {unhealthyAlerts.length ? <details><summary>技术详情 · {unhealthyAlerts.length} 项异常组件</summary><ul>{unhealthyAlerts.map(alert => <li key={alert.check_name}><b>{alert.component_label}</b>：{alert.reason_zh}（{alert.action_zh}）<small> [{alert.check_name} / {alert.reason_code}]</small></li>)}</ul></details> : null}
+        <div className="status-home-footer-tools">
+          <OutputLanguageControl />
+          {unhealthyAlerts.length ? <details><summary>技术详情 · {unhealthyAlerts.length} 项异常组件</summary><ul>{unhealthyAlerts.map(alert => <li key={alert.check_name}><b>{alert.component_label}</b>：{alert.reason_zh}（{alert.action_zh}）<small> [{alert.check_name} / {alert.reason_code}]</small></li>)}</ul></details> : null}
+        </div>
       </footer>
     </main>
   </div>;

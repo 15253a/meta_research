@@ -100,12 +100,12 @@ test("timeline discovery reaches Quest and formal Question pages beyond one hund
   await expect(last).toContainText("pruned");
   await page.route("**/api/v1/research-timeline/quests?*", route => route.fulfill({ status: 503, contentType: "application/json", body: "{}" }));
   await page.reload({ waitUntil: "domcontentloaded" });
-  await expect(timeline).toContainText("Quest 列表读取失败");
+  await expect(timeline).toContainText("研究项目列表读取失败");
   await expect(last).toBeVisible();
   await page.unroute("**/api/v1/research-timeline/quests?*");
   await timeline.getByRole("button", { name: "重新读取", exact: true }).click();
   await expect(timeline.getByLabel("浏览研究").locator("option")).toHaveCount(106);
-  await expect(timeline).not.toContainText("Quest 列表读取失败");
+  await expect(timeline).not.toContainText("研究项目列表读取失败");
 });
 
 test("timeline keeps the reader position through a new Cycle and provides keyboard scrolling and explicit return", async ({ page }) => {

@@ -355,7 +355,7 @@ test("Chrome requires the exact HC preview before RG acceptance and AE ending", 
     });
 
     await expect(card).toHaveAttribute("data-quest-completion-state", "ended");
-    await expect(card).toContainText("Quest 已结束");
+    await expect(card).toContainText("研究项目已结束");
     await card.getByText("查看 Goal、里程碑与 Owner receipt").click();
     await expect(card).toContainText(ended?.candidate_completion_ref ?? "missing");
     await assertResponsiveWithoutOverflow(page, card);

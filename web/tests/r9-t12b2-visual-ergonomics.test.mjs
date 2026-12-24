@@ -177,7 +177,7 @@ test("AuthoritativeBlock card locks ALL actions on the same block card during su
   );
 });
 
-test("High-risk authorization in HumanCollaboration uses pure natural language and folds raw JSON into 技术详情", () => {
+test("High-risk and general capability authorizations in HumanCollaboration match real backend contracts, use pure natural language, and fold raw JSON into 技术详情", () => {
   const { describeHighRiskAuthorization, HumanResponseReview, OptionalNote } = loadDeclarations(
     "../src/HumanCollaboration.tsx",
     ["isRecord", "describeHighRiskAuthorization", "HumanResponseReview", "OptionalNote"],
@@ -192,35 +192,70 @@ test("High-risk authorization in HumanCollaboration uses pure natural language a
     "HumanCollaboration.tsx must define describeHighRiskAuthorization for natural-language authorization summaries",
   );
 
-  const authPayload = {
-    capability: "high_risk_target_execution",
+  // 1. Real backend single-Target high-risk contract (bundle_contract.py:139 + semantic_owner_gateway.py:1815)
+  const realHighRiskAuth = {
+    capability: "execute_high_risk_target",
     scope: {
-      target_key: "ablation_large_batch",
-      destination: "gpu-cluster-02",
-      duration: "单次运行（不超过 2 小时）",
-      exclusions: ["不修改生产数据集", "不外发本地样本"],
-      summary: "在独立工位运行大规模消融验证并写入受控结果目录。",
+      authorization_mode: "single_target",
+      quest_ref: "q_real_1",
+      stage_request_ref: "sr_real_1",
+      graph_ref: "g_real_1",
+      target_ref: "t_real_1",
+      target_spec_hash: "a".repeat(64),
     },
   };
-  const described = describeHighRiskAuthorization(authPayload);
-  assert.match(described.capabilityLabel, /高风险|研究任务/);
-  assert.ok(described.scopePoints.some((p) => p.includes("ablation_large_batch")));
-  assert.ok(described.scopePoints.some((p) => p.includes("gpu-cluster-02")));
-  assert.ok(described.ifApproved.length > 0);
-  assert.ok(described.ifDeclined.length > 0);
+  const realHighRiskRequest = {
+    request_ref: "hr_demo_001",
+    revision: 2,
+    obligation: "请决定是否批准本次高风险单次研究任务执行授权。",
+    target_assertion: {
+      schema_ref: "meta-research/root-agent-human-request-target/v1",
+      help_context: {
+        background: "当前工作来自已接受的研究计划。\n实验目的：全队列 4 卡消融验证。\n约束：仅写入受控产物目录，不改原始数据集。",
+        problem: "当前精确工作被标记为高风险，执行前需单次授权。",
+        requested_delivery: "请决定为当前精确工作授予或拒绝单次执行授权。",
+        impact: "授权并通过精确绑定检查后可恢复当前工作；其他独立普通工作继续推进。",
+      },
+    },
+  };
 
-  // Render HumanResponseReview statically and verify raw JSON is strictly inside <details>技术详情</details>
+  const describedHighRisk = describeHighRiskAuthorization(realHighRiskAuth, realHighRiskRequest);
+  assert.equal(describedHighRisk.tagLabel, "高风险单次授权");
+  assert.equal(describedHighRisk.capabilityLabel, "高风险单次研究任务执行");
+  assert.ok(describedHighRisk.scopePoints.some((p) => p.includes("全队列 4 卡消融验证")), "Must surface help_context.background from real request");
+  assert.ok(describedHighRisk.scopePoints.some((p) => p.includes("高风险，执行前需单次授权")), "Must surface help_context.problem");
+  assert.ok(describedHighRisk.ifApproved.includes("其他独立普通工作继续推进") || describedHighRisk.scopePoints.some((p) => p.includes("其他独立普通工作继续推进")));
+  // Must NOT fabricate missing duration/destination/exclusions
+  assert.ok(!describedHighRisk.scopePoints.some((p) => /授权时限|明确排除项|作用对象/.test(p)));
+
+  // 2. Real backend general capability_authorization contract
+  const generalAuth = {
+    capability: "external_network_access",
+    scope: {
+      schema_ref: "meta-research/root-human-request-capability-scope/v1",
+      destination: "api.arxiv.org",
+      duration: "1 小时",
+      exclusions: ["禁止上传本地样本"],
+    },
+  };
+  const describedGeneral = describeHighRiskAuthorization(generalAuth, {
+    obligation: "需访问公开文献元数据接口以补齐引用核验。",
+  });
+  assert.equal(describedGeneral.tagLabel, "专项能力授权", "General capability authorization must NOT be mislabeled as 高风险单次授权");
+  assert.equal(describedGeneral.capabilityLabel, "受控外部网络访问");
+  assert.ok(describedGeneral.scopePoints.some((p) => p.includes("api.arxiv.org")));
+  assert.ok(describedGeneral.scopePoints.some((p) => p.includes("1 小时")));
+  assert.ok(describedGeneral.scopePoints.some((p) => p.includes("禁止上传本地样本")));
+  assert.doesNotMatch(describedGeneral.ifDeclined, /本次高风险单次任务/, "General capability decline consequence must not claim high-risk single target");
+
+  // Render HumanResponseReview statically with REAL contract and verify raw JSON & 64-hex hash stay strictly inside <details>技术详情</details>
   const html = renderToStaticMarkup(
     React.createElement(HumanResponseReview, {
-      request: {
-        request_ref: "hr_demo_001",
-        revision: 2,
-        obligation: "请审批本次高风险单次研究任务执行授权。",
-      },
+      request: realHighRiskRequest,
       response: {
         decision: "provided",
         note: "仅允许在独立工位执行本次消融。",
-        facts: { authorization: authPayload },
+        facts: { authorization: realHighRiskAuth },
       },
       pending: false,
       onClose: () => {},
@@ -228,16 +263,19 @@ test("High-risk authorization in HumanCollaboration uses pure natural language a
     }),
   );
 
-  assert.match(html, /高风险/, "Natural-language authorization heading must appear in primary review view");
-  assert.match(html, /ablation_large_batch/, "Natural-language scope must appear in primary view");
-  // Raw JSON key `"capability": "high_risk_target_execution"` must NOT appear outside <details>
+  assert.match(html, /高风险单次研究任务执行/, "Natural-language authorization heading must appear in primary review view");
+  assert.match(html, /全队列 4 卡消融验证/, "Real help_context background must appear in primary view");
   const outsideDetails = html.replace(/<details[\s\S]*?<\/details>/g, "");
   assert.doesNotMatch(
     outsideDetails,
-    /"capability"|"target_key"|high_risk_target_execution/,
-    "Raw authorization JSON and protocol keys must be folded inside 技术详情, never exposed in primary view",
+    /"capability"|"target_spec_hash"|execute_high_risk_target|aaaaaaaaaaaaaaaa/,
+    "Raw authorization JSON, protocol keys, and 64-hex target_spec_hash must be folded inside 技术详情",
   );
-  assert.match(html, /<details[^>]*>\s*<summary>技术详情<\/summary>[\s\S]*high_risk_target_execution[\s\S]*<\/details>/);
+  assert.match(html, /<details[^>]*>\s*<summary>技术详情<\/summary>[\s\S]*execute_high_risk_target[\s\S]*<\/details>/);
+
+  // PermissionForm must use authDescription.tagLabel instead of hardcoded 高风险单次授权
+  const hcSrc = readFileSync(new URL("../src/HumanCollaboration.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(hcSrc, /<span className="hc-auth-tag">高风险单次授权<\/span>/, "PermissionForm must render dynamic tagLabel, not hardcoded 高风险单次授权");
 
   // OptionalNote must pass disabled prop through to textarea
   const disabledNoteHtml = renderToStaticMarkup(
@@ -286,6 +324,23 @@ test("Timeline 4+2 terminal statuses keep semantic_barrier neutral (never red er
         status: "cancelled",
         blocker: { code: "target_cancelled", summary_zh: "已被更优路线替代" },
       },
+      {
+        target_ref: "t_auth_wait",
+        target_key: "high_risk_sweep",
+        status: "pending",
+        blocker: { code: "target_high_risk_authorization_required", summary_zh: "等待人类批准高风险单次执行授权" },
+      },
+    ],
+    graphTargets: [
+      {
+        target_ref: "t_auth_wait",
+        target_key: "high_risk_sweep",
+        status: "blocked",
+        canonical_status: "pending",
+        spec_hash: "h_auth",
+        dependency_refs: [],
+        blocker: { code: "target_high_risk_authorization_required", summary_zh: "等待人类批准高风险单次执行授权" },
+      },
     ],
     cycleRef: "c1",
     questionRef: "q1",
@@ -297,6 +352,10 @@ test("Timeline 4+2 terminal statuses keep semantic_barrier neutral (never red er
   assert.equal(byRef.t_sem.canonicalStatus, "semantic_barrier");
   assert.equal(byRef.t_tech.canonicalStatus, "technical_blocker");
   assert.equal(byRef.t_cancel.canonicalStatus, "cancelled");
+  // P1-02: pending + target_high_risk_authorization_required must stay pending (NOT red technical_blocker!)
+  assert.equal(byRef.t_auth_wait.canonicalStatus, "pending");
+  assert.equal(byRef.t_auth_wait.blocked, false);
+  assert.match(byRef.t_auth_wait.status, /授权/);
 
   // targetResearchFacts must recognize canonical_status="semantic_barrier" cleanly
   const semFacts = targetResearchFacts({
@@ -310,7 +369,7 @@ test("Timeline 4+2 terminal statuses keep semantic_barrier neutral (never red er
   assert.equal(semFacts.technicalFailure, false);
   assert.match(semFacts.summary, /科学障碍|研究调整/);
 
-  // TargetExactMetricsBlock must NOT paint semantic_barrier or cancelled with red .timeline-target-blocker
+  // TargetExactMetricsBlock must NOT paint semantic_barrier, cancelled, or pending auth-wait with red .timeline-target-blocker
   const { TargetExactMetricsBlock } = loadDeclarations("../src/ResearchOverview.tsx", [
     "TargetExactMetricsBlock",
   ]);
@@ -318,19 +377,27 @@ test("Timeline 4+2 terminal statuses keep semantic_barrier neutral (never red er
   assert.match(semHtml, /科学障碍说明/);
   assert.doesNotMatch(semHtml, /class="timeline-target-blocker"|受阻说明/);
 
+  const authWaitHtml = renderToStaticMarkup(React.createElement(TargetExactMetricsBlock, { target: byRef.t_auth_wait }));
+  assert.doesNotMatch(authWaitHtml, /class="timeline-target-blocker"/, "High-risk authorization wait must NOT render red technical blocker box");
+  assert.match(authWaitHtml, /等待人类批准高风险单次执行授权/);
+
   const techHtml = renderToStaticMarkup(React.createElement(TargetExactMetricsBlock, { target: byRef.t_tech }));
   assert.match(techHtml, /class="timeline-target-blocker"/);
 
   const commitHtml = renderToStaticMarkup(React.createElement(TargetExactMetricsBlock, { target: byRef.t_commit }));
   assert.match(commitHtml, /0\.8500/, "Exact trailing zeros must be preserved verbatim");
-  assert.match(commitHtml, /共 7 组/, "Truncated backend metrics rows must disclose total count honestly");
+  // P2-01: Honest run-record count disclosing total, loaded, and currently displayed rows
+  assert.match(commitHtml, /共 7 条运行记录，已载入 1 条，当前展示 1 条/, "Truncated backend metrics rows must disclose total, loaded, and displayed counts honestly");
 });
 
 test("Overview distinguishes awaiting_quest_completion from completed and QuestionTree folds hashes & protects child button keyboard activation", () => {
+  const { describeQuestCompletionState } = loadDeclarations("../src/runtimeAlerts.ts", [
+    "describeQuestCompletionState",
+  ]);
   const { cycleRuntime } = loadDeclarations("../src/ResearchOverview.tsx", [
     "stageNames",
     "cycleRuntime",
-  ]);
+  ], { describeQuestCompletionState });
 
   const baseSnapshot = {
     research_control: {
@@ -450,4 +517,103 @@ test("Global WCAG AA design tokens, focus contrast, and select:focus-visible cov
   assert.match(statusHomeCss, /\.status-home-delivery-card/, "status-home.css must style .status-home-delivery-card");
   assert.match(statusHomeCss, /awaiting_quest_completion/, "status-home.css must distinctly style awaiting_quest_completion");
   assert.match(statusHomeCss, /\[data-state=completed\]|\[data-state="completed"\]/, "status-home.css must distinctly style completed");
+
+  // P1-08: StatusHome primary authoritative-block button hover must preserve dark background (not light surface-hover with white text)
+  assert.match(
+    statusHomeCss,
+    /\.status-home\s+\.authoritative-block-actions\s+button:first-child:hover/,
+    "status-home.css must explicitly preserve dark background on primary authoritative-block button hover",
+  );
+});
+
+test("Post-review regressions: 5-state quest completion projection, library pagination race guard, and authoritative block 409/generation lock", () => {
+  // P1-04: 5-state quest completion projection (never conflate rejected / stale / verifying / ended / awaiting)
+  const { describeQuestCompletionState } = loadDeclarations("../src/runtimeAlerts.ts", [
+    "describeQuestCompletionState",
+  ]);
+  assert.equal(typeof describeQuestCompletionState, "function", "runtimeAlerts.ts must export describeQuestCompletionState");
+
+  const awaiting = describeQuestCompletionState({
+    status: "awaiting_human_confirmation",
+    human_confirmation: { status: "preview_ready", decision: null },
+  });
+  assert.equal(awaiting.phase, "awaiting");
+  assert.equal(awaiting.cardState, "awaiting_quest_completion");
+
+  const rejected = describeQuestCompletionState({
+    status: "rejected",
+    human_confirmation: { status: "rejected", decision: { decision: "rejected" } },
+  });
+  assert.equal(rejected.phase, "rejected");
+  assert.notEqual(rejected.cardState, "advancing", "Rejected completion must NEVER display advancing/verifying state");
+  assert.doesNotMatch(rejected.badgeText, /核验|归档/);
+
+  const stale = describeQuestCompletionState({
+    status: "stale",
+    human_confirmation: { status: "stale", decision: null },
+  });
+  assert.equal(stale.phase, "stale");
+  assert.notEqual(stale.cardState, "awaiting_quest_completion", "Stale completion must NOT display awaiting confirmation");
+
+  const verifying = describeQuestCompletionState({
+    status: "human_confirmed",
+    human_confirmation: { status: "confirmed", decision: { decision: "confirmed" } },
+  });
+  assert.equal(verifying.phase, "verifying");
+  assert.equal(verifying.cardState, "advancing");
+
+  const ended = describeQuestCompletionState({
+    status: "ended",
+    human_confirmation: { status: "confirmed", decision: { decision: "confirmed" } },
+  });
+  assert.equal(ended.phase, "ended");
+  assert.equal(ended.cardState, "completed");
+
+  // P1-04 in cycleRuntime: rejected/stale fall back to foreground; confirmed-not-ended shows verifying; mismatched quest_ref ignored
+  const { cycleRuntime } = loadDeclarations("../src/ResearchOverview.tsx", [
+    "stageNames",
+    "cycleRuntime",
+  ], { describeQuestCompletionState });
+  const baseSnap = {
+    research_control: {
+      status: "ready",
+      foreground: { quest_ref: "q_active", question_ref: "qn_1", cycle_ref: "c_1", stage: "reasoning", status: "active", grant_status: "active", epoch: 1 },
+      managed_runs: [],
+    },
+    reasoning_stage: {
+      eligibility: { cycle_ref: "c_1", question_ref: "qn_1" },
+      stage_run_request: { cycle_ref: "c_1", epoch: 1 },
+      run: { run_ref: "r_1", status: "running" },
+    },
+  };
+  assert.equal(
+    cycleRuntime({ ...baseSnap, quest_completion: { status: "ready", current: { status: "human_confirmed", quest: { quest_ref: "q_active" }, human_confirmation: { status: "confirmed", decision: { decision: "confirmed" } } } } }).state,
+    "advancing",
+    "Confirmed-pending-verification completion must project advancing, not awaiting_quest_completion",
+  );
+  assert.equal(
+    cycleRuntime({ ...baseSnap, quest_completion: { status: "ready", current: { status: "stale", quest: { quest_ref: "q_active" }, human_confirmation: { status: "stale", decision: null } } } }).state,
+    "running",
+    "Stale completion must fall back to active foreground stage",
+  );
+  assert.equal(
+    cycleRuntime({ ...baseSnap, quest_completion: { status: "ready", current: { status: "ended", quest: { quest_ref: "q_older" }, human_confirmation: { status: "confirmed", decision: { decision: "confirmed" } } } } }).state,
+    "running",
+    "Ended completion from an older quest must NOT mark the active quest as completed",
+  );
+
+  // P1-05: ResearchLibrary must guard load-more against soft-refresh races with listVersionRef
+  const libSrc = readFileSync(new URL("../src/ResearchLibrary.tsx", import.meta.url), "utf8");
+  assert.match(libSrc, /listVersionRef/, "ResearchLibrary must track listVersionRef to invalidate stale pagination responses on refresh");
+  assert.match(libSrc, /humanExpandedRef/, "ResearchLibrary must preserve expanded human pagination against background refreshRevision overwrites");
+
+  // P1-06: Block submission handles 409 (null result) honestly and locks submitted generation; ReasoningFollowupDock applies POST view
+  const statusHomeSrc = readFileSync(new URL("../src/StatusHome.tsx", import.meta.url), "utf8");
+  const rootConvSrc = readFileSync(new URL("../src/RootConversations.tsx", import.meta.url), "utf8");
+  const mainSrc = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.match(statusHomeSrc, /submittedBlockGens/, "StatusHome must retain submitted block generation lock until authority clears or advances it");
+  assert.match(statusHomeSrc, /result === null/, "StatusHome must handle 409 (null result) without claiming submission succeeded");
+  assert.match(rootConvSrc, /submittedBlockGens/, "RootConversations must retain submitted block generation lock until authority clears or advances it");
+  assert.match(rootConvSrc, /result === null/, "RootConversations must handle 409 (null result) without claiming submission succeeded");
+  assert.match(mainSrc, /const updated = await decideQuestCompletion/, "ReasoningFollowupDock must apply POST-returned QuestCompletionView immediately");
 });

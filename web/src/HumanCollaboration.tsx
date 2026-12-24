@@ -3681,14 +3681,22 @@ function RequestForm({ request, commands, authorizations, onChanged, selectedRep
 
 export function describeHighRiskAuthorization(
   authorization: unknown,
-  fallbackObligation?: string,
+  requestOrObligation?:
+    | string
+    | {
+        obligation?: string | null;
+        target_assertion?: Record<string, unknown> | null;
+      },
 ): {
+  tagLabel: string;
   capabilityLabel: string;
   scopePoints: string[];
   ifApproved: string;
   ifDeclined: string;
+  reviewLead: string;
 } {
   const capabilityLabels: Record<string, string> = {
+    execute_high_risk_target: "高风险单次研究任务执行",
     high_risk_target_execution: "高风险单次研究任务执行",
     external_network_access: "受控外部网络访问",
     external_api_call: "外部接口调用",
@@ -3698,35 +3706,98 @@ export function describeHighRiskAuthorization(
   };
   const auth = isRecord(authorization) ? authorization : {};
   const rawCap = typeof auth.capability === "string" ? auth.capability.trim() : "";
-  const capabilityLabel = rawCap
-    ? (capabilityLabels[rawCap] ?? "受控专项权限")
-    : "受控专项权限";
   const scope = isRecord(auth.scope) ? auth.scope : {};
+  const isSingleHighRiskTarget =
+    rawCap === "execute_high_risk_target"
+    || rawCap === "high_risk_target_execution"
+    || scope.authorization_mode === "single_target";
+  const tagLabel = isSingleHighRiskTarget ? "高风险单次授权" : "专项能力授权";
+  const capabilityLabel = rawCap
+    ? (capabilityLabels[rawCap] ?? `专项能力（${rawCap}）`)
+    : isSingleHighRiskTarget
+      ? "高风险单次研究任务执行"
+      : "受控专项能力";
+  const reqObj = typeof requestOrObligation === "object" && requestOrObligation !== null
+    ? requestOrObligation
+    : null;
+  const fallbackObligation = typeof requestOrObligation === "string"
+    ? requestOrObligation
+    : (typeof reqObj?.obligation === "string" ? reqObj.obligation : "");
+  const helpContext = isRecord(reqObj?.target_assertion) && isRecord(reqObj.target_assertion.help_context)
+    ? reqObj.target_assertion.help_context
+    : null;
+
   const scopePoints: string[] = [];
+  const seen = new Set<string>();
   const addPoint = (label: string, value: unknown) => {
     if (typeof value === "string" && value.trim()) {
-      scopePoints.push(`${label}：${value.trim()}`);
+      const cleaned = value.trim();
+      if (!seen.has(cleaned)) {
+        seen.add(cleaned);
+        scopePoints.push(`${label}：${cleaned}`);
+      }
     } else if (Array.isArray(value)) {
-      const joined = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).join("、");
-      if (joined) scopePoints.push(`${label}：${joined}`);
+      const joined = value
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => item.trim())
+        .join("、");
+      if (joined && !seen.has(joined)) {
+        seen.add(joined);
+        scopePoints.push(`${label}：${joined}`);
+      }
     }
   };
-  addPoint("适用工作项", scope.target_key ?? scope.brief_key ?? scope.task_label);
-  addPoint("执行概要", scope.summary ?? scope.description ?? scope.action ?? scope.reason);
+
+  if (isSingleHighRiskTarget) {
+    // Real backend contract (bundle_contract.py / semantic_owner_gateway.py):
+    // readable work details live in request.target_assertion.help_context + request.obligation.
+    if (helpContext) {
+      addPoint("工作背景与内容", helpContext.background);
+      addPoint("触发授权原因", helpContext.problem);
+    }
+    if (scopePoints.length === 0 && fallbackObligation.trim()) {
+      addPoint("本次请求范围", fallbackObligation);
+    }
+    if (scopePoints.length === 0) {
+      scopePoints.push("仅针对当前这条待审批请求所绑定的单次研究工作，不会扩大到其他任务。");
+    }
+    const impactText = helpContext && typeof helpContext.impact === "string" && helpContext.impact.trim()
+      ? helpContext.impact.trim()
+      : null;
+    return {
+      tagLabel,
+      capabilityLabel,
+      scopePoints,
+      ifApproved: impactText
+        ?? "同意后，系统仅为当前这一精确工作放行单次执行授权，不会向其他任务或阶段外溢。",
+      ifDeclined: "拒绝后，本次高风险单次工作不会启动；研究团队会读取你的意见并可改用安全替代方案继续推进。",
+      reviewLead: "点击“接受”后仍会弹出二次审阅确认窗口；只有在你明确确认后才会签发本次单次授权。",
+    };
+  }
+
+  // General capability_authorization (meta-research/root-human-request-capability-scope/v1):
+  // surface only fields actually provided by backend without fabricating missing bounds.
   addPoint("作用对象 / 目标位置", scope.destination ?? scope.host ?? scope.path ?? scope.endpoint);
   addPoint("授权时限", scope.duration ?? scope.valid_for);
   addPoint("明确排除项", scope.exclusions);
-  if (scopePoints.length === 0 && fallbackObligation?.trim()) {
-    scopePoints.push(`本次请求范围：${fallbackObligation.trim()}`);
+  addPoint("说明", scope.summary ?? scope.description ?? scope.reason);
+  if (helpContext) {
+    addPoint("工作背景", helpContext.background);
+    addPoint("触发原因", helpContext.problem);
+  }
+  if (scopePoints.length === 0 && fallbackObligation.trim()) {
+    addPoint("本次请求范围", fallbackObligation);
   }
   if (scopePoints.length === 0) {
-    scopePoints.push("仅限当前这条待审批请求所绑定的单次操作，不自动扩大到其他任务。");
+    scopePoints.push("仅在当前请求明确界定的能力范围内生效，不会自动扩大授权边界。");
   }
   return {
+    tagLabel,
     capabilityLabel,
     scopePoints,
-    ifApproved: "同意后，系统仅为本次指定工作放行一次受控权限，不会向其他任务或阶段外溢。",
-    ifDeclined: "拒绝后，本次高风险单次任务不会启动；研究团队会读取你的意见并可改用安全替代方案继续推进。",
+    ifApproved: "同意后，系统将按本次请求界定的专项能力范围放行，供当前研究流程继续推进。",
+    ifDeclined: "拒绝后，系统不会授予该项专项能力；研究团队将依据你的说明调整后续方案。",
+    reviewLead: "点击“接受”后仍会弹出二次审阅确认窗口；只有在你明确确认后才会签发本次专项能力授权。",
   };
 }
 
@@ -3742,7 +3813,7 @@ function HumanResponseReview({ request, response, pending, onClose, onConfirm }:
     return () => { element?.close(); opener?.focus({ preventScroll: true }); };
   }, []);
   const authSummary = response.facts?.authorization
-    ? describeHighRiskAuthorization(response.facts.authorization, request.obligation)
+    ? describeHighRiskAuthorization(response.facts.authorization, request)
     : null;
   return <dialog ref={dialog} className="hc-response-review workspace-modal" aria-label="审阅正式回应"
     onCancel={event => { event.preventDefault(); event.stopPropagation(); onClose(); }}
@@ -3754,7 +3825,7 @@ function HumanResponseReview({ request, response, pending, onClose, onConfirm }:
     {authSummary ? (
       <section className="hc-auth-summary-card" aria-label="本次授权范围与后果">
         <div className="hc-auth-summary-head">
-          <span className="hc-auth-tag">单次专项授权</span>
+          <span className="hc-auth-tag">{authSummary.tagLabel}</span>
           <b>{authSummary.capabilityLabel}</b>
         </div>
         <ul className="hc-auth-scope-list">
@@ -4160,12 +4231,12 @@ function PermissionForm({
     }
   };
 
-  const authDescription = describeHighRiskAuthorization(authorization, request.obligation);
+  const authDescription = describeHighRiskAuthorization(authorization, request);
   return (
     <>
       <section className="hc-auth-summary-card" aria-label="授权范围与操作后果说明">
         <div className="hc-auth-summary-head">
-          <span className="hc-auth-tag">高风险单次授权</span>
+          <span className="hc-auth-tag">{authDescription.tagLabel}</span>
           <b>{authDescription.capabilityLabel}</b>
         </div>
         <ul className="hc-auth-scope-list">
@@ -4180,7 +4251,7 @@ function PermissionForm({
           </details>
         ) : null}
       </section>
-      <p className="hc-permission-summary">点击“接受”后仍会弹出二次审阅确认窗口；只有在你明确确认后才会签发本次单次授权。</p>
+      <p className="hc-permission-summary">{authDescription.reviewLead}</p>
       <div className="hc-permission-actions" aria-busy={authorizationPending || disabled}>
         <button type="button" className="allow" disabled={disabled || authorizationPending || !capability} onClick={() => reviewAuthorization(accept)}>
           {authorizationPending ? "正在提交…" : "接受"}

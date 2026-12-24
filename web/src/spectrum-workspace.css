@@ -128,24 +128,38 @@ html:has(.status-home), body:has(.status-home), #root:has(.status-home) { height
   .status-home main { padding-top: 30px; }
 }
 @media (max-width: 650px) {
-  .status-home-header { min-height: 76px; padding-inline: 20px; }
-  .status-home-header nav { gap: 16px; }
+  .status-home-header { min-height: 60px; padding-block: 10px; padding-inline: 16px; gap: 8px; }
+  .status-home-header nav { gap: 16px; padding-block: 2px; }
   .status-home-header nav > a:nth-child(2) { display: none; }
-  .status-home-header nav a { font-size: 11px; gap: 7px; }
+  .status-home-header nav a { font-size: 11.5px; gap: 7px; }
   .status-home-header > a:first-child b { font-size: 14px; }
   .status-home-header > a:first-child small { font-size: 8px; letter-spacing: 0; }
-  .status-home main { padding: 27px 18px; }
-  .status-home-intro { margin-bottom: 24px; }
-  .status-home-intro h2 { font-size: 27px; }
-  .status-home-intro h2 span { font-size: 16px; margin-left: 7px; }
+  .status-home main { padding: 14px 14px 32px; }
+  .status-home-intro { margin-bottom: 12px; }
+  .status-home-intro .home-eyebrow { margin-bottom: 4px; font-size: 11px; }
+  .status-home-intro h2 { font-size: 22px; }
+  .status-home-intro h2 span { font-size: 14px; margin-left: 6px; }
   .status-home-intro .home-intro-note { display: none; }
-  .status-home-current { padding: 20px 17px 0; border-radius: 20px; }
-  .home-task-panel { grid-template-columns: 1fr; margin-top: 19px; padding: 23px 0; gap: 24px; }
-  .home-task-details { border-left: 0; border-top: 1px solid var(--line); padding: 20px 0 0; }
-  .status-home-links { grid-template-columns: 1fr; gap: 10px; margin-top: 16px; }
-  .status-home-links a { padding: 19px; }
+  .status-home-current { display: flex; flex-direction: column; gap: 16px; padding: 16px 15px 16px; border-radius: 18px; }
+  .home-task-panel { order: -1; grid-template-columns: 1fr; margin-top: 0; padding: 0; border-top: 0; gap: 14px; }
+  .status-home h1 { font-size: 19px; line-height: 1.38; }
+  .status-home-primary { margin-top: 12px; gap: 8px; }
+  .status-home .status-home-primary-link { min-height: 38px; padding: 8px 14px; font-size: 13px; }
+  .status-home-response { min-height: 38px; }
+  .home-task-details { border-left: 0; border-top: 1px solid var(--line-subtle); padding: 14px 0 0; }
+  .status-home-facts { gap: 8px; margin-top: 10px; }
+  .status-home-facts > div { grid-template-columns: 78px minmax(0, 1fr); gap: 8px; }
+  .status-home-current > .research-spectrum { padding: 12px; border-radius: 14px; }
+  .status-home-current .spectrum-caption { margin-bottom: 6px; }
+  .status-home-current .spectrum-chart { height: 42px; margin: 6px 0 8px; }
+  .status-home-current .spectrum-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .status-home-current .spectrum-stage { padding: 9px 9px 8px; border-radius: 11px; }
+  .status-home-current .spectrum-stage-name { font-size: 15px; }
+  .status-home-current .spectrum-stage-description { display: none; }
+  .status-home-links { grid-template-columns: 1fr; gap: 10px; margin-top: 14px; }
+  .status-home-links a { padding: 16px; }
   .status-home-links p { margin-top: 5px; }
-  .status-home-footer { padding-top: 22px; gap: 8px; }
+  .status-home-footer { padding-top: 18px; gap: 10px; }
 }
 @media (max-width: 600px) {
   .lumen-shell { display: block; padding: 8px 8px calc(80px + env(safe-area-inset-bottom)); }

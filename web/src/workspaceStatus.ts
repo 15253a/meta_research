@@ -8,16 +8,15 @@ import type { RootConversationContext } from "./RootConversations";
 export function useWorkspaceStatus(active: boolean) {
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
   const [error, setError] = useState(false);
-  const triggerRef = useRef<() => void>(() => undefined);
+  const triggerRef = useRef<() => Promise<void>>(async () => undefined);
   useEffect(() => {
-    if (!active) { triggerRef.current = () => undefined; return; }
+    if (!active) { triggerRef.current = async () => undefined; return; }
     let stopped = false;
-    let running = false;
+    let inFlight: Promise<void> | null = null;
     let failures = 0;
     let timer: number | undefined;
-    const load = async () => {
-      if (stopped || running) return;
-      running = true;
+    const runFetch = async () => {
+      if (stopped) return;
       window.clearTimeout(timer);
       try {
         const next = await readStatus();
@@ -33,18 +32,29 @@ export function useWorkspaceStatus(active: boolean) {
       } catch {
         if (!stopped) { setError(true); failures += 1; }
       } finally {
-        running = false;
-        if (!stopped) timer = window.setTimeout(load, failures ? Math.min(5_000 * 2 ** Math.min(failures - 1, 3), 30_000) : 5_000);
+        if (!stopped) timer = window.setTimeout(() => void load(), failures ? Math.min(5_000 * 2 ** Math.min(failures - 1, 3), 30_000) : 5_000);
       }
     };
-    triggerRef.current = () => { void load(); };
+    const load = async (): Promise<void> => {
+      if (stopped) return;
+      if (inFlight) {
+        await inFlight;
+        if (stopped) return;
+      }
+      const p = runFetch().finally(() => {
+        if (inFlight === p) inFlight = null;
+      });
+      inFlight = p;
+      await p;
+    };
+    triggerRef.current = () => load();
     const onVisible = () => { if (!document.hidden) void load(); };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("online", onVisible);
     void load();
     return () => {
       stopped = true; window.clearTimeout(timer);
-      triggerRef.current = () => undefined;
+      triggerRef.current = async () => undefined;
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onVisible);
     };

@@ -140,6 +140,10 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
   const filters = scope[scope.length - 1]?.filters;
   const queryRevisions = useRef(new Map<string, string>());
   const lastHardScopeRef = useRef<string | null>(null);
+  const lastLocalRevisionRef = useRef(revision);
+  const listVersionRef = useRef(0);
+  const humanExpandedRef = useRef(false);
+  const originalHeadingRef = useRef<HTMLHeadingElement>(null);
   function expand(name: string, filters: Record<string, string>) {
     setScopes(value => ({ ...value, [entry]: [...scope, { name, filters }] }));
     setOffsets(value => ({ ...value, [entry]: [0] }));
@@ -147,12 +151,27 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
   useEffect(() => {
     const hardScopeKey = JSON.stringify([entry, questRef, query, offset, filters]);
     const isHardChange = lastHardScopeRef.current !== hardScopeKey;
+    const isLocalRevisionChange = lastLocalRevisionRef.current !== revision;
     lastHardScopeRef.current = hardScopeKey;
+    lastLocalRevisionRef.current = revision;
+    // Preserve already-expanded human pagination against background snapshot refresh ticks.
+    if (!isHardChange && !isLocalRevisionChange && entry === "human" && humanExpandedRef.current) {
+      return;
+    }
+    listVersionRef.current += 1;
+    requestPage.current?.abort();
+    guidancePage.current?.abort();
+    setRequestBusy(false);
+    setGuidanceBusy(false);
+    if (isHardChange || isLocalRevisionChange) {
+      humanExpandedRef.current = false;
+    }
     if (isHardChange) {
-      setPage(null); setSelected(null); setReaderRoot(null); setBody(""); setBodyMeta(null); bodyRequest.current?.abort(); requestPage.current?.abort(); guidancePage.current?.abort(); setRequestBusy(false); setRequestError(null); setGuidanceBusy(false); setGuidanceError(null);
+      setPage(null); setSelected(null); setReaderRoot(null); setBody(""); setBodyMeta(null); bodyRequest.current?.abort(); setRequestError(null); setGuidanceError(null);
     }
     if (!questRef) return;
     const controller = new AbortController();
+    const expectedVersion = listVersionRef.current;
     if (isHardChange) setBusy(true); else setSoftRefreshing(true);
     setError(null);
     const queryKey = JSON.stringify([entry, questRef, query, filters]);
@@ -160,14 +179,18 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
     fetchResearchLibrary(entry, questRef, query, offset, controller.signal,
       { ...filters, ...(queryRevision ? { query_revision: queryRevision } : {}) }).then(value => {
       if (!Array.isArray(value.items)) throw new Error("research_library_response_invalid");
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
         if (value.query_revision) queryRevisions.current.set(queryKey, value.query_revision);
         setPage(value);
       }
     }).catch(caught => {
-      if (!controller.signal.aborted) setError(String(caught instanceof Error ? caught.message : caught));
+      if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
+        setError(String(caught instanceof Error ? caught.message : caught));
+      }
     }).finally(() => {
-      if (!controller.signal.aborted) { setBusy(false); setSoftRefreshing(false); }
+      if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
+        setBusy(false); setSoftRefreshing(false);
+      }
     });
     return () => controller.abort();
   }, [entry, questRef, query, offset, revision, refreshRevision, filters]);
@@ -176,27 +199,43 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
     if (!questRef || page?.guidance_next_offset == null || !page.guidance_query_revision) return;
     guidancePage.current?.abort();
     const controller = new AbortController(); guidancePage.current = controller;
+    const expectedVersion = listVersionRef.current;
     setGuidanceBusy(true); setGuidanceError(null);
     try {
       const next = await fetchResearchLibrary("human", questRef, query, 0, controller.signal, {
         guidance_offset: String(page.guidance_next_offset), guidance_query_revision: page.guidance_query_revision,
       });
-      if (!controller.signal.aborted) setPage(prior => prior ? { ...prior, items: [...prior.items, ...next.items], guidance_next_offset: next.guidance_next_offset, guidance_query_revision: next.guidance_query_revision } : prior);
+      if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
+        humanExpandedRef.current = true;
+        setPage(prior => prior ? { ...prior, items: [...prior.items, ...next.items], guidance_next_offset: next.guidance_next_offset, guidance_query_revision: next.guidance_query_revision } : prior);
+      }
     } catch (caught) {
-      if (!controller.signal.aborted) setGuidanceError(String(caught instanceof Error ? caught.message : caught));
-    } finally { if (!controller.signal.aborted) setGuidanceBusy(false); }
+      if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
+        setGuidanceError(String(caught instanceof Error ? caught.message : caught));
+      }
+    } finally {
+      if (guidancePage.current === controller) setGuidanceBusy(false);
+    }
   }
   async function moreRequests() {
     if (!questRef || !page?.request_next_cursor) return;
     requestPage.current?.abort();
     const controller = new AbortController(); requestPage.current = controller;
+    const expectedVersion = listVersionRef.current;
     setRequestBusy(true); setRequestError(null);
     try {
       const next = await fetchResearchLibrary("human", questRef, query, 0, controller.signal, { request_cursor: page.request_next_cursor });
-      if (!controller.signal.aborted) setPage(prior => prior ? { ...prior, items: [...prior.items, ...next.items], request_next_cursor: next.request_next_cursor } : prior);
+      if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
+        humanExpandedRef.current = true;
+        setPage(prior => prior ? { ...prior, items: [...prior.items, ...next.items], request_next_cursor: next.request_next_cursor } : prior);
+      }
     } catch (caught) {
-      if (!controller.signal.aborted) setRequestError(String(caught instanceof Error ? caught.message : caught));
-    } finally { if (!controller.signal.aborted) setRequestBusy(false); }
+      if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
+        setRequestError(String(caught instanceof Error ? caught.message : caught));
+      }
+    } finally {
+      if (requestPage.current === controller) setRequestBusy(false);
+    }
   }
   async function read(reader: ResearchContentReader, name: string, next = 0) {
     if (!questRef) return;
@@ -416,7 +455,7 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
           </nav>
         </div>
         <section className="library-original" aria-live="polite">
-          <h4>{selected?.name ?? t("精确原文", "Exact original")}</h4>
+          <h4 ref={originalHeadingRef} tabIndex={-1}>{selected?.name ?? t("精确原文", "Exact original")}</h4>
           {!selected ? <p className="library-muted">{t("选择一份材料，阅读保留的原始内容。", "Choose material to read its preserved content.")}</p> : (() => {
             const activeEntryPath = (typeof bodyMeta?.entry_path === "string" && bodyMeta.entry_path)
               ? bodyMeta.entry_path
@@ -424,11 +463,15 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
             const rootInfo = readerRoot ?? { name: selected.name, reader: stripReaderEntryPath(selected.reader) };
             const dirCrumbs = buildDirectoryBreadcrumbs(rootInfo.name, activeEntryPath);
             const parentCrumb = dirCrumbs.length > 1 ? dirCrumbs[dirCrumbs.length - 2] : null;
+            const focusOriginalHeading = () => {
+              requestAnimationFrame(() => originalHeadingRef.current?.focus({ preventScroll: true }));
+            };
             const navigateToCrumb = (crumb: DirectoryBreadcrumb) => {
               const targetReader = crumb.entryPath
                 ? withReaderEntryPath(rootInfo.reader, crumb.entryPath)
                 : rootInfo.reader;
               void read(targetReader, crumb.entryPath ?? rootInfo.name, 0);
+              focusOriginalHeading();
             };
             const custodyLabel = describeCustody(typeof bodyMeta?.custody === "string" ? bodyMeta.custody : null, language);
             const subtreeSizeLabel = typeof bodyMeta?.subtree_bytes === "number" ? formatByteSize(bodyMeta.subtree_bytes) : "";
@@ -474,7 +517,7 @@ export function ResearchLibrary({ questRef, questionRef, refreshRevision = 0 }: 
                 <ul className="library-dir-list">
                   {(Array.isArray(bodyMeta.items) ? bodyMeta.items as { path: string; kind?: string; size?: number; reader?: ResearchContentReader }[] : []).map(value => (
                     <li key={value.path} className="library-dir-row">
-                      <button type="button" className="library-dir-item-btn" onClick={() => void read(value.reader ?? withReaderEntryPath(selected.reader, value.path), value.path)}>
+                      <button type="button" className="library-dir-item-btn" onClick={() => { void read(value.reader ?? withReaderEntryPath(selected.reader, value.path), value.path); focusOriginalHeading(); }}>
                         <span className="library-dir-item-kind" aria-hidden="true">{value.kind === "directory" ? "▸" : "·"}</span>
                         <span className="library-dir-item-name">{value.kind === "directory" ? `${value.path}/` : value.path}</span>
                       </button>

@@ -275,25 +275,38 @@ function sessionScope(session: RootSession, context: RootConversationContext) {
   return session.scope_label || "Quest 资料会话";
 }
 
-export function RootConversations({ model, connected, polling = false, targetRetry, overviewTargets, onHide, onReturnCurrent }: {
-  model: Model; connected: boolean; polling?: boolean; targetRetry?: TargetRetryObservation | null; overviewTargets?: readonly OverviewCycleTarget[]; onHide?: () => void; onReturnCurrent?: () => void;
+export function RootConversations({ model, connected, polling = false, targetRetry, overviewTargets, onRefreshStatus, onHide, onReturnCurrent }: {
+  model: Model; connected: boolean; polling?: boolean; targetRetry?: TargetRetryObservation | null; overviewTargets?: readonly OverviewCycleTarget[]; onRefreshStatus?: () => void | Promise<void>; onHide?: () => void; onReturnCurrent?: () => void;
 }) {
   const foreground = model.context.foreground;
   const authBlocks = findAuthoritativeBlocksForStage(model.context.authoritativeBlocks, model.selectedStage ?? foreground?.stage);
   const hardBlockAlerts = findHardBlockAlerts(model.context.checks, foreground, model.context.healthAlerts);
   const hardBlock = hardBlockAlerts[0] ?? null;
   const blockLockRef = useRef(createBlockCardLockController());
+  const submittedBlockGensRef = useRef<Set<string>>(new Set());
   const [lockedBlockActions, setLockedBlockActions] = useState<Record<string, string>>({});
+  const [submittedBlockGens, setSubmittedBlockGens] = useState<Record<string, boolean>>({});
   const [blockErrors, setBlockErrors] = useState<Record<string, string>>({});
   const [blockFeedback, setBlockFeedback] = useState<Record<string, string>>({});
   const handleBlockAction = async (block: AuthoritativeBlock, action: string) => {
+    const genKey = `${block.block_id}:${block.generation}`;
+    if (submittedBlockGensRef.current.has(genKey)) return;
     if (!blockLockRef.current.tryAcquire(block.block_id, action)) return;
     setLockedBlockActions(blockLockRef.current.snapshot());
     setBlockErrors(prev => { const next = { ...prev }; delete next[block.block_id]; return next; });
     setBlockFeedback(prev => { const next = { ...prev }; delete next[block.block_id]; return next; });
     try {
-      await resolveAuthoritativeBlockWithRefresh(block, action, model.refresh);
-      setBlockFeedback(prev => ({ ...prev, [block.block_id]: "已提交恢复操作，正在同步最新状态…" }));
+      const result = await resolveAuthoritativeBlockWithRefresh(block, action, async () => {
+        model.refresh();
+        await onRefreshStatus?.();
+      });
+      if (result === null) {
+        setBlockFeedback(prev => ({ ...prev, [block.block_id]: "该阻塞项状态已变化，正在刷新最新状态…" }));
+      } else {
+        submittedBlockGensRef.current.add(genKey);
+        setSubmittedBlockGens(prev => ({ ...prev, [genKey]: true }));
+        setBlockFeedback(prev => ({ ...prev, [block.block_id]: "已提交恢复操作，正在同步最新状态…" }));
+      }
     } catch (error) {
       setBlockErrors(prev => ({ ...prev, [block.block_id]: error instanceof Error ? error.message : "unlock_failed" }));
     } finally {
@@ -383,14 +396,16 @@ export function RootConversations({ model, connected, polling = false, targetRet
     })}</nav> : null}
     {authBlocks.length > 0 ? <div className="authoritative-block-list root-auth-blocks" role="region" aria-label="需要你确认恢复的阻塞项" data-testid="research-authoritative-blocks">
       {authBlocks.map(block => {
+        const genKey = `${block.block_id}:${block.generation}`;
         const activeAction = lockedBlockActions[block.block_id] ?? null;
-        const cardLocked = activeAction !== null;
+        const alreadySubmitted = Boolean(submittedBlockGens[genKey]);
+        const cardLocked = activeAction !== null || alreadySubmitted;
         const cardError = blockErrors[block.block_id] ?? null;
         const cardFeedback = blockFeedback[block.block_id] ?? null;
         const scopeLabel = block.scope_kind === "stage" ? "阶段推进" : block.scope_kind === "target" ? "工作项" : "共享资源";
         return (
           <article
-            key={`${block.block_id}:${block.generation}`}
+            key={genKey}
             className="authoritative-block-card"
             data-submitting={cardLocked ? "true" : "false"}
             aria-busy={cardLocked}
@@ -472,9 +487,9 @@ function RootTargetMetricsCard({ target }: { target: OverviewCycleTarget }) {
         </tbody>
       </table> : null}
       {rows.length > 4 ? <button type="button" className="timeline-metrics-expand" onClick={() => setExpanded(open => !open)}>
-        {expanded ? "收起指标明细" : `展开全部 ${rows.length} 组指标`}
+        {expanded ? "收起指标明细" : `展开全部 ${rows.length} 条记录`}
       </button> : null}
-      {totalCount > rows.length ? <p className="timeline-metrics-truncated tabular-nums">共 {totalCount} 组精确指标，当前预览前 {rows.length} 组。</p> : null}
+      {totalCount > rows.length ? <p className="timeline-metrics-truncated tabular-nums">共 {totalCount} 条运行记录，已载入 {rows.length} 条，当前展示 {shown.length} 条。</p> : null}
       {target.research_note_excerpt ? <p className="timeline-target-note">{target.research_note_excerpt}</p> : null}
     </div>
   </details>;
