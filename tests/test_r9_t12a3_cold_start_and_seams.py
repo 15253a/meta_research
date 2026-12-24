@@ -58,7 +58,7 @@ from test_target_root_finalizer import _EvidenceReader, _root_finalizer_fixture
 from test_two_cycle_actual_work import _finish_stage, _ready_existing
 
 
-_HEX64_RE = re.compile(r"\b[0-9a-f]{64}\b", re.IGNORECASE)
+_HEX64_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", re.IGNORECASE)
 
 
 def _assert_zero_hex64(value: object, *, path: str = "$") -> None:
@@ -1109,3 +1109,12 @@ def test_12a_seam_3_updated_skills_and_ops_pass_enhanced_drift_gates(tmp_path: P
             assert tables == [], f"Internal DB table leak {tables} in live op {op_id}"
     finally:
         runtime.close()
+
+
+def test_zero_hex64_guard_catches_prefixed_hashes() -> None:
+    sample_hex = "a1b2c3d4" * 8
+    with pytest.raises(AssertionError, match="64-hex leaked in value"):
+        _assert_zero_hex64({"ref": f"asset_{sample_hex}"})
+    with pytest.raises(AssertionError, match="64-hex leaked in key"):
+        _assert_zero_hex64({f"version_{sample_hex}": "ok"})
+    _assert_zero_hex64({"ref": "asset_k9m2p4q7r1s3", "items": ["ok", "M1"]})

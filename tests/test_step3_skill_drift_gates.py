@@ -80,6 +80,7 @@ _RETIRED_TOKENS = (
     "accepted_question 六字段",
     "六字段 Proposal",
     "六字段研究问题",
+    "six-field Question",
 )
 _ROUTES_SCHEMA_RE = re.compile(r'"routes"|`routes`|routes\[\]|\broutes\s*:')
 _INTERNAL_DB_TABLE_RE = re.compile(r"\b(?:rg|rm|ar|hc|ae)_[a-z][a-z0-9_]+\b")
@@ -502,20 +503,54 @@ def test_gate_b5_python_prompts_retired_terms_zero() -> None:
     import textwrap
 
     from meta_research import (
+        companion,
         context_presentation,
         manual_creation,
         research_guidance,
         rg_overview,
         root_capabilities,
         system_prompt,
+        timeline_summary_provider,
     )
+
+    rendered_stage_context = context_presentation.stage_context_json(
+        "idea",
+        {
+            "literature": context_presentation.literature_reference(
+                {
+                    "records": [
+                        {"title": f"Paper {idx}", "summary": "Key finding"}
+                        for idx in range(25)
+                    ]
+                }
+            ),
+            "prior_cycles": [
+                {"cycle_index": idx, "note": f"Cycle {idx}"}
+                for idx in range(15)
+            ],
+        },
+        context_pack_ref="cp:gate-b5",
+        context_pack_hash="0" * 64,
+    )
+    assert '"truncated":true' in rendered_stage_context
+    assert '"records_preview"' in rendered_stage_context
 
     samples: list[tuple[str, str]] = [
         ("RESEARCH_SYSTEM_PROMPT", system_prompt.RESEARCH_SYSTEM_PROMPT),
         ("DEEPFETCH_SYSTEM_PROMPT", root_capabilities.DEEPFETCH_SYSTEM_PROMPT),
         ("ACQUISITION_SYSTEM_PROMPT", root_capabilities.ACQUISITION_SYSTEM_PROMPT),
         ("STAGE_CONTEXT_DELIVERY_GUIDANCE", context_presentation.STAGE_CONTEXT_DELIVERY_GUIDANCE),
+        ("rendered_stage_context_idea", rendered_stage_context),
         ("companion_reference_instructions", research_guidance.companion_reference_instructions("companion")),
+        ("manual_creation_deepfetch_auto_draft", manual_creation._DEEPFETCH_AUTO_DRAFT_DEFAULT_MESSAGE),
+        (
+            "manual_creation_drafting_instruction_generate",
+            json.dumps(manual_creation._manual_drafting_instruction(generate_proposal=True), ensure_ascii=False),
+        ),
+        (
+            "manual_creation_drafting_instruction_discuss",
+            json.dumps(manual_creation._manual_drafting_instruction(generate_proposal=False), ensure_ascii=False),
+        ),
         ("bundle_skill_instructions", bundle_skill._bundle_skill_instructions()),
         ("bundle_output_assembly_prompt", bundle_skill._bundle_output_assembly_prompt()),
         (
@@ -552,8 +587,12 @@ def test_gate_b5_python_prompts_retired_terms_zero() -> None:
         ("plan_skill.generate_draft", plan_skill.CodexPlanSkillAdapter.generate_draft),
         ("bundle_skill.generate_draft", bundle_skill.CodexBundleSkillAdapter.generate_draft),
         ("bundle_skill.propose_target_batch", bundle_skill.CodexBundleSkillAdapter.propose_target_batch),
+        ("bundle_skill.schedule_targets", bundle_skill.CodexBundleSkillAdapter.schedule_targets),
         ("reasoning_skill.generate_draft", reasoning_skill.CodexReasoningSkillAdapter.generate_draft),
-        ("manual_creation.record_deepfetch_succeeded", manual_creation.ManualQuestionCreation.record_deepfetch_succeeded),
+        ("companion.reply", companion.CodexCompanionAdapter.reply),
+        ("companion.overflow_repair", companion.CodexCompanionAdapter._build_reply_overflow_repair_prompt),
+        ("timeline_summary._provider_argv", timeline_summary_provider.CodexTimelineSummaryAdapter._provider_argv),
+        ("timeline_summary.summarize", timeline_summary_provider.CodexTimelineSummaryAdapter.summarize),
     ):
         samples.append((label, _prompt_literals(fn)))
 
@@ -564,7 +603,10 @@ def test_gate_b5_python_prompts_retired_terms_zero() -> None:
                 hits.append(f"{label}: retired token {token!r}")
         if _ROUTES_SCHEMA_RE.search(text_body):
             hits.append(f"{label}: retired routes schema token")
-    assert hits == [], f"Retired tokens found in Python prompts: {hits}"
+        for table_name in _INTERNAL_DB_TABLE_RE.findall(text_body):
+            if table_name != "rg_overview":
+                hits.append(f"{label}: internal db table {table_name!r}")
+    assert hits == [], f"Retired tokens or internal table leaks found in Python prompts: {hits}"
 
 
 def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(

@@ -65,7 +65,6 @@ def bounded_list(values: list | tuple, *, limit: int = CATALOG_LIMIT,
     return {"items": items, "total_count": len(values), "shown_count": len(items),
             "truncated": len(items) < len(values),
             "next_item_index": len(items) if len(items) < len(values) else None,
-            "offset_unit": "utf8_bytes",
             "reader": reader}
 
 
@@ -363,7 +362,7 @@ def stage_context_view(stage: str, context_pack: dict, *, context_pack_ref: str,
                 # still carry their own exact reader and truncation marker.
                 return transformed
             page.update(total_count=len(value), truncated=True,
-                        next_item_index=page["shown_count"], offset_unit="utf8_bytes")
+                        next_item_index=page["shown_count"])
             mark_preview(path)
             return page
         if isinstance(value, dict):

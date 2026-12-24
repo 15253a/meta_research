@@ -68,6 +68,31 @@ PROPOSAL_CONFIRMATION_KIND = "manual_question_proposal_confirmation"
 CANCEL_RECEIPT_KIND = "manual_question_creation_cancellation"
 DEEPFETCH_REQUEST_RECEIPT_KIND = "deepfetch_run_request"
 QUESTION_FIELDS = tuple(QUESTION_FIELD_MAX_LENGTHS)
+_DEEPFETCH_AUTO_DRAFT_DEFAULT_MESSAGE = "请结合文献检索结果生成完整的五字段研究问题草稿。"
+
+
+def _manual_drafting_instruction(*, generate_proposal: bool) -> dict[str, object]:
+    return {
+        "instruction": (
+            "Return a complete five-field Question Proposal JSON draft for human review "
+            "and editing in the form; never claim to confirm or create the Question."
+            if generate_proposal
+            else "Discuss and suggest changes to the five-field Question draft; "
+            "never claim to edit or confirm it directly."
+        ),
+        **(
+            {
+                "generate_proposal": True,
+                "output_format": (
+                    "Return native structured object {reply, proposal} where proposal has "
+                    "title, objective, completion_criteria (required), "
+                    "background, scope_and_constraints (optional, default empty string)."
+                ),
+            }
+            if generate_proposal
+            else {}
+        ),
+    }
 MAX_SEED_INTENT_LENGTH = 12_000
 MAX_ACCEPTED_MATERIAL_BINDINGS = 100
 _PSEUDO_VALUES = QUESTION_PLACEHOLDER_VALUES
@@ -1986,7 +2011,7 @@ class ManualQuestionCreation:
             self.send_drafting_message(
                 str(context.context_ref),
                 expected_basis_hash=research_basis_hash,
-                message=str(decoded_scope.get("intent") or "请结合文献检索结果生成完整的五字段研究问题草稿。"),
+                message=str(decoded_scope.get("intent") or _DEEPFETCH_AUTO_DRAFT_DEFAULT_MESSAGE),
                 idempotency_key="auto-draft:" + request_ref,
                 draft_fields=(
                     decoded_scope.get("draft_fields")
@@ -2210,26 +2235,8 @@ class ManualQuestionCreation:
                     "confirmed_seed_hash": row.seed_hash,
                     "research_basis_hash": row.research_basis_hash,
                     "current_submitted_proposal": proposal,
-                    "instruction": (
-                        "Return a complete six-field Question Proposal JSON draft for human review "
-                        "and editing in the form; never claim to confirm or create the Question."
-                        if generate_proposal
-                        else "Discuss and suggest changes to the five-field Question draft; "
-                        "never claim to edit or confirm it directly."
-                    ),
+                    **_manual_drafting_instruction(generate_proposal=generate_proposal),
                     **({"draft_fields": draft_fields} if draft_fields is not None else {}),
-                    **(
-                        {
-                            "generate_proposal": True,
-                            "output_format": (
-                                "Return native structured object {reply, proposal} where proposal has "
-                                "title, objective, completion_criteria (required), "
-                                "background, scope_and_constraints (optional, default empty string)."
-                            ),
-                        }
-                        if generate_proposal
-                        else {}
-                    ),
                 }
                 material_basis = self._material_basis(row, require_current=False)
                 if material_basis is not None:
