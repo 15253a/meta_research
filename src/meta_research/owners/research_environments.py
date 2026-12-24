@@ -826,7 +826,6 @@ class ResearchEnvironmentOwnerMixin:
             next_offset=next_offset,
             query_revision=revision,
             kind=operation,
-            offset_unit="items",
         )
 
     def reconcile_environment_operation(self, *, operation, idempotency_key):

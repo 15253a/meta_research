@@ -20,7 +20,7 @@ Plan 正常接收本轮前一 Idea 接纳的一份完整 `IdeaSet`；跳过 Idea
 
 ## 本轮重心
 
-`cycle_focus` 是前驱 Reasoning 在 `next_cycle` 中给出的本轮粗粒度研究重心，同源传递给本轮各阶段与 Target，不改写 Question 六字段正文。首轮沿创建/启动起步意图（未提供时由首根记入既有 notes 前传），技术恢复沿原来源。
+`cycle_focus` 是前驱 Reasoning 在 `next_cycle` 中给出的本轮粗粒度研究重心，同源传递给本轮各阶段与 Target，不改写 Question 五字段正文。首轮沿创建/启动起步意图（未提供时由首根记入既有 notes 前传），技术恢复沿原来源。
 
 ## 新问题与后继 Cycle
 

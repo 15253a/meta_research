@@ -5,16 +5,15 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 
 # Bundle：组织实际研究
 
-在已接纳 FormalPlan 内按通用科研骨架（`Implementation → Run → Evaluation`，`Target × Baseline` 正交）滚动组织 Target 派发与资源整理；Target 按 `target-execution`、`measurement_contract` 与 `result_schema` 实施并交由 `Owner` 接纳 `TargetRun` 与 `TargetCommit`。本阶段保持 Plan 承诺与 `cycle_focus` 原文，取舍与后续新 Question 线索写入 `notes`。
+在已接纳 FormalPlan 内按通用科研骨架（`Implementation → Run → Evaluation`，`Target × Baseline` 正交）滚动组织 Target 派发与资源整理；Target 按 `target-execution` 与冻结的 `evaluation_protocol` 实施并交由 `Owner` 接纳 `TargetRun` 与 `TargetCommit`。本阶段保持 Plan 承诺与 `cycle_focus` 原文，时间预算仅作软估计（Appetite），取舍与后续新 Question 线索写入 `notes`。
 
 ## 1. 角色、输入与输出 Union
 
 首轮收 FormalPlan、`selected_evidence_bindings`、Question、Goal、inbox 与 `rg_overview`；后续收 `frontier`、在途状态与已结算结果。按回合输出：
-- **首轮 (`primary`)**：输出 `propose_targets`（首批 8 键 `TargetSpec` 列表：`label / brief_keys[] / depends_on[] / input_refs[] / reference_baseline_refs[] / risk_class / evaluation_protocol / guidance`；`input_refs[]` 接纳单层 `dataset_*`、`environment_*`、`asset_version_*`、`target_commit_*`、`M1/M2`、`content_selection_<12b36>`，已移除 `routes[]` 与旧版双层快照字段）或 `close_bundle`（支持零派单收口：`brief_reports[]`、`rationale`、`escalation` 默认 `null`）。
-- **调度 (`dispatch`)**：`risk_class="normal"` 且输入就绪的前沿 Target 由系统确定性启动；仅未授权 `high` 风险或 `launch_input_errors` 唤起去噪 `dispatch`（`action`: `"dispatch" | "wait" | "replan_required" | "revise_strategy"`）。
-- **批次 (`target-batch`)**：统一为两动作 **`propose_targets`**（追加 8 键 Target）或 **`close_bundle`**（合并原 `complete_bundle` 与 `replan_required`，产出 6 字段 `BundleReport`：`bundle_report_ref`、`formal_plan_ref`、`target_outcomes` 无 12 条截断、`brief_reports[{brief_key, execution, note}]`、`notes`、`escalation` 必填默认 `null`），唯一去向为 Reasoning。
-
-领域 JSON 不得为 `{}`，且仅禁 5 个系统路由键（`adapter_kind`/`container_image`/`execution_payload`/`provider_registry`/`runtime_binding`；详表见[Bundle 契约](references/contract.md)）。
+- **首轮 (`primary`) 与批次 (`target-batch`)**：统一扁平 5 键 `{action, targets, brief_reports, notes, escalation}`（无外层封装），二选一：
+  - **`propose_targets`**：1..64 个 8 键 `TargetSpec`（`label / brief_keys[] / depends_on[] / input_refs[] / reference_baseline_refs[] / risk_class / evaluation_protocol / guidance`；`input_refs[]` 接纳单层 `dataset_*`、`environment_*`、`asset_version_*`、`target_commit_*`、`M1/M2`、`content_selection_<12b36>`），`brief_reports: null`、非空 `notes`。
+  - **`close_bundle`**：支持零派单或全部 Target 结算后收口，`targets: null`、`brief_reports[{brief_key, execution, note}]` 覆盖全部 `work_briefs`、非空 `notes`、`escalation` 必填（默认 `null`，需协调填 `{kind, reason, details}`，非失败）。产出 6 字段 `BundleReport`，唯一去向为 Reasoning。
+- **调度 (`dispatch`)**：`normal` 且输入就绪的前沿 Target 由系统确定性启动；仅未授权 `high` 风险、瞬时 `launch_input_errors` 或会话换代唤起 `dispatch`（`action`: `"dispatch" | "wait" | "replan_required" | "revise_strategy"`）。
 
 ## 2. 本阶段权限与负边界
 
@@ -28,16 +27,16 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 
-- **Agent 判断**：按 Brief 与复现边界拆 Target（可多 Run 对照），填 `risk_class`（`normal | high`）与 `candidate.implementation_revision_ref`（`null` 或精确指纹）；`measurement_contract` 仅定评价协议，可选附 `reference_baseline_refs` 与 `organization_guidance`。Target 结算后读回完整多 Run 指标与笔记摘要，决定追加、`complete_bundle` 封口或重规划（**仅科学依据需改冻结 Plan 承诺时走 `replan_required`**）。`SemanticBarrier` 不可进 `requires_accepted_labels`。正式 `TargetCommit` 后独立语义复核 `D1/E1/L1` 候选，勾选高价值项调 `research_graph.candidates.promote` 一键入 RG（未选留 RM），接纳结果按需读回确认，后续新 Question 线索写 `notes`/`rationale` 交 Reasoning。可派只读子智能体核验，**严禁子智能体调任何 MCP 写口**（含 `research_graph.candidates.promote`、`human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`agent_runtime.acquisition.request` 与 RG 写口）。
-- **系统判断**：仅守 3 底线（合法 Brief 映射、DAG 无环、封口无在途）；执行后计算代码指纹、协调派发并确定性建 `BundleReport`。
+- **Agent 判断**：按 `work_briefs` 与复现边界拆 Target（可多 Run 对照），填 `risk_class`（`normal | high`）、`evaluation_protocol`、`guidance` 与可选 `reference_baseline_refs`。Target 结算后读回完整多 Run 指标与笔记摘要，逐 `brief_key` 评价 `execution`（`full | partial | none`），按研究价值决定继续 `propose_targets` 或 `close_bundle`（需上层调整时附 `escalation`；不得因软时长机械截断高价值线索）。正式 `TargetCommit` 后独立复核 `D1/E1/L1` 候选，高价值项调 `research_graph.candidates.promote` 转正入 RG（未选留 RM），后续新 Question 线索写入 `notes` 交 Reasoning。可派只读子智能体核验，**严禁子智能体调任何 MCP 写口**。
+- **系统判断**：仅守 3 底线（合法 Brief 映射、DAG 无环、封口无在途）；执行后自动计算实现指纹、协调派发并确定性建 `BundleReport`。
 
 ## 4. 关键路由与输出合同直链
 
 Union 速查：`propose_targets | close_bundle`（6 字段 `BundleReport`，零派单可结案，唯一去向 Reasoning）。
-8 键 `TargetSpec`、`risk_class`、`brief_reports`、`SemanticBarrier` 与 `gate-c` 正例见[Bundle 契约](references/contract.md)；滚动操作与 Q3-slim 授权见[Owner 操作](references/owner-operations.md)。
+8 键 `TargetSpec`、`brief_reports`、`dispatch` 与 `gate-c` 正例见[Bundle 契约](references/contract.md)；滚动操作与高风险单工位授权见[Owner 操作](references/owner-operations.md)。
 
 ## 5. 死锁红线与共享参考指针
 
-- **求助与授权红线（Q3-slim）**：已启动 Target 受阻由原根求助，单工位局部故障耗尽由系统发 `barrier.origin="system"` 的 `technical_blocker` 卡入 Bundle Inbox（不锁死 `blocked`）；未启动的 `risk_class="high"` Target 仅传 `{request_kind: "capability_authorization", target_ref, reason?, effect_id?}` 调 `human_request.open`（缺省 `effect_id='cap-auth:{target_ref}'`，`effects.reconcile` 支持按 `target_ref` 定位），正授权按 `(quest_ref, target_ref, target_spec_hash)` 跨换代承接；人类拒绝仅永久阻止该 `target_ref` 并落 `cancelled/authorization_declined` 卡入 Inbox，由 Bundle 自主决定改派安全 `normal` 替代、求助或带缺口 `close_bundle`。查看障碍详情可直接调 `research_memory.content.read({"source_ref": handoff_manifest_ref})`（7 键业务白名单；起跑前无执行无产物取消无 reader）。
-- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；Bundle 重点看 `Dataset`、`Environment`、`Baseline` 与 `Human Interact`。
+- **求助与高风险授权红线**：已启动 Target 受阻由原根求助，单工位局部故障耗尽由系统签发 `barrier.origin="system"` 的 `technical_blocker` 卡入 Inbox；未启动 `high` 风险 Target 仅传 `{request_kind: "capability_authorization", target_ref, reason?, effect_id?}` 调 `human_request.open`（同规格跨换代承接正授权）；人类拒绝仅永久阻止该 `target_ref` 并落 `cancelled/authorization_declined`，由 Bundle 决定改派 `normal` 替代、求助或带缺口 `close_bundle`。障碍详情调 `research_memory.content.read({"source_ref": handoff_manifest_ref})`。
+- **RG 六入口**：Question、Baseline、Dataset、Environment、Literature、Human Interact；重点看 `Dataset`、`Environment`、`Baseline` 与 `Human Interact`。
 - **共享参考**：[研究导航](../references/research-navigation.md) · [研究指导](../references/research-guidance.md) · [人类协作](../references/human-guidance.md) · [Cycle 工作](../references/cycle-work.md) · [材料与保管](../references/materials-and-custody.md)

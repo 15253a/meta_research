@@ -17,7 +17,7 @@ RG 通过 **Question、Baseline、Literature、Environment、Dataset、Human Int
 
 ### 首轮 `rg_overview` 地图语义（`<= 3,072 B` 永不折叠/淘汰）
 
-首轮（及 Bundle 换代新会话）`rg_overview` 是在 64 KiB 预览裁剪完成后挂载的轻量纯 SQL 计数地图（固定 `<= 3,072 B`、零磁盘 IO、永不折叠或丢弃），提供 13 项客观计数、简洁 `guide`（`surfaces`/`flow`）、6 入口 1 句 `for` 定位说明（清晰标注 `D1/E1/L1` 未转正候选在 Target 详情查）与获权静态 `next_reader`：
+首轮（及 Bundle 换代新会话）`rg_overview` 是在 64 KiB 预览裁剪完成后挂载的轻量计数地图（固定 `<= 3,072 B`、零磁盘 IO、永不折叠或丢弃），提供 13 项客观计数、简洁 `guide`（`surfaces`/`flow`）、6 入口 1 句 `for` 定位说明（清晰标注 `D1/E1/L1` 未转正候选在 Target 详情查）与获权静态 `next_reader`：
 - **`status="ready"`**：完整给出 13 项客观计数与 `next_reader`；按计数直接决定进入哪个 `.page` / `.read` 检索，不需先试探空入口。
 - **`status="unavailable"`**：保持同构 13 项计数全 `null` 并附无堆栈 `reason`（如 `overview_build_failed:...`），**绝不假装空 Quest**，直接沿首包获授的六入口分页读库。
 
@@ -36,11 +36,11 @@ RG 六入口与 `assets.page` 的 `query` 均为**词法关键词检索（非语
 
 ## Baseline：复用方法、实施与评价
 
-Target 承担有目的、有实际执行与反馈的科研工作，全部形态统一沿以下通用层级组织：
+**通用 `Baseline` 与 `Target × Baseline` 正交**：MR 中的 `Baseline` **不是**狭窄的算法跑分基线——每次完成的工作（数据清洗、文献调研、环境/仿真器搭建、理论推导、外部方法或自己的前序工作）都是下一次工作的 `Baseline` 演进锚点。`Target` 是派单与工位执行管理轴（带工位、预算、依赖与交卷），`Baseline` 是跨 Target、跨 Cycle 的演进对照轴，二者正交并在 `Run / Evaluation` 处多对多交汇。全部科研形态统一沿以下通用层级组织：
 
 | 对象 | 研究含义 |
 | :--- | :--- |
-| Baseline | 方法的目的、输入输出关系与适用边界。 |
+| Baseline | 通用工作演进基准：方法或过程的目的、输入输出关系与适用边界（不限算法训练）。 |
 | Variant | 采用的具体方案、配方或做法。 |
 | VariantRun | 一次真实执行及实际输入、实现快照、输出产物与反馈。 |
 | Evaluation | 对方案及精确 ProtocolVersion 所定义的评价。 |
@@ -79,7 +79,7 @@ Target 承担有目的、有实际执行与反馈的科研工作，全部形态�
 - 列表与目录发现（含 RG、Human Interact、`assets.page`、`tools.catalog.page`）：统一返回 `PageEnvelope` `{items, total, offset, limit, next_offset}`（默认 `0 / 20`、上限 `25`；`next_offset == null` 判到底，`total == 0` 为无匹配），卡片带 `{ref, label, kind, summary, reader}` 5 键通用摘要头；可选 `qrev_<12位Base36>` `query_revision` 不绑 `offset`/`limit`，若报 `version_stale` 说明数据已更新，省略 `query_revision` 从 `offset=0` 重查。全部 8 个 RG 详情读口（`quest_goal.read`、`question_history.read`、`baselines.read`、`target_formal_results.read`、`formal_results.read`、`datasets.read`、`environments.read`、`literature.read`）在目标不存在或不在当前授权 Quest 范围时统一返回 `{"status": "not_found", "result": null}`（无权 `source_quest_ref` 诚实返回 `access.denied`）。
 - 正文 JSON 与文本文件（含 `research_memory.content.read`、`stage_context.read`、`research_notes.read`、`creation_basis.read`、`human_interaction.read`）：统一使用 `offset` + `limit`（默认 `16384`、上限 `65536`），严守 UTF-8 字符边界（截断或偏移落半字符退参），固定返回 8 键 `BytePageEnvelope` `{source_ref, entry_path, text, offset, next_offset, total_bytes, complete, access_path}`（空文件与末页统一 `complete=true` 且 `next_offset=null`，无宿主机路径置 `null`）。
 - 二进制文件与附件：固定返回 `{source_ref, entry_path, text: null, next_offset: null, complete: true, media_type, total_bytes, access_path, hint}`，**不返回 base64**；`hint` 固定原文为只读原位读取提示；上传二进制按授权范围懒物化原子发布，可通过同权 `/api/v1/research-content/download` 下载。
-- 目录与受管资产直读（`research_memory.content.read`）：目录按单层直接子项返回（子目录在前带递归 `size`、文件在后，`limit > 25` 钳制回显 `25`，复用 `entry_path` 逐层钻入）；受管子树在 `<= 256 MiB` 且 `<= 20,000` 文件时返回只读 `access_path` 供本地直搜，若 `access_path` 为 `null` 且带 `access_path_omitted_reason="subtree_exceeds_limit"`，收窄 `entry_path`（如 `"src"`）即可拿子树路径；单二进制文件免受 256 MiB 目录上限直接返只读路径，未物化受管纯文本单文件 `access_path: null`，`linked_local` 资产附 `custody="linked_local"` 原位直透宿主路径且零缓存。
-- 精确版本与已知身份省略：`research_memory.content.read` 对唯一不可变源（AssetVersion、冻结 LiteratureSnapshot、Question、已接纳 ScientificOutcome、treatment、人类答复/上传、creation_basis）允许省略 `version_ref`（Question 自动绑定最新已接纳正文版本）；多资产/多版本源须由 `ReaderRef` 钉准，绝不猜最新。`stage_context.read` / `research_notes.read` 可省通道已知的 `context_pack_ref`，`agent_runtime.target_run.progress` 可省 `target_ref`（且剥离内部 `handle`，保留可用 `raw_reader`），`creation_basis.read` 无需手抄 64 位 `expected_basis_hash`。
+- 目录与受管资产直读（`research_memory.content.read`）：目录按单层直接子项返回（子目录在前带递归 `size`、文件在后，`limit > 25` 钳制回显 `25`，复用 `entry_path` 逐层钻入）；受管子树在 `<= 256 MiB` 且 `<= 20,000` 文件时返回只读 `access_path` 供本地直搜，若 `access_path` 为 `null` 且带 `access_path_omitted_reason="subtree_exceeds_limit"`，收窄 `entry_path`（如 `"src"`）即可拿子树路径；**3 轮工作区 GC 回收临时目录后，已保留或转正的受管快照仍完整保存在 RM 中，可随时调 `content.read(entry_path=...)` 获取只读 `access_path`**；单二进制文件免受 256 MiB 目录上限直接返只读路径，未物化受管纯文本单文件 `access_path: null`，`linked_local` 资产附 `custody="linked_local"` 原位直透宿主路径且零缓存。
+- 精确版本与已知身份省略：`research_memory.content.read` 对唯一不可变源（AssetVersion、冻结 LiteratureSnapshot、Question、已接纳 ScientificOutcome、treatment、人类答复/上传、creation_basis）允许省略 `version_ref`（Question 自动绑定最新已接纳正文版本）；多资产/多版本源须由 `ReaderRef` 钉准，绝不猜最新。`stage_context.read` / `research_notes.read` 可省通道已知的 `context_pack_ref`，`agent_runtime.target_run.progress` 可省 `target_ref`（且剥离内部 `handle`，保留可用 `raw_reader`），`creation_basis.read` 无需手抄任何 64 位哈希参数。
 - 精确读口收敛：`target_formal_results.read` 返回完整卡 `items[]` 与独立分页产物 `artifacts[]`；`formal_results.read` 统一经 `items[]` 展示不再在顶层重复 `primary`；`assets.lifecycle` 仅在顶层保留一份 `changes[]` 并在 `versions[]` 每项附 `reader`。
 - 上游 4 阶段写 RG 资源、`assets.intake`、`quest_goal.evolve`、`human_guidance.feedback` 或 `human_request.open` 效果未知时，一律以原 `effect_id` 调用纯只读 `effects.reconcile(operation_id, effect_id, ...)` 查回执（续接 `human_request.open` 可条件传 `predecessor_request_ref`；`human_guidance.read`/`.feedback` 可条件传 `delivery_ref`）；普通文献登记与 Target 候选整理流程见[材料与保管](materials-and-custody.md#资源整理与正式登记)、[准确读取与错误](materials-and-custody.md#准确读取与错误)与[Plan 的 Owner 操作](../plan_stage/references/owner-operations.md)。

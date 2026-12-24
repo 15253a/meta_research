@@ -35,11 +35,11 @@ def test_runtime_hashes_and_prompts_with_the_same_prose_contract() -> None:
 def test_packaged_skill_routes_target_execution_to_its_actual_contract() -> None:
     skill = _text("SKILL.md")
     # Main instructions preserve coordination and route execution detail to the
-    # runtime's actual contract; document size and heading counts are not gates.
+    # runtime's actual #09 contract.
     for authority in ("TargetRun", "TargetCommit", "Owner"):
         assert authority in skill
     for contract in (
-        "target-execution", "measurement_contract", "result_schema"
+        "target-execution", "evaluation_protocol", "propose_targets", "close_bundle"
     ):
         assert contract in skill
 
@@ -47,11 +47,10 @@ def test_packaged_skill_routes_target_execution_to_its_actual_contract() -> None
 def test_packaged_references_keep_root_ownership_and_owner_boundaries() -> None:
     contract = _text("references/contract.md")
     owner_operations = _text("references/owner-operations.md")
-    # The prose may be reorganized; retain the current execution and acceptance
-    # concepts rather than obsolete section names or root-exclusive child rules.
+    # Retain current #09 flat 2-action + dispatch execution and acceptance concepts.
     for concept in (
-        "TargetRun", "formal_runs", "TargetCommit", "MetricResult",
-        "StageCommit", "checkpoint_policy", "VariantRun", "EvaluationAttempt",
+        "propose_targets", "close_bundle", "TargetSpec", "TargetCommit",
+        "BundleReport", "brief_reports", "escalation", "dispatch",
     ):
         assert concept in contract
     assert len(owner_operations.strip()) > 0

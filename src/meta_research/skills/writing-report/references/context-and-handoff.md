@@ -7,7 +7,7 @@ Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件�
 直接提供完整要求、输出类型和阶段、受众与用途、语言、选定研究范围、模板和输出位置。人类独立 Writing 的 `scientific_context` 按 3 层全量可达组织：
 - **L1 全局目录（`questions[]`）**：包含本 Quest 的有效 Goal（含当前修订 `background`）、全部 Question 5 字段与 `lifecycle_status`、各 Cycle 目录（清晰区分 `stages_accepted` 与 `stages_skipped`）及精确 `ReaderRef`；目录超过 96 KiB UTF-8 时自动压缩并提供可直接调用的 `continuation_readers`。
 - **L2 统一字节预算装载（`scientific_artifacts[]` 与 `target_outcomes[]`）**：在统一 UTF-8 字节预算内跨题跨轮装载 `idea`（保留 `NoViableCandidate.no_viable`）、`plan`、`bundle`、共享投影器生成的 4+2 态 `TargetOutcomeCard`（保留原始精度指标与尾零）与 `reasoning` 6 字段，优先保住 Reasoning 结论与 Target 原样指标不被旧散文挤出；超大字段完整保留在 `deferred_fields` 对应的精确 `reader` 后。
-- **L3 省哈希直读与笔记读取**：`research_memory.content.read` 支持对 `idea_content_*`、`plan_content_*`、`reasoning_content_*` 及阶段提交（`ae_stage_commits`）省略 `version_ref` 直读；Companion 与 Writing 可通过 `research_memory.research_notes.read`（支持可选 `question_ref` 与获授跨 Quest `source_quest_ref`）读取研究笔记。
+- **L3 省哈希直读与笔记读取**：`research_memory.content.read` 支持对 `idea_content_*`、`plan_content_*`、`reasoning_content_*` 及阶段提交记录省略 `version_ref` 直读；Companion 与 Writing 可通过 `research_memory.research_notes.read`（支持可选 `question_ref` 与获授跨 Quest `source_quest_ref`）读取研究笔记。
 
 按写作要求从全部获授权研究材料中自主取材，沿研究目录查找相关问题、计划、实验、数据、环境、研究结论、文献、研究笔记和人类输入，再按论点读取原件。用户手选材料以只读短路径副本挂载于 `writing-inputs/`（不含内部哈希或回执），用于指定前稿、模板或重点来源；未手选也照常开展取材，页面和首包只是起点。
 
@@ -29,7 +29,7 @@ Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件�
 
 外部内容通过 `assistant.content.generate` 调用（仅面向绑定了外部写作模型的 Companion 会话，以及已配置凭据文件或内容模型环境变量的 Target 开放；未配置或 Companion 处于默认对话/`kind="current"` 时由目录自动隐藏并返回 `writing_model_unconfigured`，上游研究阶段不持有该操作）；按当前用途目录发现操作并取得合同。界面 Writing 的模型选择已绑定普通会话，Companion 调用只传本次需要的 `messages:[{role,content}]`，同根修订沿原选择继续。Target 任务合同没有结构化 `model` 槽位；当 Target 显式获授且已配置时，直接传入非密钥 `config_ref`，或完整 `task_api` `model` 对象（`kind:task_api`、完整 `endpoint`、`model` 名、`protocol`、`api_key_ref` 与可选 `instructions`）。支持 `openai_chat_completions`、`openai_responses`、`anthropic_messages` 三种非流式文本协议（自动跳过 Anthropic `thinking` / `redacted_thinking` 块）；调用说明是非秘密内容要求，不是任意 HTTP 参数、代码或新协议。密钥通过界面独立保存（`writing-*.json`）或受限环境变量（`META_RESEARCH_CONTENT_MODELS` / `META_RESEARCH_CONTENT_CREDENTIALS`）提供，不能读取密钥文件、在原生 shell 重建请求或把密钥放进消息与文件。主文和修订内容均由所选内容模型承担，助手保留核对、排版和文件制作职责。
 
-**安全转发、发前记账与精准报错（零系统自动缩减重试）**：`assistant.content.generate` 失败时直接返回平铺 View 3a `ErrorEnvelope` JSON，键固定为 `code`、`owner`、`effect_status`、`path`、`message`（按需附 `expected`，**无 `details` 包装、无 `correction`、`effect_status="unknown"` 时无 `reconcile_reader`**）：
+**安全转发、发前记账与精准报错（零系统自动缩减重试）**：`assistant.content.generate` 失败时直接返回平铺 `ErrorEnvelope` JSON，键固定为 `code`、`owner`、`effect_status`、`path`、`message`（按需附 `expected`，**无 `details` 包装、无 `correction`、`effect_status="unknown"` 时无 `reconcile_reader`**）：
 - **`context_overflow`**（`code="provider.failed"`、`owner="agent"`、`effect_status="not_applied"`、`path="messages"`）：输入超出所选模型上下文窗口。系统**绝不做自动精简重装重试**；由当前助手自主精简素材或拆段后重新调用。
 - **三协议 `output_truncated`**（`code="output.invalid"`、`owner="agent"`、`effect_status="not_applied"`）：覆盖 Anthropic `stop_reason="max_tokens"`、OpenAI Chat `finish_reason="length"` 与 OpenAI Responses `status="incomplete"` 且 `reason="max_output_tokens"`。系统**绝不把截断残文静默当作成功正文返回**；由当前助手自主缩小单段输出范围或分节续写。
 - **普通请求拒绝（HTTP 400 / 422 `request_rejected`）**：`code="input.invalid"`、`owner="agent"`、`effect_status="not_applied"`、`path="messages"`，检查消息格式与模型协议支持后修正再调。

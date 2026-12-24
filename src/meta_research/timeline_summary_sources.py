@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from sqlalchemy import text
 
 from meta_research.cycle_position import validate_cycle_position
+from meta_research.errors import InvariantViolation
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.recorder_sources import READ_SOURCE
 from meta_research.research_notes import manifest_research_notes, read_note_body
@@ -984,7 +985,12 @@ class TimelineSummarySourceReader:
                 {"ref": handoff_manifest_ref, "target": target_ref},
             ).first()
             if hm is None or (target_cut.get("handoff_hash") and hm.handoff_hash != target_cut["handoff_hash"]):
-                raise OwnerConflict("timeline_summary_target_handoff_binding_invalid")
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="timeline_summary_target_handoff_binding_invalid",
+                    legacy_code="timeline_summary_target_handoff_binding_invalid",
+                )
             handoff = json.loads(hm.handoff_json)
             term = handoff.get("terminal") if isinstance(handoff, dict) else None
             card = project_target_outcome_card(
@@ -1014,7 +1020,12 @@ class TimelineSummarySourceReader:
                 {"ref": intent_ref, "target": target_ref, "prefixed": f"target:{target_ref}"},
             ).first()
             if intent is None or (target_cut.get("decision_hash") and intent.decision_hash != target_cut["decision_hash"]):
-                raise OwnerConflict("timeline_summary_target_disposition_binding_invalid")
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="timeline_summary_target_disposition_binding_invalid",
+                    legacy_code="timeline_summary_target_disposition_binding_invalid",
+                )
             decision = json.loads(intent.decision_json) if intent.decision_json else {}
             reason = decision.get("reason") if isinstance(decision, dict) else None
             card = project_target_outcome_card(
@@ -1172,7 +1183,7 @@ class TimelineSummarySourceReader:
                     return artifact_cache[cache_key]
                 try:
                     art = self._read_artifact(quest_ref, binding, db)
-                except OwnerConflict:
+                except (OwnerConflict, InvariantViolation):
                     art = None
                 artifact_cache[cache_key] = art
                 return art
@@ -1696,7 +1707,12 @@ class TimelineSummarySourceReader:
                 {"ref": b["outcome_ref"], "req": b["request_ref"]},
             ).first()
             if report_row is None or (b.get("report_hash") and report_row.report_hash != b["report_hash"]):
-                raise OwnerConflict("timeline_stage_artifact_drift")
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="timeline_stage_artifact_drift",
+                    legacy_code="timeline_stage_artifact_drift",
+                )
             content = json.loads(report_row.report_json)
             return {
                 "stage": "bundle",
@@ -1753,7 +1769,12 @@ class TimelineSummarySourceReader:
         conn_arg = db if hasattr(rg, "_database") else None
         if b["kind"] == "target":
             if row.plan_document_hash != b["plan_hash"]:
-                raise OwnerConflict("timeline_summary_target_context_binding_invalid")
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="timeline_summary_target_context_binding_invalid",
+                    legacy_code="timeline_summary_target_context_binding_invalid",
+                )
             context = self.runtime.target_run_authorities.research_graph.query_target_research_context(
                 target_ref=target
             )
@@ -1766,7 +1787,12 @@ class TimelineSummarySourceReader:
             ) != (target, b["question_ref"], b["graph_ref"], b["request_ref"]) or (
                 ctx_plan_hash is not None and ctx_plan_hash != b["plan_hash"]
             ):
-                raise OwnerConflict("timeline_summary_target_context_binding_invalid")
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="timeline_summary_target_context_binding_invalid",
+                    legacy_code="timeline_summary_target_context_binding_invalid",
+                )
             return {
                 k: context[k]
                 for k in (
@@ -1854,7 +1880,12 @@ class TimelineSummarySourceReader:
                     {"ref": b["handoff_manifest_ref"], "target": target},
                 ).first()
                 if hm is None or hm.handoff_hash != b["handoff_hash"]:
-                    raise OwnerConflict("timeline_summary_target_disposition_binding_invalid")
+                    raise InvariantViolation(
+                        "invariant.violated",
+                        detail_kind="corrupt_ledger",
+                        message="timeline_summary_target_disposition_binding_invalid",
+                        legacy_code="timeline_summary_target_disposition_binding_invalid",
+                    )
                 handoff = json.loads(hm.handoff_json)
                 term = handoff.get("terminal") if isinstance(handoff, dict) else None
                 card = _sanitize_recorder_card(
@@ -1887,7 +1918,12 @@ class TimelineSummarySourceReader:
                 {"ref": b["intent_ref"], "target": target, "prefixed": f"target:{target}"},
             ).first()
             if intent is None or intent.decision_hash != b["decision_hash"]:
-                raise OwnerConflict("timeline_summary_target_disposition_binding_invalid")
+                raise InvariantViolation(
+                    "invariant.violated",
+                    detail_kind="corrupt_ledger",
+                    message="timeline_summary_target_disposition_binding_invalid",
+                    legacy_code="timeline_summary_target_disposition_binding_invalid",
+                )
             decision = json.loads(intent.decision_json)
             card = _sanitize_recorder_card(
                 project_target_outcome_card(
@@ -1926,7 +1962,12 @@ class TimelineSummarySourceReader:
                     {"ref": b["handoff_manifest_ref"], "target": target},
                 ).first()
                 if hm is None or hm.handoff_hash != b["handoff_hash"]:
-                    raise OwnerConflict("timeline_summary_target_cancellation_binding_invalid")
+                    raise InvariantViolation(
+                        "invariant.violated",
+                        detail_kind="corrupt_ledger",
+                        message="timeline_summary_target_cancellation_binding_invalid",
+                        legacy_code="timeline_summary_target_cancellation_binding_invalid",
+                    )
                 handoff = json.loads(hm.handoff_json)
                 term = handoff.get("terminal") if isinstance(handoff, dict) else None
                 card = _sanitize_recorder_card(

@@ -141,9 +141,10 @@ def test_patch_d4_reverted_to_single_cell_per_target_with_bundle_skill_guidance(
     bundle_contract_md = (
         REPO_ROOT / "src/meta_research/skills/bundle_stage/references/contract.md"
     ).read_text(encoding="utf-8")
-    assert "measurement_contract" in bundle_skill_md
-    assert "required_metrics" in bundle_contract_md
-    assert "formal_runs" in bundle_contract_md
+    assert "evaluation_protocol" in bundle_skill_md
+    assert "close_bundle" in bundle_skill_md
+    assert "brief_reports" in bundle_contract_md
+    assert "reference_baseline_refs" in bundle_contract_md
 
 
 def test_patch_plan_prompt_and_all_five_skills_aligned_and_within_4_to_6kb(tmp_path: Path) -> None:

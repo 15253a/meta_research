@@ -41,6 +41,31 @@ _NS_TOOL_RE = re.compile(
 )
 _RECONCILE_RE = re.compile(r"([a-z0-9_.]+\.reconcile)\b")
 _RETIRED_TOKENS = (
+    # 13 easily-missed retired terms (r9 Ticket #12a-3)
+    "dataset_version_ref",
+    "dataset_version",
+    "datasets.register_version",
+    "datasets.derive",
+    "prior_env_ref",
+    "question_relations",
+    "answer_contract",
+    "experiment_briefs",
+    "ASSET_BINDING_SCHEMA",
+    "result_state",
+    "scan_complete",
+    "snapshot_offset",
+    "method_contract_hash",
+    "reuse_refs",
+    # Additional r9 retired terms
+    "asset_binding",
+    "scientific_disposition",
+    "result_disposition",
+    "next_cursor",
+    "offset_unit",
+    "details.correction",
+    "expected_basis_hash",
+    "expected_content_hash",
+    # Pre-r9 legacy tokens
     "ExhaustionProposal",
     "evidence_reuse_set",
     "plan_candidate.json",
@@ -50,7 +75,27 @@ _RETIRED_TOKENS = (
     "bundle_exhaustion",
     "remaining_experiment_keys",
     "next_scan_seconds",
-    'offset_unit="chars"',
+    # Retired 6-field Question wording (now 5 fields: 3 required + 2 optional)
+    "Question 六字段",
+    "accepted_question 六字段",
+    "六字段 Proposal",
+    "六字段研究问题",
+)
+_ROUTES_SCHEMA_RE = re.compile(r'"routes"|`routes`|routes\[\]|\broutes\s*:')
+_INTERNAL_DB_TABLE_RE = re.compile(r"\b(?:rg|rm|ar|hc|ae)_[a-z][a-z0-9_]+\b")
+_HARDCODED_TOOL_COUNT_RE = re.compile(
+    r"(?:\b\d{2,}\s*(?:tools|operations)\b"
+    r"|(?:共|全部|合计)\s*\d{2,}\s*(?:个|项)?\s*(?:工具|操作|接口)"
+    r"|\d{2,}\s*(?:个|项)\s*(?:MCP\s*)?(?:工具|操作|接口))"
+)
+_NAV_RETIRED_TOKENS = ("ZIP", "2560", "2,560", "7 块", "7-block")
+_NAV_RELATION_RE = re.compile(r"\brelation\w*", re.IGNORECASE)
+_STAGE_SKILL_CAP_FILES = (
+    "idea_stage/SKILL.md",
+    "plan_stage/SKILL.md",
+    "bundle_stage/SKILL.md",
+    "target-execution/SKILL.md",
+    "reasoning_stage/SKILL.md",
 )
 _GATE_C_FILES = {
     "idea": SKILLS_ROOT / "idea_stage/references/contract.md",
@@ -351,17 +396,175 @@ def test_gate_b2_markdown_backticked_tools_exist_and_main_skills_within_role_gra
 
 
 def test_gate_b3_markdown_retired_terms_and_per_op_reconcile_zero() -> None:
+    files = _all_skill_markdown_files()
+    assert len(files) == 44, f"Expected 44 skill markdown files, found {len(files)}"
     hits: list[str] = []
-    for md_path in _all_skill_markdown_files():
+    for md_path in files:
         rel = md_path.relative_to(SKILLS_ROOT).as_posix()
         text_body = md_path.read_text(encoding="utf-8")
         for m in _RECONCILE_RE.findall(text_body):
             if m != "effects.reconcile":
-                hits.append(f"{rel}: {m}")
+                hits.append(f"{rel}: per-op reconcile {m}")
         for token in _RETIRED_TOKENS:
             if token in text_body:
-                hits.append(f"{rel}: {token}")
-    assert hits == [], f"Retired tokens or per-op reconcile found in skill docs: {hits}"
+                hits.append(f"{rel}: retired token {token!r}")
+        if _ROUTES_SCHEMA_RE.search(text_body):
+            hits.append(f"{rel}: retired routes schema token")
+        for table_name in _INTERNAL_DB_TABLE_RE.findall(text_body):
+            if table_name != "rg_overview":
+                hits.append(f"{rel}: internal db table {table_name!r}")
+        if md_path.name == "SKILL.md":
+            for count_hit in _HARDCODED_TOOL_COUNT_RE.findall(text_body):
+                hits.append(f"{rel}: hardcoded tool count {count_hit!r}")
+    nav_text = (SKILLS_ROOT / "references/research-navigation.md").read_text(encoding="utf-8")
+    for token in _NAV_RETIRED_TOKENS:
+        if token in nav_text:
+            hits.append(f"references/research-navigation.md: retired nav token {token!r}")
+    for rel_hit in _NAV_RELATION_RE.findall(nav_text):
+        hits.append(f"references/research-navigation.md: retired nav relation {rel_hit!r}")
+    for rel in _STAGE_SKILL_CAP_FILES:
+        size = len((SKILLS_ROOT / rel).read_bytes())
+        if size > 6144:
+            hits.append(f"{rel}: exceeds 6144 UTF-8 bytes ({size} B)")
+    assert hits == [], f"Retired tokens, leaks, or cap violations in skill docs: {hits}"
+
+
+def test_gate_b4_live_semantic_operations_retired_terms_and_blackbox_hints(
+    tmp_path: Path,
+) -> None:
+    runtime = build_production_runtime(
+        prepare_data_root(tmp_path / "gate-b4"),
+        power_inhibitor=OperatorAttestedPowerInhibitor(),
+        startup_power_probe=False,
+        startup_harness_diagnostics=False,
+    )
+    try:
+        probes = set(_CATALOG_DEFAULT_HIDDEN_OPERATION_IDS)
+        live_ops = {
+            op_id: op
+            for op_id, op in runtime.harnesses._gateway._operations.items()
+            if op_id not in probes
+        }
+        assert len(live_ops) == 44
+        hits: list[str] = []
+        for op_id, op in sorted(live_ops.items()):
+            fields = {
+                "description": op.description or "",
+                "return_description": op.return_description or "",
+                "error_descriptions": json.dumps(op.error_descriptions or {}, ensure_ascii=False),
+                "input_schema": json.dumps(op.input_schema or {}, ensure_ascii=False),
+                "output_schema": json.dumps(op.output_schema or {}, ensure_ascii=False),
+            }
+            for field_name, blob in fields.items():
+                for token in _RETIRED_TOKENS:
+                    if token in blob:
+                        hits.append(f"{op_id}.{field_name}: retired token {token!r}")
+                if _ROUTES_SCHEMA_RE.search(blob):
+                    hits.append(f"{op_id}.{field_name}: retired routes schema token")
+                for table_name in _INTERNAL_DB_TABLE_RE.findall(blob):
+                    if table_name != "rg_overview":
+                        hits.append(f"{op_id}.{field_name}: internal db table {table_name!r}")
+        assert hits == [], f"Retired terms or internal leaks in live SemanticOperation metadata: {hits}"
+
+        # Zero-prior black-box hints for MR original abstractions in live operations & reference docs
+        assert "不限算法跑分" in live_ops["research_graph.baselines.page"].description
+        assert "正交" in live_ops["research_graph.baselines.page"].description
+        assert "被作用物" in live_ops["research_graph.datasets.register"].description
+        assert "被作用物" in live_ops["research_graph.datasets.page"].description
+        assert "D1" in live_ops["research_graph.datasets.page"].description
+        assert "作用场" in live_ops["research_graph.environments.register"].description
+        assert "作用场" in live_ops["research_graph.environments.page"].description
+        assert "E1" in live_ops["research_graph.environments.page"].description
+        assert "L1" in live_ops["research_graph.literature.page"].description
+        assert "非语义向量" in live_ops["research_graph.questions.page"].description
+        assert "point-in-time snapshot" in live_ops["advancement_engine.research_time.read"].description
+        assert "3-cycle workspace GC" in live_ops["research_memory.content.read"].description
+        assert "selections" in live_ops["research_graph.datasets.read"].description
+        assert "selections" in live_ops["research_graph.environments.read"].description
+    finally:
+        runtime.close()
+
+    nav_md = (SKILLS_ROOT / "references/research-navigation.md").read_text(encoding="utf-8")
+    custody_md = (SKILLS_ROOT / "references/materials-and-custody.md").read_text(encoding="utf-8")
+    formal_md = (SKILLS_ROOT / "target-execution/references/formal-work.md").read_text(encoding="utf-8")
+    assert "被作用物" in nav_md and "作用场" in nav_md
+    assert "被作用物" in custody_md and "作用场" in custody_md
+    assert "Target × Baseline" in nav_md and "不是" in nav_md
+    assert "词法关键词检索（非语义向量）" in nav_md
+    assert "content.read(entry_path=" in nav_md
+    assert "content.read(source_ref, entry_path=" in custody_md
+    assert "Environment" in formal_md and "E1" in formal_md and "linked_local" in formal_md
+
+
+def test_gate_b5_python_prompts_retired_terms_zero() -> None:
+    import ast
+    import inspect
+    import textwrap
+
+    from meta_research import (
+        context_presentation,
+        manual_creation,
+        research_guidance,
+        rg_overview,
+        root_capabilities,
+        system_prompt,
+    )
+
+    samples: list[tuple[str, str]] = [
+        ("RESEARCH_SYSTEM_PROMPT", system_prompt.RESEARCH_SYSTEM_PROMPT),
+        ("DEEPFETCH_SYSTEM_PROMPT", root_capabilities.DEEPFETCH_SYSTEM_PROMPT),
+        ("ACQUISITION_SYSTEM_PROMPT", root_capabilities.ACQUISITION_SYSTEM_PROMPT),
+        ("STAGE_CONTEXT_DELIVERY_GUIDANCE", context_presentation.STAGE_CONTEXT_DELIVERY_GUIDANCE),
+        ("companion_reference_instructions", research_guidance.companion_reference_instructions("companion")),
+        ("bundle_skill_instructions", bundle_skill._bundle_skill_instructions()),
+        ("bundle_output_assembly_prompt", bundle_skill._bundle_output_assembly_prompt()),
+        (
+            "bundle_provider_correction_prompt",
+            bundle_skill._provider_correction_prompt({"detail_code": "bundle_completion_synthesis_missing"}),
+        ),
+        (
+            "rg_overview_stage",
+            json.dumps(rg_overview.unavailable_rg_overview("quest_1", "test", role="stage"), ensure_ascii=False),
+        ),
+        (
+            "rg_overview_companion",
+            json.dumps(rg_overview.unavailable_rg_overview("quest_1", "test", role="companion"), ensure_ascii=False),
+        ),
+    ]
+    for role in ROOT_AGENT_KINDS:
+        samples.append((f"shared_reference_instructions:{role}", research_guidance.shared_reference_instructions(role)))
+        argv = root_capability_profile(role).codex_arguments(entry_path="initial", output_language="zh")
+        for arg in argv:
+            if arg.startswith("developer_instructions="):
+                samples.append((f"developer_instructions:{role}", json.loads(arg.split("=", 1)[1])))
+
+    # Extract string literals inside live prompt-builder methods (ignoring internal Python variable names)
+    def _prompt_literals(fn) -> str:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        parts: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                parts.append(node.value)
+        return "\n".join(parts)
+
+    for label, fn in (
+        ("idea_skill.generate_draft", idea_skill.CodexIdeaSkillAdapter.generate_draft),
+        ("plan_skill.generate_draft", plan_skill.CodexPlanSkillAdapter.generate_draft),
+        ("bundle_skill.generate_draft", bundle_skill.CodexBundleSkillAdapter.generate_draft),
+        ("bundle_skill.propose_target_batch", bundle_skill.CodexBundleSkillAdapter.propose_target_batch),
+        ("reasoning_skill.generate_draft", reasoning_skill.CodexReasoningSkillAdapter.generate_draft),
+        ("manual_creation.record_deepfetch_succeeded", manual_creation.ManualQuestionCreation.record_deepfetch_succeeded),
+    ):
+        samples.append((label, _prompt_literals(fn)))
+
+    hits: list[str] = []
+    for label, text_body in samples:
+        for token in _RETIRED_TOKENS:
+            if token in text_body:
+                hits.append(f"{label}: retired token {token!r}")
+        if _ROUTES_SCHEMA_RE.search(text_body):
+            hits.append(f"{label}: retired routes schema token")
+    assert hits == [], f"Retired tokens found in Python prompts: {hits}"
 
 
 def test_gate_c_stage_minimal_examples_pass_wire_schema_and_validators(

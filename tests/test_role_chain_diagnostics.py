@@ -62,7 +62,7 @@ def test_recorder_owner_diagnostic_reaches_both_consumers_and_same_frozen_job_co
                     **arguments, offset=page["next_offset"]))
                 serialized += page["text"]
             assert json.loads(serialized) == expected
-            assert page["source_hash"] == node["source_hash"]
+            assert "source_hash" not in page and "offset_unit" not in page
             assert channels.is_current(connection.token)
             assert _owner_revisions(runtime) == before
         status, _ = channels.gateway.dispatch(connection.token,
