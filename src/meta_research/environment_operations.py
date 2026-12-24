@@ -108,8 +108,8 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
             "外部接入渠道或有状态交互反馈的载体；静态观测样本请改用 datasets.register）。"
             "source 必填，写真实来源、持久路径、安装/服务位置或设备设施身份与位置；metadata 保留能力和已知条件。"
             "selections 可选（0..256 项，允许空数组支撑物理实体/远程服务），统一传 {version_ref, path?}，"
-            "系统门后自动恢复 RM 权威绑定，无需手抄 asset_binding 或 64 位哈希。"
-            "纯同类型多父血缘传 source_environment_refs（0..64 个唯一 environment_* 短号，按集合内容寻址去重使顺序无关）"
+            "系统门后自动恢复 RM 权威绑定，无需手抄 64 位哈希或内部绑定对象。"
+            "纯同类型多父血缘传 source_environment_refs（0..64 个唯一 environment_* 短号，顺序无关、自动去重）"
             "与可选 processing 说明演进/适配过程；相同内容自动复用，不同内容形成新 environment_ref，旧引用不漂移。"
         ),
         "reference": (
@@ -238,7 +238,7 @@ def environment_operations(graph, agent_runtime, human_collaboration=None):
             owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "分页发现本 Quest 登记或使用的单层 Environment 快照（作用场）。query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词；可与 question_ref 组合筛选）。"
+                "分页发现本 Quest 登记或使用的单层 Environment 快照（作用场；未转正的 Target 候选 E1 不在本页列出，须先经 candidates.promote 转正）。query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词；可与 question_ref 组合筛选）。"
                 "卡片含拓扑 3 计数 {source_count, derived_count, reference_count} 与 source；主 reader 始终指向 research_graph.environments.read(section='selections')。"
                 "用 offset/limit 续页（默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配）；可选 query_revision（qrev_）检测变更，version_stale 后省略重开。"
             ),

@@ -428,7 +428,7 @@ def _research_time_operation(advancement_engine, agent_runtime):
             "after a long call or a human reply. Seconds are Quest elapsed effective time, shared by parallel "
             "agents and cumulative across Cycles. Human pause and service downtime are excluded; HumanRequest "
             "waiting counts. Returns the planning budget, used, remaining/overrun, accuracy, observation time and budget "
-            "revision. Unlimited or unknown amounts are null, never a false zero. An observation is not a new "
+            "revision. Unlimited or unknown amounts are null, never a false zero. An observation is a point-in-time snapshot, not a new budget grant. "
             "Budgets and Agent-planned stage times are advisory: reaching, exceeding or being unable to measure them "
             "never blocks handoff, scheduling, acceptance or successor work and does not require an extension first. "
             "Record deviations and adjust work by research value within actual resource and permission boundaries. "
@@ -513,7 +513,7 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
             semantic_operation_id="research_graph.baselines.page", owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "在当前 Quest 发现可复用的 Baseline 方法版本（offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision；可选 key 按精确 method_key 过滤）。"
+                "在当前 Quest 发现可复用的 Baseline 演进基准（不限算法跑分：任何形态的前序工作均可作为 Baseline，与派单轴 Target 正交并在 Run/Evaluation 处多对多交汇；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision；可选 key 按精确 method_key 过滤）。"
                 "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语/标识符加 \"...\"，仅搜已接纳 accepted 记录，超 32 词取前 32 词），"
                 "跨 7 层匹配方法合同、Variant 配方、Evaluation 协议、真实 Run／Attempt 输入与结果说明、源码 implementation_asset 及 Artifact/target_commit 描述。"
                 "返回 matched_hits（Top 3）、matched_hit_count 与 matched_sections[]；reader 统一采用 {\"operation_id\", \"arguments\"}。"
@@ -529,7 +529,6 @@ def _baseline_operations(research_graph, agent_runtime, human_collaboration=None
                 "total": {"type": "integer", "minimum": 0},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 25},
-                "offset_unit": {"type": "string", "enum": ["items"]},
                 "next_offset": {"type": ["integer", "null"], "minimum": 0},
                 "query_revision": {"type": "string"},
                 "selection_required": {"type": "boolean"},
@@ -961,9 +960,9 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             "登记当前 Quest 可复用的单层不可变 Dataset 快照（被作用物：被剥离并固化的静态观测集合；"
             "运行/仿真/接入/物理环境请改用 environments.register）。"
             "统一传 selections: [{version_ref, path?}]（必填 1..256 项，path=null 或省略表示整个资产），"
-            "系统门后自动恢复 RM 权威绑定，无需手抄 asset_binding 或 64 位哈希。"
+            "系统门后自动恢复 RM 权威绑定，无需手抄 64 位哈希或内部绑定对象。"
             "source 可选；纯同类型多父血缘传 source_dataset_refs（0..64 个唯一 dataset_* 短号，"
-            "按集合内容寻址去重使顺序无关）与可选 processing 说明加工过程；跨类型关系通过 Target/Reference/source 表达。"
+            "顺序无关、自动去重）与可选 processing 说明加工过程；跨类型关系通过 Target/Reference/source 表达。"
             "相同内容自动复用，不同内容形成新 dataset_ref，旧引用不漂移。"
         ),
         "reference": (
@@ -991,7 +990,7 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
             semantic_operation_id="research_graph.datasets.page", owning_module="research_graph",
             description=(
                 "Companion may select another HC-authorized source_quest_ref for reading; carry that selector when following returned readers. "
-                "分页发现当前 Quest 登记或使用的单层 Dataset 快照（被作用物；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。"
+                "分页发现当前 Quest 登记或使用的单层 Dataset 快照（被作用物；未转正的 Target 候选 D1 不在本页列出，须先经 candidates.promote 转正；offset/limit 默认 20、上限 25，next_offset == null 判到底，total == 0 为无匹配；可选 qrev_ query_revision）。"
                 "query 为词法关键词检索（非语义向量，建议 2-5 核心词支持中英混杂，精确短语加 \"...\"，超 32 词取前 32 词；可与 question_ref 组合筛选）。"
                 "卡片仅含拓扑 3 计数 {source_count, derived_count, reference_count}，主 reader 始终指向 research_graph.datasets.read(section='selections')。"
             ),
@@ -1008,10 +1007,9 @@ def _dataset_operations(research_graph, agent_runtime, human_collaboration=None)
                     "total": {"type": "integer", "minimum": 0},
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 25},
-                    "offset_unit": {"type": "string", "enum": ["items"]},
                     "next_offset": {"type": ["integer", "null"], "minimum": 0},
                     "query_revision": {"type": "string"},
-                }, "required": ["kind", "items", "total", "offset", "limit", "offset_unit", "next_offset"],
+                }, "required": ["kind", "items", "total", "offset", "limit", "next_offset"],
                    "additionalProperties": False},
             handler=lambda context, arguments: _dataset_read(research_graph, agent_runtime, context, arguments, page=True, human_collaboration=human_collaboration)),
         SemanticOperation(
@@ -1401,8 +1399,8 @@ def _root_agent_human_request_operations(
                 "自主完成 Agent 或系统可完成的工作；为确需人类判断、资源或行动的条件打开当前已认证根操作的 HumanRequest，"
                 "由 Agent 明确选择 request_kind，服务确定归属和 local waiter；持有该 operation bearer 的参与 Session 可调用。"
                 "严禁使用 human_request.open 请求结题确认（Quest 完成审批必须由 Reasoning 直接提交 transition.kind='complete_quest'，自动呈现首页交付确认卡）。"
-                "【高风险单工位授权（Q3-slim）】Bundle 根请求高风险 Target 授权时，仅需传 {request_kind: 'capability_authorization', target_ref, reason?, effect_id?}："
-                "系统自动从活跃 Bundle frontier 定位目标、冻结 target_spec_hash、缺省派生 effect_id='cap-auth:{target_ref}'，并按逻辑键 (quest_ref, target_ref, target_spec_hash) 跨换代承接已有授权。"
+                "【高风险单工位授权】Bundle 根请求高风险 Target 授权时，仅需传 {request_kind: 'capability_authorization', target_ref, reason?, effect_id?}："
+                "系统自动从活跃 Bundle frontier 定位目标、冻结当前目标规格、缺省派生 effect_id='cap-auth:{target_ref}'，并在同目标规格下跨换代自动承接已有授权。"
                 "通用请求中，capability_authorization 必须提供 required_authorization（capability/destination/duration/exclusions），"
                 "其他分类省略该字段；condition.guidance_asset_ref 仅用于 external_material_api_access 或 offline_action，引用已接纳资产版本。"
                 "condition.background 记录背景，attempted_work 逐项记录真实 action/result（未尝试用 []），"
@@ -3837,7 +3835,7 @@ def _root_human_request_open_input_schema() -> dict[str, object]:
             "request_kind": _string(enum=("capability_authorization",)),
             "target_ref": {
                 **_string(max_length=128),
-                "description": "High-risk Target identifier from the active Bundle frontier. System freezes target_spec_hash behind the gate.",
+                "description": "High-risk Target identifier from the active Bundle frontier. System freezes the current target specification behind the gate.",
             },
             "reason": {
                 **_string(max_length=4000),

@@ -1100,7 +1100,6 @@ class BaselineIdentityQueries:
             limit=limit,
             next_offset=next_offset,
             query_revision=revision,
-            offset_unit="items",
             selection_required=True,
             automatic_merge=False,
         )

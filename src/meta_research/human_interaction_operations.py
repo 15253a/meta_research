@@ -959,7 +959,6 @@ def read_human_interaction(
                 "entry_kind": "materials",
                 "quest_ref": quest_ref,
                 "source_ref": public_ref,
-                "offset_unit": "utf8_bytes",
             }
 
         raise OwnerConflict("research_help_selection_invalid")

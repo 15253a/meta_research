@@ -15,7 +15,9 @@
 | `system_operation_help` | Meta Research 自身运行或校验不兼容故障需要人介入，保留错误码与绑定。 |
 | `research_time_extension` | **正式阻塞式人类审批**：调整 Quest 规划总时长，在 `condition.time_extension` 中仅传正数 `requested_additional_seconds`（系统门后自动冻结当前预算版本，无需手抄 `budget_revision`）。 |
 
-提交 `human_request.open` 时顶层必填 `effect_id`、`request_kind`、`obligation`（简短标题）、`acceptance_conditions`（1..32 条非空唯一字符串数组）与 `condition`（通用请求必填 `impact`，可选 `background`、`problem`、`requested_delivery` 与 `attempted_work`——每项为 `{"action": "...", "result": "..."}` 对象数组；`target-bound` 高风险目标授权另有专属平铺字段）。仅当 `request_kind="capability_authorization"` 时必填且独占 `required_authorization`（通用授权含 `capability`、`destination`、`duration`、`exclusions`；目标授权为 `capability="execute_high_risk_target"` + `scope`），其他 `request_kind` 必须省略该字段；续接已终态请求时才传 `predecessor_request_ref`（仅重复 `system_operation_help` 沿用前驱 `effect_id`）。缺失必填组合时 handler 会给出人话提示。
+提交 `human_request.open` 时：
+- **通用请求**：顶层必填 `effect_id`、`request_kind`、`obligation`（简短标题）、`acceptance_conditions`（1..32 条非空唯一字符串数组）与 `condition`（必填 `impact`，可选 `background`、`problem`、`requested_delivery` 与 `attempted_work`——每项为 `{"action": "...", "result": "..."}` 对象数组）。仅当 `request_kind="capability_authorization"` 时必填且独占 `required_authorization`（含 `capability`、`destination`、`duration`、`exclusions`），其他 `request_kind` 必须省略该字段；续接已终态请求时才传 `predecessor_request_ref`（仅重复 `system_operation_help` 沿用前驱 `effect_id`）。
+- **高风险单工位 Target 授权（仅 Bundle 根）**：仅传精简对象 `{request_kind: "capability_authorization", target_ref, reason?, effect_id?}`（缺省派生 `effect_id='cap-auth:{target_ref}'`，系统门后自动从活跃 frontier 绑定目标规格并跨换代承接已有正授权）。缺失必填组合时 handler 会给出人话提示。
 
 **立即交回死锁红线**：**发起 `human_request.open` 前先做完所有可独立推进的工作；调用 `human_request.open` 成功挂起后必须立即结束本回合交回系统等待，严禁自行轮询。** 挂起通道仅放行协议帧、工具发现与纯只读 `effects.reconcile`（误调其他工具会被拒绝但不会吊销通道）。单 Target 受阻只挂起该 Target，其他独立 Target 继续运行。
 

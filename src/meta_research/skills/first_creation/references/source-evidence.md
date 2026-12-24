@@ -9,13 +9,12 @@
   - `materials[]`: `{material_key, summary, read_status ("read"|"partial"|"unread"), unread_scope}` (using short aliases `M1`, `M2`, ...).
   - `key_findings[]` (may be `[]`): `{text, kind ("observed"|"inferred"), sources: [{material_key, location}]}` with relaxed natural `location`.
   - `gaps_and_conflicts[]` (may be `[]`): `{text, sources: [{material_key, location}]}`.
-- Never invent unregistered IDs or pass 64-hex hashes (`basis_hash`, `snapshot_hash`, `expected_basis_hash`).
+- Never invent unregistered IDs or pass 64-hex hash parameters.
 
 ## Diff-less reassessment
 
 - Applies only when `reassessment` is supplied in the task payload. Read only the changed or affected materials.
-- Return `{change_summary, understanding, literature_decisions[]}` — there is **no** statement-level diff (`predecessor`, `decisions`, `additions`, `inherited_evidence`, `inherited_selection_keys`, `prior_statement_ref`, `replacement_refs`, `basis_hash`, or `snapshot_hash`).
-- The system binds the predecessor internally behind the gate.
+- Return `{change_summary, understanding, literature_decisions[]}` — there is **no** statement-level diff or manual hash parameter; the system binds the predecessor internally behind the gate.
 - In `literature_decisions[]`, emit one `{snapshot_ref, disposition ("retain"|"discard"), reason}` per snapshot in `prior_literature`. Retained snapshots preserve their original binding automatically.
 
 ## Minimal Valid Reassessment Example

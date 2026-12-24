@@ -1144,9 +1144,10 @@ class CodexCompanionAdapter(
             request.creation_context_kind == "manual_question_creation"
             and bool(request.draft.get("generate_proposal"))
         )
+        initial_flag = getattr(request, "is_initial_generation_turn", None)
         is_initial_turn = (
-            request.is_initial_generation_turn
-            if request.is_initial_generation_turn is not None
+            initial_flag
+            if initial_flag is not None
             else (request.native_session_ref is None)
         )
         if request.creation_context_kind == "manual_question_creation":

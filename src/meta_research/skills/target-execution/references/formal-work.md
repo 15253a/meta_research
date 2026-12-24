@@ -86,5 +86,5 @@ Target 统一在 `outputs/result.json` 交接工作，顶层呈**严格 3 选 1 
 
 ## 可复用候选（`candidates`）
 
-- **`candidates.datasets[]` / `candidates.environments[]`**：必填 `path` 与 `summary`；可选 `source_dataset_refs` / `source_environment_refs`（0..64 个唯一同类型短号，严禁 `"$D1"` 互引）、`semantic_key`、`processing`。**严禁填写 `name`**。离线 `--check-result` 验格式/去重/≤64/前缀，RG 接纳在线验真 Quest 可见性（不存在或跨 Quest 同构 `reference.invalid` 反 Oracle）。
+- **`candidates.datasets[]` / `candidates.environments[]`**：必填 `path` 与 `summary`；可选 `source_dataset_refs` / `source_environment_refs`（0..64 个唯一同类型短号，严禁 `"$D1"` 互引）、`semantic_key`、`processing`。**严禁填写 `name`**。离线 `--check-result` 验格式/去重/≤64/前缀，RG 接纳在线验真 Quest 可见性（不存在或跨 Quest 统一返回 `reference.invalid`）。
 - **`candidates.literature[]`**：必填 `summary` 与 `fulltext_status`（`obtained | abstract_only | missing`）；可选 `paper_id`、`title`、`source`、`record_ref`；仅 `fulltext_status == "obtained"` 时必填单个 `path`（支持目录内单 PDF 精确选区）。

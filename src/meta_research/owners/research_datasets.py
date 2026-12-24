@@ -771,7 +771,6 @@ class ResearchDatasetOwnerMixin:
             next_offset=next_offset,
             query_revision=revision,
             kind=operation,
-            offset_unit="items",
         )
 
     def _verify_dataset_asset(self, binding, *, current):

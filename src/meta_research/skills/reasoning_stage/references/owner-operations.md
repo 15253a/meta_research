@@ -27,6 +27,6 @@
 
 ## Owner 分工及收口锁
 
-AE 管阶段请求、epoch、`StageCommit`、后继 Cycle 与 Quest 结束；AR 管 Run/Session/Fence 与恢复；RM 管不可变内容；RG 管科学接纳与目标；HC 管人类请求、交付确认卡与正式指导。各边界独立幂等，禁止读写内部 SQLite、spool 或密钥文件。
+AE 管阶段请求、epoch、`StageCommit`、后继 Cycle 与 Quest 结束；AR 管 Run/Session/Fence 与恢复；RM 管不可变内容；RG 管科学接纳与目标；HC 管人类请求、交付确认卡与正式指导。各边界独立幂等，禁止绕过授权接口直接读写宿主内部状态文件或密钥文件。
 
 **`transition.kind = "complete_quest"` 提交后由系统自动在首页呈现交付确认卡并等待用户明确确认，切勿在提交前另开 `human_request.open` 询问能否完成。** 待审批期若新全局指导到达，用户可在确认卡选择「继续研究，重新评估」或传 `acknowledge_pending_guidance=True` 确认收口；正式完成由 `completion_committed` 乐观锁原子锁定，旧记录保留历史可读，不重开同轮 Reasoning。
