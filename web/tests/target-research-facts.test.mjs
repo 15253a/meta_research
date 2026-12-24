@@ -87,7 +87,7 @@ test("a Target process and empty metrics cannot fabricate an actual method execu
 });
 
 test("mismatched historical commits cannot mark current execution accepted", () => {
-  const facts = targetResearchFacts({ ...target, target_run_ref: "work:2", status: "failed" }, commit({ variant_run_ref: "run:1", evaluation_attempt_ref: "eval:1" }));
+  const facts = targetResearchFacts({ ...target, target_run_ref: "work:2", status: "technical_blocker" }, commit({ variant_run_ref: "run:1", evaluation_attempt_ref: "eval:1" }));
   assert.equal(facts.technicalFailure, true);
   assert.deepEqual(facts.runRefs, []);
   assert.match(facts.summary, /技术执行受阻/);
@@ -108,7 +108,7 @@ test("human waiting is target scoped and preserves recorded responses for handof
 });
 
 test("research coordination is shown as adjustment rather than technical failure", () => {
-  const facts = targetResearchFacts({ ...target, status: "blocked", blocker: { code: "target_semantic_change_required" } });
+  const facts = targetResearchFacts({ ...target, status: "semantic_barrier", blocker: { code: "target_semantic_change_required" } });
   assert.equal(facts.technicalFailure, false);
   assert.equal(facts.summary, "等待研究调整");
 });

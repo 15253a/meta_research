@@ -66,8 +66,8 @@ const button = model => elements(model.tree, "button")[0];
 test("current Target public records remain reachable when Bundle belongs to an older cycle", () => {
   const props = fixtures(), model = mount(props);
   assert.equal(button(model).props.disabled, false);
-  assert.match(text(button(model)), /实验工作记录/);
-  assert.doesNotMatch(text(model.tree), /本轮尚无实验日志/);
+  assert.match(text(button(model)), /工作执行记录/);
+  assert.doesNotMatch(text(model.tree), /本轮尚无工作日志/);
   button(model).props.onClick();
   assert.deepEqual(props.selections, [["bundle", session.session_ref]]);
   assert.equal(model.outputOpens, 1);
@@ -77,7 +77,7 @@ test("current Target public records remain reachable when Bundle belongs to an o
 test("normal Bundle Target retains execution records and log-file dialogs", () => {
   const props = fixtures(); props.snapshot.bundle_stage.eligibility.cycle_ref = scope.cycle_ref;
   const model = mount(props);
-  assert.equal(button(model).props.disabled, false); assert.match(text(button(model)), /实验日志/);
+  assert.equal(button(model).props.disabled, false); assert.match(text(button(model)), /工作日志/);
   button(model).props.onClick(); model.render();
   const dialog = elements(model.tree, "TargetTerminalDialog")[0];
   assert.equal(dialog.props.target.target_ref, target.target_ref);
@@ -102,7 +102,7 @@ test("uncertain, foreign and missing session scope cannot claim a current public
     assert.equal(button(model).props.disabled, true);
     assert.equal(model.outputOpens, 0);
     if (props.rootConversations.error || props.rootConversations.context.stale)
-      assert.doesNotMatch(text(model.tree), /本轮尚无实验日志/);
+      assert.doesNotMatch(text(model.tree), /本轮尚无工作日志/);
   }
 });
 

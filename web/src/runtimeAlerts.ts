@@ -52,16 +52,16 @@ export type SubmissionRevisionInfo = {
 const COMPONENT_LABELS: Record<string, string> = {
   idea_stage: "研究思路调度器",
   idea_stage_worker: "研究思路调度器",
-  plan_stage: "验证计划调度器",
-  plan_stage_worker: "验证计划调度器",
-  bundle_stage: "实验与证据调度器",
-  bundle_stage_worker: "实验与证据调度器",
+  plan_stage: "研究计划调度器",
+  plan_stage_worker: "研究计划调度器",
+  bundle_stage: "执行与证据调度器",
+  bundle_stage_worker: "执行与证据调度器",
   reasoning_stage: "研究判断调度器",
   reasoning_stage_worker: "研究判断调度器",
-  target_run_worker: "实验任务执行器",
-  target_runs: "实验任务执行器",
-  target_root_lifecycle: "实验产物结算器",
-  target_root: "实验产物结算器",
+  target_run_worker: "工作项执行器",
+  target_runs: "工作项执行器",
+  target_root_lifecycle: "工作成果结算器",
+  target_root: "工作成果结算器",
   database: "本地事实数据库",
   object_store: "产物对象存储",
   owner_interfaces: "核心账本服务",
@@ -79,7 +79,7 @@ const HEALTH_REASON_MAP: Record<string, [string, string]> = {
     "请检查当前阶段输出与调度日志，修复并重启工作器后继续",
   ],
   target_root_artifact_storage_unavailable: [
-    "实验产物入库存储暂不可用",
+    "研究产物入库存储暂不可用",
     "请检查磁盘空间与产物存储目录权限后重试",
   ],
   provider_cutover_in_progress: [
@@ -115,8 +115,8 @@ export function stageSectionLabelZh(section: string): string {
   const normalized = section.trim().toLowerCase();
   return COMPONENT_LABELS[normalized] ?? ({
     idea: "研究思路",
-    plan: "验证计划",
-    bundle: "实验与证据",
+    plan: "研究计划",
+    bundle: "执行与证据",
     reasoning: "研究判断",
   } as Record<string, string>)[normalized] ?? section;
 }

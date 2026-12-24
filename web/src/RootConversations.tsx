@@ -33,7 +33,7 @@ type ReasoningRole = typeof reasoningRoles[number];
 const reasoningRoleLabels = { reasoning: "Reasoning", deepfetch: "DeepFetch", acquisition: "Acquisition" };
 const reasoningRole = (session: RootSession): ReasoningRole => session.kind === "stage" ? "reasoning" : session.kind === "deepfetch" ? "deepfetch" : "acquisition";
 
-const kindLabels = { stage: "阶段会话", target: "独立实验任务", deepfetch: "文献检索", acquisition: "全文获取" };
+const kindLabels = { stage: "阶段会话", target: "独立工作任务", deepfetch: "文献检索", acquisition: "全文获取" };
 const sessionStage = (session: RootSession): SpectrumStage | null => session.kind === "target" ? "bundle" : spectrumStage(session.stage);
 const childStatusLabels = { starting: "正在启动", running: "正在运行", completed: "已完成", failed: "已失败", cancelled: "已取消", unknown: "未知 · 待核实" };
 const isHistoricalWaitingSession = (session: RootSession) => session.is_current === false && session.is_executing === false && session.status === "waiting";
@@ -415,7 +415,7 @@ export function RootConversations({ model, connected, polling = false, targetRet
     {model.selectedUnavailable && model.selected ? <div className="root-session-warning" role="status">所选根会话暂不可读取，保留已读取内容和阅读位置。<button onClick={model.refresh}>重新读取所选会话</button></div> : null}
     </div>
     {model.selected && model.questRef ? <RootSessionTimeline key={`${model.scope}:${model.selected.session_ref}:${model.manualSelection ? "selected" : "current"}`} questRef={model.questRef} session={model.selected} scope={sessionScope(model.selected, model.context)} active={model.active} stale={!sessionKnown(model.selected) || model.selectedUnavailable} readingCache={model.readingCache} followCurrent={!model.manualSelection} onReadHistory={model.pinReading} overviewTarget={selectedOverviewTarget} />
-      : model.selectedTimelineKind ? <p className="research-output-empty">{model.selectedRef ? "所选会话暂不可读取。" : !model.data ? "正在读取所选工作会话…" : model.error || model.data.limited ? "所选工作会话暂不可确认，请重新读取。" : model.selectedTimelineKind === "target" ? "所选实验任务尚无会话。" : "所选轮次的此阶段尚无会话。"}</p>
+      : model.selectedTimelineKind ? <p className="research-output-empty">{model.selectedRef ? "所选会话暂不可读取。" : !model.data ? "正在读取所选工作会话…" : model.error || model.data.limited ? "所选工作会话暂不可确认，请重新读取。" : model.selectedTimelineKind === "target" ? "所选工作项尚无会话。" : "所选轮次的此阶段尚无会话。"}</p>
       : model.selectedStage === "reasoning" && model.selectedRole && !model.selectedRef ? <section className="research-conversation root-pending-role" aria-label={`${reasoningRoleLabels[model.selectedRole]} 待启动会话`} data-root-role={model.selectedRole}>
         <h3>{reasoningRoleLabels[model.selectedRole]}</h3>
         <p>{!model.data || model.error || model.data.limited ? "正在确认此入口的根会话状态。" : model.selectedRole === "deepfetch" ? "Reasoning 尚未建立由本阶段发起的 DeepFetch 根会话。" : model.selectedRole === "reasoning" ? "当前轮尚未建立 Reasoning 根会话。" : "此 Quest 尚未建立共享 Acquisition 根会话。"}</p>
@@ -430,7 +430,7 @@ function RootTargetMetricsCard({ target }: { target: OverviewCycleTarget }) {
   if (!rows.length && !target.research_note_excerpt) return null;
   const shown = expanded ? rows : rows.slice(0, 4);
   return <details className="root-target-metrics-card" open data-testid="right-target-metrics-card">
-    <summary><b>{target.target_key} · 实验指标与笔记</b><span>{rows.length ? `${rows.length} 组精确指标` : "研究笔记摘要"}</span></summary>
+    <summary><b>{target.target_key} · 指标与笔记</b><span>{rows.length ? `${rows.length} 组精确指标` : "研究笔记摘要"}</span></summary>
     <div className="root-target-metrics-body">
       {rows.length ? <table className="timeline-metrics-table">
         <thead><tr><th>方法 / 对照</th><th>精确指标</th><th>判定</th></tr></thead>

@@ -12,25 +12,29 @@ from meta_research.execution_ledgers import (
     query_target_formal_rejection_state,
 )
 from meta_research.query_timing import measure_query, query_section, record_attempt
+from meta_research.target_outcome_card import (
+    batch_resolve_target_statuses,
+    build_bundle_summary,
+)
 
 TARGET_REJECTION_LIMIT_ACK_EVENT = "target_root_lifecycle.rejection_limit_acknowledged"
 STAGE_REJECTION_LIMIT_ACK_EVENT = "agent_runtime.stage_rejection_limit_acknowledged"
 
-STAGES = {'idea': '研究思路', 'plan': '验证计划', 'bundle': '实验与证据', 'reasoning': '研究判断'}
+STAGES = {'idea': '研究思路', 'plan': '研究计划', 'bundle': '执行与证据', 'reasoning': '研究判断'}
 
 _CHECK_COMPONENT_LABELS: dict[str, str] = {
     'idea_stage': '研究思路调度器',
     'idea_stage_worker': '研究思路调度器',
-    'plan_stage': '验证计划调度器',
-    'plan_stage_worker': '验证计划调度器',
-    'bundle_stage': '实验与证据调度器',
-    'bundle_stage_worker': '实验与证据调度器',
+    'plan_stage': '研究计划调度器',
+    'plan_stage_worker': '研究计划调度器',
+    'bundle_stage': '执行与证据调度器',
+    'bundle_stage_worker': '执行与证据调度器',
     'reasoning_stage': '研究判断调度器',
     'reasoning_stage_worker': '研究判断调度器',
-    'target_run_worker': '实验任务执行器',
-    'target_runs': '实验任务执行器',
-    'target_root_lifecycle': '实验产物结算器',
-    'target_root': '实验产物结算器',
+    'target_run_worker': '工作项执行器',
+    'target_runs': '工作项执行器',
+    'target_root_lifecycle': '工作成果结算器',
+    'target_root': '工作成果结算器',
     'database': '本地事实数据库',
     'object_store': '产物对象存储',
     'owner_interfaces': '核心账本服务',
@@ -53,7 +57,7 @@ _HEALTH_REASON_MAP: dict[str, tuple[str, str]] = {
         '请检查当前阶段输出与调度日志，修复并重启工作器后继续',
     ),
     'target_root_artifact_storage_unavailable': (
-        '实验产物入库存储暂不可用',
+        '研究产物入库存储暂不可用',
         '请检查磁盘空间与产物存储目录权限后重试',
     ),
     'provider_cutover_in_progress': (
@@ -83,16 +87,16 @@ _REJECTION_CODE_LABELS: dict[str, str] = {
     'baseline_method_identity_required': '缺少基线方法身份必填字段',
     'target_root_artifact_symlink_forbidden': '产物目录包含符号链接，需改为实体文件',
     'target_root_commit_domain_invalid': '产物路径角色归属存在冲突',
-    'target_formal_implementation_selection_required': '正式运行缺少实现代码路径声明',
+    'target_formal_implementation_selection_required': '正式运行缺少实现路径声明',
     'target_formal_reused_evaluation_invalid': '复用的评测结果引用与账本记录不匹配',
     'target_formal_reused_run_invalid': '复用的方法运行引用无效',
     'plan_reuse_material_ref_invalid': '复用材料引用超出有效范围',
-    'codex_bundle_target_batch_invalid': '实验派单输出未满足阶段格式要求',
-    'formal_target_candidate_experiment_invalid': '派单目标引用了计划外的实验编号',
-    'bundle_target_contract_invalid': '实验派单参数未满足契约要求',
-    'bundle_result_contract_invalid': '实验汇总输出未满足契约要求',
+    'codex_bundle_target_batch_invalid': '任务派单输出未满足阶段格式要求',
+    'formal_target_candidate_experiment_invalid': '派单目标引用了计划外的工作编号',
+    'bundle_target_contract_invalid': '任务派单参数未满足要求',
+    'bundle_result_contract_invalid': '执行汇总输出未满足要求',
     'reasoning_citation_invalid': '研究判断引用了无效或跨项目证据',
-    'reasoning_outcome_invalid': '研究总结输出未满足六字段契约要求',
+    'reasoning_outcome_invalid': '研究总结输出未满足六字段要求',
     'provider_result_correction': '阶段输出格式校验未通过，正在自动修正',
 }
 
@@ -393,7 +397,7 @@ class RuntimeStatusReader:
                 if foreground is not None:
                     scope = dict(foreground)
                     run = c.execute(text('''
-                        SELECT r.run_ref, r.request_ref, r.status, r.updated_at,
+                        SELECT r.run_ref, r.request_ref, r.status, r.created_at, r.updated_at,
                                r.current_attempt_ref, r.current_fence_ref, r.root_session_ref
                         FROM ar_stage_runs r JOIN ae_stage_run_requests q ON q.request_ref=r.request_ref
                         WHERE q.quest_ref=:quest_ref AND q.cycle_ref=:cycle_ref
@@ -412,7 +416,7 @@ class RuntimeStatusReader:
                         with query_section('current_target'):
                             root = c.execute(text('''
                                 SELECT r.target_ref, r.target_run_ref AS run_ref, r.status,
-                                       r.updated_at, r.cancel_reason, t.target_key AS title,
+                                       r.created_at, r.updated_at, r.cancel_reason, t.target_key AS title,
                                        h.status AS execution_status, h.failure_code
                                 FROM ar_target_root_lifecycles r
                                 JOIN ar_target_launches l ON l.launch_ref=r.launch_ref
@@ -491,96 +495,306 @@ class RuntimeStatusReader:
                         'started_at': timestamp(started_at),
                         'updated_at': timestamp(auto_row['run_updated_at'] or auto_row['updated_at']),
                     }
+            pending_quest_completion = None
+            quest_ended = False
+            bundle_summary = None
+            plan_skipped_to_reasoning = False
+            if foreground is not None:
+                extra_tables = _existing_tables(
+                    c,
+                    (
+                        'rg_quest_goal_heads',
+                        'rg_reasoning_outcome_decisions',
+                        'hc_quest_completion_contexts',
+                        'ae_quest_endings',
+                        'rg_targets',
+                        'rg_target_graphs',
+                        'ar_bundle_reports',
+                        'ae_stage_commits',
+                    ),
+                )
+                if 'ae_quest_endings' in extra_tables:
+                    quest_ended = (
+                        c.execute(
+                            text("SELECT 1 FROM ae_quest_endings WHERE quest_ref=:q LIMIT 1"),
+                            {'q': foreground['quest_ref']},
+                        ).first()
+                        is not None
+                    )
+                if not quest_ended and 'rg_quest_goal_heads' in extra_tables:
+                    head_status_row = c.execute(
+                        text("SELECT status FROM rg_quest_goal_heads WHERE quest_ref=:q"),
+                        {'q': foreground['quest_ref']},
+                    ).scalar_one_or_none()
+                    if head_status_row == 'completion_committed':
+                        quest_ended = True
+
+                with query_section('bundle_summary'):
+                    target_refs: list[str] = []
+                    if {'rg_targets', 'rg_target_graphs'} <= extra_tables:
+                        target_refs = [
+                            str(row[0])
+                            for row in c.execute(
+                                text(
+                                    "SELECT t.target_ref FROM rg_targets t "
+                                    "JOIN rg_target_graphs g ON g.graph_ref = t.graph_ref "
+                                    "WHERE g.quest_ref = :quest_ref AND g.cycle_ref = :cycle_ref "
+                                    "ORDER BY t.ordinal ASC, t.target_ref ASC"
+                                ),
+                                scope,
+                            ).all()
+                        ]
+                    report_accepted = False
+                    report_escalation = None
+                    report_notes = None
+                    if 'ar_bundle_reports' in extra_tables:
+                        br_row = c.execute(
+                            text(
+                                "SELECT br.report_json "
+                                "FROM ar_bundle_reports br "
+                                "JOIN ae_stage_run_requests q ON q.request_ref = br.request_ref "
+                                "WHERE q.quest_ref = :quest_ref AND q.cycle_ref = :cycle_ref "
+                                "  AND q.stage = 'bundle' "
+                                "ORDER BY br.ordinal DESC, br.rowid DESC LIMIT 1"
+                            ),
+                            scope,
+                        ).mappings().first()
+                        if br_row is not None:
+                            report_accepted = True
+                            try:
+                                parsed_report = json.loads(str(br_row['report_json'] or '{}'))
+                            except (TypeError, ValueError):
+                                parsed_report = {}
+                            if isinstance(parsed_report, dict):
+                                report_escalation = parsed_report.get('escalation')
+                                report_notes = parsed_report.get('notes')
+                    bundle_skipped = False
+                    if 'ae_stage_commits' in extra_tables:
+                        bundle_skipped = (
+                            c.execute(
+                                text(
+                                    "SELECT 1 FROM ae_stage_commits "
+                                    "WHERE cycle_ref = :cycle_ref AND stage = 'bundle' "
+                                    "  AND disposition = 'skipped' LIMIT 1"
+                                ),
+                                scope,
+                            ).first()
+                            is not None
+                        )
+                        if foreground['stage'] == 'plan':
+                            plan_skipped_to_reasoning = (
+                                c.execute(
+                                    text(
+                                        "SELECT 1 FROM ae_stage_commits "
+                                        "WHERE cycle_ref = :cycle_ref AND stage = 'plan' "
+                                        "  AND epoch = :epoch "
+                                        "  AND disposition = 'no_new_work_required' LIMIT 1"
+                                    ),
+                                    scope,
+                                ).first()
+                                is not None
+                            )
+                    if (
+                        target_refs
+                        or report_accepted
+                        or bundle_skipped
+                        or (
+                            foreground['stage'] == 'bundle'
+                            and {'rg_targets', 'rg_target_graphs'} <= extra_tables
+                        )
+                    ):
+                        resolved_statuses = batch_resolve_target_statuses(
+                            c,
+                            target_refs,
+                            quest_ref=str(foreground['quest_ref']),
+                        )
+                        bundle_summary = build_bundle_summary(
+                            statuses=(resolved_statuses[ref] for ref in target_refs),
+                            report_accepted=report_accepted,
+                            skipped=bundle_skipped,
+                            escalation=report_escalation,
+                            notes=report_notes,
+                        )
+
+                if foreground['stage'] == 'reasoning':
+                    with query_section('pending_quest_completion'):
+                        if {
+                            'rg_quest_goal_heads',
+                            'rg_reasoning_outcome_decisions',
+                            'hc_quest_completion_contexts',
+                        } <= extra_tables:
+                            head_status = c.execute(
+                                text("SELECT status FROM rg_quest_goal_heads WHERE quest_ref=:q"),
+                                {'q': foreground['quest_ref']},
+                            ).scalar_one_or_none()
+                            if head_status == 'open':
+                                cand = c.execute(
+                                    text('''
+                                        SELECT d.outcome_ref, d.transition_ref, d.request_ref
+                                        FROM rg_reasoning_outcome_decisions d
+                                        JOIN ae_stage_run_requests q ON q.request_ref = d.request_ref
+                                        WHERE q.quest_ref = :quest_ref AND q.cycle_ref = :cycle_ref
+                                          AND q.epoch = :epoch AND q.stage = 'reasoning'
+                                          AND d.transition_kind = 'complete_quest'
+                                          AND d.decision = 'accepted'
+                                        ORDER BY d.decided_at DESC, d.decision_ref DESC LIMIT 1
+                                    '''),
+                                    scope,
+                                ).mappings().first()
+                                if cand is not None:
+                                    ctx = c.execute(
+                                        text('''
+                                            SELECT context_ref, decision
+                                            FROM hc_quest_completion_contexts
+                                            WHERE candidate_completion_ref=:cand_ref
+                                            ORDER BY created_at DESC LIMIT 1
+                                        '''),
+                                        {'cand_ref': cand['transition_ref']},
+                                    ).mappings().first()
+                                    if ctx is None or ctx['decision'] != 'rejected':
+                                        pending_quest_completion = {
+                                            'quest_ref': foreground['quest_ref'],
+                                            'source_outcome_ref': cand['outcome_ref'],
+                                            'candidate_completion_ref': cand['transition_ref'],
+                                            'context_ref': None if ctx is None else ctx['context_ref'],
+                                            'decision': None if ctx is None else ctx['decision'],
+                                        }
+
             task = None
             state = 'idle' if foreground is None else 'pending'
+            phase = 'idle' if foreground is None else 'pending'
             reason = None
             if foreground is not None:
-                task = {'kind': 'stage', 'title': STAGES.get(foreground['stage'], foreground['stage']),
-                        'run_ref': None if run is None else run['run_ref'], 'target_ref': None,
-                        'status': 'pending' if run is None else run['status']}
+                stage_started_at = (
+                    None
+                    if run is None
+                    else timestamp(run['created_at'] if run['created_at'] is not None else run['updated_at'])
+                )
+                task = {
+                    'kind': 'stage',
+                    'title': STAGES.get(foreground['stage'], foreground['stage']),
+                    'run_ref': None if run is None else run['run_ref'],
+                    'target_ref': None,
+                    'status': 'pending' if run is None else run['status'],
+                    'started_at': stage_started_at,
+                }
                 if root is not None:
-                    task = {'kind': 'target', 'title': root['title'], 'run_ref': root['run_ref'],
-                            'target_ref': root['target_ref'], 'status': root['status']}
+                    target_started_at = timestamp(
+                        root['created_at'] if root['created_at'] is not None else root['updated_at']
+                    )
+                    task = {
+                        'kind': 'target',
+                        'title': root['title'],
+                        'run_ref': root['run_ref'],
+                        'target_ref': root['target_ref'],
+                        'status': root['status'],
+                        'started_at': target_started_at,
+                    }
                     # The lifecycle stays open while its exact current execution
                     # is suspended for a HumanRequest; that is not model activity.
                     if root['execution_status'] == 'suspended' and root['failure_code'] == 'human_request_wait':
                         task['status'] = 'waiting_for_human'
-                raw = task['status']
-                state = ('running' if raw in ('running','starting') else 'advancing' if raw == 'active'
-                         else 'completed' if raw in ('completed','succeeded') else 'failed' if raw in ('failed','interrupted')
-                         else 'paused' if raw in ('paused','suspended') else 'waiting' if 'wait' in raw or raw == 'blocked'
-                         else 'pending')
-                if foreground['status'] in ('paused','suspended'):
-                    state, reason = 'paused', '当前研究已暂停'
-                elif foreground['status'] in ('completed','closed'):
-                    state = 'completed'
+                raw = str(task['status'] or '')
+                quest_completed = foreground['status'] in ('completed', 'closed') or quest_ended
+                bundle_settled_awaiting_synthesis = (
+                    foreground['stage'] == 'bundle'
+                    and root is None
+                    and bundle_summary is not None
+                    and bundle_summary['total'] > 0
+                    and bundle_summary['counts']['running'] == 0
+                    and bundle_summary['counts']['pending'] == 0
+                    and not bundle_summary['report_accepted']
+                    and not bundle_summary['skipped']
+                )
+                bundle_done_awaiting_reasoning = (
+                    foreground['stage'] == 'bundle'
+                    and (
+                        (bundle_summary is not None and (bundle_summary['report_accepted'] or bundle_summary['skipped']))
+                        or raw in ('completed', 'succeeded')
+                    )
+                )
+                if foreground['status'] in ('paused', 'suspended'):
+                    state, phase, reason = 'paused', 'paused', '当前研究已暂停'
+                elif quest_completed:
+                    state, phase, reason = 'completed', 'completed', None
+                elif pending_quest_completion is not None:
+                    state = 'awaiting_quest_completion'
+                    phase = 'awaiting_quest_completion'
+                    reason = '研究结论与拟交付成果已提交，等待你确认是否结题'
+                elif raw in ('failed', 'interrupted'):
+                    state, phase = 'failed', 'failed'
                 elif waiting is not None and root is None:
-                    state, reason = 'waiting', waiting['obligation']
-                elif foreground['pending_operation_ref']:
-                    reason = '等待当前研究控制操作完成'
-                elif state == 'pending':
-                    reason = '等待工作器接续当前阶段'
-                elif dispatch_wait is not None and dispatch_wait['action'] == 'wait' and root is None:
-                    state, reason = 'waiting', dispatch_wait['rationale']
-                elif raw == 'awaiting_acceptance':
-                    reason = '当前阶段输出已生成，等待系统接纳'
+                    state, phase, reason = 'waiting', 'waiting', waiting['obligation']
                 elif raw == 'waiting_for_human':
-                    reason = '当前实验任务等待人机协作条件，可在「需要你」中查看并回应'
-                elif state == 'waiting':
-                    reason = '等待当前任务的继续条件；详情中可查看具体原因'
-            pending_quest_completion = None
-            if foreground is not None and foreground['stage'] == 'reasoning':
-                with query_section('pending_quest_completion'):
-                    existing_tables = {
-                        row[0]
-                        for row in c.execute(
-                            text(
-                                "SELECT name FROM sqlite_master WHERE type='table' "
-                                "AND name IN ('rg_quest_goal_heads','rg_reasoning_outcome_decisions','hc_quest_completion_contexts')"
-                            )
-                        ).all()
-                    }
-                    if {
-                        'rg_quest_goal_heads',
-                        'rg_reasoning_outcome_decisions',
-                        'hc_quest_completion_contexts',
-                    } <= existing_tables:
-                        head_status = c.execute(
-                            text("SELECT status FROM rg_quest_goal_heads WHERE quest_ref=:q"),
-                            {'q': foreground['quest_ref']},
-                        ).scalar_one_or_none()
-                        if head_status == 'open':
-                            cand = c.execute(
-                                text('''
-                                    SELECT d.outcome_ref, d.transition_ref, d.request_ref
-                                    FROM rg_reasoning_outcome_decisions d
-                                    JOIN ae_stage_run_requests q ON q.request_ref = d.request_ref
-                                    WHERE q.quest_ref = :quest_ref AND q.cycle_ref = :cycle_ref
-                                      AND q.epoch = :epoch AND q.stage = 'reasoning'
-                                      AND d.transition_kind = 'complete_quest'
-                                      AND d.decision = 'accepted'
-                                    ORDER BY d.decided_at DESC, d.decision_ref DESC LIMIT 1
-                                '''),
-                                scope,
-                            ).mappings().first()
-                            if cand is not None:
-                                ctx = c.execute(
-                                    text('''
-                                        SELECT context_ref, decision
-                                        FROM hc_quest_completion_contexts
-                                        WHERE candidate_completion_ref=:cand_ref
-                                        ORDER BY created_at DESC LIMIT 1
-                                    '''),
-                                    {'cand_ref': cand['transition_ref']},
-                                ).mappings().first()
-                                if ctx is None or ctx['decision'] != 'rejected':
-                                    pending_quest_completion = {
-                                        'quest_ref': foreground['quest_ref'],
-                                        'source_outcome_ref': cand['outcome_ref'],
-                                        'candidate_completion_ref': cand['transition_ref'],
-                                        'context_ref': None if ctx is None else ctx['context_ref'],
-                                        'decision': None if ctx is None else ctx['decision'],
-                                    }
+                    state = 'waiting'
+                    phase = 'waiting'
+                    reason = '当前工作任务等待人机协作条件，可在「需要你」中查看并回应'
+                elif root is not None and raw in ('running', 'starting', 'active', 'finalizing'):
+                    state, phase = 'running', 'running'
+                    if foreground['pending_operation_ref']:
+                        reason = '等待当前研究控制操作完成'
+                elif bundle_done_awaiting_reasoning:
+                    state = 'awaiting_reasoning'
+                    phase = 'awaiting_reasoning'
+                    reason = '本轮执行与证据已汇总，等待进入研究判断'
+                elif foreground['stage'] == 'plan' and plan_skipped_to_reasoning:
+                    state = 'awaiting_reasoning'
+                    phase = 'awaiting_reasoning'
+                    reason = '本轮无需新增工作项，等待进入研究判断'
+                elif bundle_settled_awaiting_synthesis:
+                    state = 'awaiting_bundle_synthesis'
+                    phase = 'awaiting_bundle_synthesis'
+                    reason = (
+                        '当前阶段输出已生成，等待系统接纳'
+                        if raw == 'awaiting_acceptance'
+                        else '本轮工作项已全部结束，等待汇总并收口'
+                    )
+                elif (
+                    (
+                        root is None
+                        and raw in ('running', 'starting')
+                        and not (dispatch_wait is not None and dispatch_wait['action'] == 'wait')
+                    )
+                    or (
+                        autonomous_deepfetch is not None
+                        and autonomous_deepfetch['status'] in ('running', 'accepting')
+                    )
+                ):
+                    state, phase = 'running', 'running'
+                    if foreground['pending_operation_ref']:
+                        reason = '等待当前研究控制操作完成'
+                elif foreground['stage'] == 'reasoning' and raw != 'active':
+                    state = 'awaiting_reasoning'
+                    phase = 'awaiting_reasoning'
+                    reason = (
+                        '当前阶段输出已生成，等待系统接纳'
+                        if raw == 'awaiting_acceptance'
+                        else '等待工作器接续研究判断'
+                    )
+                elif dispatch_wait is not None and dispatch_wait['action'] == 'wait' and root is None:
+                    state, phase, reason = 'waiting', 'waiting', dispatch_wait['rationale']
+                elif raw == 'active':
+                    state, phase = 'advancing', 'running'
+                    if foreground['pending_operation_ref']:
+                        reason = '等待当前研究控制操作完成'
+                elif raw in ('completed', 'succeeded'):
+                    # A single stage run finishing while the Quest foreground is still active
+                    # MUST NEVER report top-level state='completed'.
+                    state, phase = 'advancing', 'running'
+                    reason = '当前阶段已完成，等待推进到下一阶段'
+                elif raw in ('paused', 'suspended'):
+                    state, phase = 'paused', 'paused'
+                elif raw == 'awaiting_acceptance':
+                    state, phase, reason = 'waiting', 'waiting', '当前阶段输出已生成，等待系统接纳'
+                elif 'wait' in raw or raw == 'blocked':
+                    state, phase, reason = 'waiting', 'waiting', '等待当前任务的继续条件；详情中可查看具体原因'
+                else:
+                    state, phase = 'pending', 'pending'
+                    reason = (
+                        '等待当前研究控制操作完成'
+                        if foreground['pending_operation_ref']
+                        else '等待工作器接续当前阶段'
+                    )
             with query_section('submission_revision'):
                 submission_revision = query_active_rejection_summary(
                     c,
@@ -596,9 +810,13 @@ class RuntimeStatusReader:
                 'revision_domain': self.database.revision_domain(),
                 'observed_at': observed_at,
                 'updated_at': observed_at if event is None else timestamp(event['recorded_at']),
-                'state': state, 'current_task': task, 'waiting_reason': reason,
+                'state': state,
+                'phase': phase,
+                'current_task': task,
+                'waiting_reason': reason,
                 'pending_requests': pending_requests,
                 'foreground': None if foreground is None else dict(foreground),
+                'bundle_summary': bundle_summary,
                 'autonomous_deepfetch': autonomous_deepfetch,
                 'pending_quest_completion': pending_quest_completion,
                 'submission_revision': submission_revision,
@@ -616,7 +834,8 @@ def project_worker_health(status: dict, health: dict) -> None:
     checks = health.get('checks', []) if isinstance(health, dict) else []
     alerts, _ = summarize_health_alerts(checks, foreground=foreground, current_task=task)
     status['health_alerts'] = alerts
-    if (not foreground or not task or status.get('state') in {'paused', 'idle'}
+    if (not foreground or not task
+            or status.get('state') in {'paused', 'idle', 'awaiting_quest_completion'}
             or foreground.get('status') in {'completed', 'closed'}):
         return
     include_target = task.get('kind') == 'target' or _normalize_stage(foreground.get('stage')) == 'bundle'

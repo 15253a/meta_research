@@ -9,6 +9,10 @@ from sqlalchemy import text
 
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
 from meta_research.accepted_research import AcceptedResearchReader
+from meta_research.target_outcome_card import (
+    batch_resolve_target_statuses,
+    build_bundle_summary,
+)
 from meta_research.target_result_summary import project_target_display_summary
 
 
@@ -18,7 +22,6 @@ SCHEMA = "meta-research/research-overview/v1"
 _TRANSITION_KIND_LABELS: dict[str, str] = {
     "next_cycle": "建议进入下一轮",
     "complete_quest": "建议结题确认",
-    "replan_required": "需要调整方案",
 }
 
 
@@ -187,6 +190,31 @@ def _extract_reasoning_skeleton(artifacts: list[dict[str, Any]]) -> dict[str, An
         "transition_kind": t_kind_str,
         "transition_label": _TRANSITION_KIND_LABELS.get(t_kind_str, t_kind_str) if t_kind_str else None,
     }
+
+
+def _extract_cycle_bundle_summary(
+    cycle_targets: list[dict[str, Any]],
+    bundle_artifacts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build homomorphic cycle-level bundle_summary (4+2 counts + neutral escalation)."""
+    latest_report = next(
+        (
+            item
+            for item in reversed(bundle_artifacts)
+            if item.get("status") in {"accepted", "report_accepted"}
+            and isinstance(item.get("content"), dict)
+        ),
+        None,
+    )
+    skipped = any(item.get("status") == "skipped" for item in bundle_artifacts)
+    content = latest_report["content"] if latest_report is not None else {}
+    return build_bundle_summary(
+        statuses=(str(item.get("status") or "pending") for item in cycle_targets),
+        report_accepted=latest_report is not None,
+        skipped=skipped,
+        escalation=content.get("escalation") if isinstance(content, dict) else None,
+        notes=content.get("notes") if isinstance(content, dict) else None,
+    )
 
 
 class ResearchOverviewReader(AcceptedResearchReader):
@@ -813,6 +841,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
                         finding = self._finding(quest_ref, cycle, ordinal, artifact, scope)
                         if finding is not None:
                             findings[scope].append(finding)
+            cycle_targets = targets_by_cycle.get(cycle.cycle_ref, [])
             cycles.append({
                 "cycle_ref": cycle.cycle_ref,
                 "question_ref": cycle.question_ref,
@@ -820,7 +849,8 @@ class ResearchOverviewReader(AcceptedResearchReader):
                 "stages": stages,
                 "idea": _extract_idea_skeleton(stages["idea"]),
                 "plan": _extract_plan_skeleton(stages["plan"]),
-                "targets": targets_by_cycle.get(cycle.cycle_ref, []),
+                "bundle_summary": _extract_cycle_bundle_summary(cycle_targets, stages["bundle"]),
+                "targets": cycle_targets,
                 "reasoning": _extract_reasoning_skeleton(stages["reasoning"]),
                 "stage_sessions": stage_sessions_by_cycle.get(cycle.cycle_ref, {}),
             })
@@ -975,6 +1005,12 @@ class ResearchOverviewReader(AcceptedResearchReader):
                 ).mappings().all():
                     handoffs_by_target[str(row["target_ref"])] = dict(row)
 
+            canonical_statuses = batch_resolve_target_statuses(
+                connection,
+                [str(r["target_ref"]) for r in target_rows],
+                quest_ref=quest_ref,
+            )
+
             by_cycle: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for row in target_rows:
                 target_ref = str(row["target_ref"])
@@ -1034,30 +1070,7 @@ class ResearchOverviewReader(AcceptedResearchReader):
                             "summary_zh": term_summary or "已按研究目标或授权决定取消",
                         }
 
-                lc_status = str(lifecycle_info.get("status") or "").lower() if lifecycle_info else ""
-                if commit_ref is not None:
-                    status = "committed"
-                elif blocker is not None:
-                    if blocker["code"] == "semantic_barrier":
-                        status = "semantic_barrier"
-                    elif blocker["code"] == "technical_blocker":
-                        status = "technical_blocker"
-                    elif blocker["code"] in {"authorization_declined", "dependency_cancelled", "goal_cancelled", "goal_work_disposition"}:
-                        status = "cancelled"
-                    else:
-                        status = "blocked"
-                elif lc_status in {"running", "finalizing"}:
-                    status = "running"
-                elif lc_status in {"failed", "interrupted"}:
-                    status = "failed"
-                elif lc_status == "cancelled":
-                    status = "cancelled"
-                elif lc_status == "completed":
-                    status = "completed"
-                elif launch_info is not None:
-                    status = str(launch_info.get("status") or "pending")
-                else:
-                    status = "pending"
+                status = canonical_statuses.get(target_ref, "pending")
 
                 display: dict[str, Any] = {}
                 if commit_ref is not None:

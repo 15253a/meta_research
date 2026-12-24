@@ -119,7 +119,7 @@ export function extractExactMetricRows(rawRows: readonly OverviewTargetMetricRow
     const methodLabel = (typeof row.method_label === "string" && row.method_label.trim())
       || (typeof row.attempt_key === "string" && row.attempt_key.trim())
       || (typeof row.run_key === "string" && row.run_key.trim())
-      || "实验运行";
+      || "方法运行";
     rows.push({
       run_key: typeof row.run_key === "string" ? row.run_key : null,
       method_label: methodLabel,
@@ -241,9 +241,6 @@ export function mergeOverviewTimelineTargets(params: {
     const isBlocked = !isCommitted && !isSemanticBarrier && !isTechnicalBlocker && !isCancelled && Boolean(
       liveTarget?.blocker
       || ov?.blocker
-      || ov?.status === "blocked"
-      || ov?.status === "failed"
-      || liveTarget?.status === "failed"
       || (!unavailable && currentSession?.status === "failed"),
     );
     const hasSettledSummary = nodesList.some(node => node.kind === "target" && node.target_ref === targetRef && node.cycle_ref === cycleRef && Boolean(node.summary?.trim()));
@@ -321,7 +318,7 @@ export function targetResearchFacts(target: BundleTargetProjection, candidate?: 
     && runtimeStatus.health.checks.some(check => ["target_run_worker", "target_root_lifecycle"].includes(check.name) && check.status === "unavailable");
   const retrySummary = runtimeFailure && retry?.target_ref === target.target_ref && retry.run_ref === target.target_run_ref ? retry.summary : null;
   const execution = exactTargetExecution(target);
-  const technicalFailure = !commit && execution?.status === "failed" || Boolean(runtimeFailure) || !commit && (["failed", "fenced"].includes(target.status) || Boolean(blockerCode && !coordination && !blockerCode.startsWith("target_high_risk_authorization")));
+  const technicalFailure = !commit && execution?.status === "failed" || Boolean(runtimeFailure) || !commit && (target.status === "technical_blocker" || Boolean(blockerCode && !coordination && !blockerCode.startsWith("target_high_risk_authorization")));
   const result = commit ? null : "研究结果尚未接纳";
   const acceptance = "研究记录已接纳";
   const summary = runtimePaused ? "研究已暂停，保留 Target 记录" : retrySummary || (runtimeFailure ? "Target 推进受阻" : openRequests.length ? "有待人类答复的求助" : technicalFailure ? "技术执行受阻" : coordination ? "等待研究调整" : commit ? acceptance : (execution?.status === "running" && executionConfirmed !== false || target.current_execution === undefined && executionConfirmed === true) ? "Target 正在开展工作" : execution?.status === "stopped" ? "Target 执行已停止，研究结果尚未接纳" : execution?.status === "completed" ? "Target 执行已结束，研究结果尚未接纳" : target.status === "running" ? "Target 执行状态待确认" : "等待研究工作接续");

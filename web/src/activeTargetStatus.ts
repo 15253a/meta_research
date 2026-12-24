@@ -26,9 +26,12 @@ export function observedActiveTarget(status: RuntimeStatus | null, roots: RootSe
     && session.target_ref && session.run_ref && roots.active_session_refs.includes(session.session_ref))
     .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0) || a.session_ref.localeCompare(b.session_ref))[0];
   if (!target) return null;
+  const startedAt = typeof target.created_at === "number" && Number.isFinite(target.created_at)
+    ? new Date(target.created_at * 1_000).toISOString()
+    : (status.current_task?.started_at ?? null);
   return {
-    status: { ...status, state: "running", waiting_reason: null, current_task: {
-      kind: "target", title: target.title, run_ref: target.run_ref, target_ref: target.target_ref, status: "running",
+    status: { ...status, state: "running", phase: "running", waiting_reason: null, current_task: {
+      kind: "target", title: target.title, run_ref: target.run_ref, target_ref: target.target_ref, status: "running", started_at: startedAt,
     } },
     target, observedAt: new Date(observedMs).toISOString(),
   };

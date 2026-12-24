@@ -907,6 +907,7 @@ export type ManualQuestionCreationRawView = {
   quest_goal?: {
     goal: string;
     completion_criteria: string;
+    background?: string | null;
     revision_ref?: string | null;
     status?: string | null;
   } | null;
@@ -1266,8 +1267,34 @@ export type BundleTargetProjection = {
   [key: string]: unknown;
 };
 
+export type BundleTargetCounts = {
+  committed: number;
+  semantic_barrier: number;
+  technical_blocker: number;
+  cancelled: number;
+  running: number;
+  pending: number;
+};
+
+export type BundleEscalationSummary = {
+  kind: string;
+  reason: string;
+  details: string;
+  suggested_changes?: string;
+  evidence_refs?: string[];
+};
+
+export type BundleSummaryView = {
+  total: number;
+  counts: BundleTargetCounts;
+  report_accepted: boolean;
+  skipped: boolean;
+  escalation: BundleEscalationSummary | null;
+  notes: string | null;
+};
+
 export type BundleTargetCommitProjection = {
-  status: "realized" | string;
+  status: "committed" | string;
   commit_ref: string;
   target_ref: string;
   target_run_ref: string;
@@ -1649,9 +1676,12 @@ export type QuestCompletionView = {
   };
   goal_revision: {
     goal_revision_ref?: string;
+    background?: string | null;
     goal?: {
       goal?: string;
       completion_criteria?: string;
+      background?: string | null;
+      background_and_initial_direction?: string | null;
       [key: string]: unknown;
     } | string;
     completion_criteria?: string;
@@ -1819,6 +1849,7 @@ export type PublicSnapshot = {
       draft_hash: string | null;
       goal: string | null;
       completion_criteria: string | null;
+      background?: string | null;
       origin?: "initialization" | "evolution";
       sequence?: number;
       parent_ref?: string | null;
@@ -2680,7 +2711,13 @@ export function fetchQuestResearchTime(questRef: string, signal?: AbortSignal): 
 export type QuestGoalRevisionDetail = {
   goal_revision_ref: string;
   sequence?: number;
-  goal: { goal: string; completion_criteria: string };
+  background?: string | null;
+  goal: {
+    goal: string;
+    completion_criteria: string;
+    background?: string | null;
+    background_and_initial_direction?: string | null;
+  };
   judgment?: string;
   criteria_review?: string;
   conditions: {

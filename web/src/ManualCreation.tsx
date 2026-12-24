@@ -120,6 +120,7 @@ export type ManualQuestionCreationView = {
   quest_goal?: {
     goal: string;
     completion_criteria: string;
+    background?: string | null;
     revision_ref?: string | null;
     status?: string | null;
   } | null;
@@ -1024,6 +1025,9 @@ export function ManualCreation({
                   <div>
                     <b>当前研究总目标（自动继承）</b>
                     <p>{view.quest_goal.goal}</p>
+                    {typeof view.quest_goal.background === "string" && view.quest_goal.background.trim() ? (
+                      <small>研究背景：{view.quest_goal.background.trim()}</small>
+                    ) : null}
                     {view.quest_goal.completion_criteria ? (
                       <small>完成判定：{view.quest_goal.completion_criteria}</small>
                     ) : null}

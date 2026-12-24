@@ -286,11 +286,10 @@ export function publicMessageContent(text: string): {
     return { body: direct, action, structured: true };
   }
   const parts: string[] = [];
-  if (action === "complete_bundle") parts.push("已完成本批实验整合，准备收口并进入下一阶段。");
-  else if (action === "propose_targets") parts.push("已提出新一轮实验任务安排。");
-  else if (action === "replan_required") parts.push("建议根据当前证据调整验证计划。");
-  else if (action === "wait") parts.push("正在等待当前实验任务或前置条件完成。");
-  else if (action === "dispatch") parts.push("正在安排实验任务启动执行。");
+  if (action === "close_bundle" || action === "complete_bundle") parts.push("已完成本轮工作整合，准备收口并进入下一阶段。");
+  else if (action === "propose_targets") parts.push("已提出新一轮工作任务安排。");
+  else if (action === "wait") parts.push("正在等待当前工作任务或前置条件完成。");
+  else if (action === "dispatch") parts.push("正在安排工作任务启动执行。");
   else if (action === "complete") parts.push("已提交本阶段结构化结果。");
   if (Array.isArray(value.candidates) && value.candidates.length > 0) {
     parts.push(`包含 ${value.candidates.length} 项候选方向/任务。`);
@@ -308,8 +307,8 @@ const TOOL_LABEL_PREFIXES: [string, string][] = [
   ["research_graph.literature.", "查阅文献库"],
   ["research_graph.candidates.promote", "转正候选资产"],
   ["research_graph.baselines.", "核对基线合同"],
-  ["research_graph.target_formal_results.", "读取实验结果"],
-  ["research_graph.target_commits.", "查阅实验提交"],
+  ["research_graph.target_formal_results.", "读取工作结果"],
+  ["research_graph.target_commits.", "查阅工作提交"],
   ["research_graph.", "查阅研究图谱"],
   ["research_memory.content.read", "读取研究材料"],
   ["research_memory.", "查阅研究记忆库"],

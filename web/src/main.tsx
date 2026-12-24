@@ -20,6 +20,7 @@ import { observedActiveTarget } from "./activeTargetStatus";
 import { observedTargetRetry, selectTarget, targetIsExecuting, targetResearchFacts, type OverviewCycleTarget } from "./targetResearchFacts";
 import { BoundedDetails, PageWindow } from "./BoundedDetails";
 import { ResearchIcon, SpectrumStages, spectrumStage } from "./Spectrum";
+import { resolveGoalBackground } from "./QuestGoalEvolution";
 import { ResearchMotionProvider, ResearchMotionControl } from "./ResearchMotion";
 import { conversationContext, useWorkspaceStatus } from "./workspaceStatus";
 import { stageSectionLabelZh } from "./runtimeAlerts";
@@ -615,9 +616,9 @@ const stagePositions: Array<{
   position: StagePosition;
   purpose: string;
 }> = [
-  { kind: "Idea", position: "idea", purpose: "形成候选解释" },
-  { kind: "Plan", position: "plan", purpose: "设计验证路线" },
-  { kind: "Bundle", position: "bundle", purpose: "收集实验与证据" },
+  { kind: "Idea", position: "idea", purpose: "提出可行路线" },
+  { kind: "Plan", position: "plan", purpose: "制定本轮工作计划" },
+  { kind: "Bundle", position: "bundle", purpose: "推进工作并收集证据" },
   { kind: "Reasoning", position: "reasoning", purpose: "综合证据形成判断" },
 ];
 
@@ -813,11 +814,11 @@ function researchWorkCopy(stage: CurrentStageSurface | null): {
   }
   if (run) {
     const work = stage.kind === "Idea"
-      ? "形成候选解释"
+      ? "构思可行路线"
       : stage.kind === "Plan"
-        ? "设计验证路线"
+        ? "制定工作计划"
         : stage.kind === "Bundle"
-          ? "运行实验并收集证据"
+          ? "推进工作并收集证据"
           : "综合证据并形成判断";
     const reviewing = run.provider_operations?.review?.status === "prepared";
     return {
@@ -835,6 +836,53 @@ function researchWorkCopy(stage: CurrentStageSurface | null): {
   };
 }
 
+function summarizeBundleTargetCounts(bundleStage: BundleStageProjection): {
+  committed: number;
+  semantic_barrier: number;
+  technical_blocker: number;
+  cancelled: number;
+  running: number;
+  pending: number;
+} {
+  const counts = {
+    committed: 0,
+    semantic_barrier: 0,
+    technical_blocker: 0,
+    cancelled: 0,
+    running: 0,
+    pending: 0,
+  };
+  const committedRefs = new Set(bundleStage.target_commits.map((item) => item.target_ref));
+  for (const target of bundleStage.target_graph.targets) {
+    const raw = (target.status || "").toLowerCase();
+    if (committedRefs.has(target.target_ref) || raw === "committed") {
+      counts.committed += 1;
+    } else if (raw === "semantic_barrier") {
+      counts.semantic_barrier += 1;
+    } else if (raw === "technical_blocker") {
+      counts.technical_blocker += 1;
+    } else if (raw === "cancelled") {
+      counts.cancelled += 1;
+    } else if (raw === "running" || raw === "finalizing") {
+      counts.running += 1;
+    } else {
+      counts.pending += 1;
+    }
+  }
+  return counts;
+}
+
+function formatBundleTargetDistributionText(counts: ReturnType<typeof summarizeBundleTargetCounts>): string {
+  const parts: string[] = [];
+  if (counts.committed > 0) parts.push(`已交付 ${counts.committed}`);
+  if (counts.semantic_barrier > 0) parts.push(`科学障碍 ${counts.semantic_barrier}`);
+  if (counts.technical_blocker > 0) parts.push(`执行遇阻 ${counts.technical_blocker}`);
+  if (counts.cancelled > 0) parts.push(`已取消 ${counts.cancelled}`);
+  if (counts.running > 0) parts.push(`运行中 ${counts.running}`);
+  if (counts.pending > 0) parts.push(`待启动 ${counts.pending}`);
+  return parts.join(" · ");
+}
+
 function researchProductCopy(stage: CurrentStageSurface | null): {
   title: string;
   detail: string;
@@ -842,29 +890,30 @@ function researchProductCopy(stage: CurrentStageSurface | null): {
   if (!stage) return { title: "暂无新产物", detail: "研究开始后会在这里累计真实材料。" };
   if (stage.kind === "Idea") {
     if (stage.projection.outcome_acceptance.outcome_ref) {
-      return { title: "候选解释已经保存", detail: "可供后续验证路线继续使用。" };
+      return { title: "候选路线已经保存", detail: "可供后续工作计划继续使用。" };
     }
     if (stage.projection.run?.primary_draft_checkpoint) {
       return { title: "已形成一份中间草稿", detail: "草稿仍可能被根 Agent 修订。" };
     }
-    return { title: "等待首份候选解释", detail: "尚未把运行活动冒充成研究产物。" };
+    return { title: "等待首份候选路线", detail: "尚未把运行活动冒充成研究产物。" };
   }
   if (stage.kind === "Plan") {
     const acceptance = stage.projection.plan_acceptance;
     if (acceptance.formal_plan_ref || acceptance.plan_document_ref) {
       return {
-        title: "验证方案已经形成",
-        detail: `${acceptance.gap_count ?? 0} 个待验证缺口 · ${acceptance.work_brief_count ?? 0} 个工作任务`,
+        title: "研究计划已经形成",
+        detail: `${acceptance.gap_count ?? 0} 个待解决缺口 · ${acceptance.work_brief_count ?? 0} 个工作任务`,
       };
     }
-    return { title: "等待验证方案", detail: "根 Agent 仍在把候选解释转成可执行研究路线。" };
+    return { title: "等待研究计划", detail: "根 Agent 仍在把候选路线转成可执行工作安排。" };
   }
   if (stage.kind === "Bundle") {
-    const complete = stage.projection.target_commits.length;
+    const counts = summarizeBundleTargetCounts(stage.projection);
     const total = stage.projection.target_graph.targets.length;
+    const summaryText = formatBundleTargetDistributionText(counts);
     return {
-      title: `${complete} 份实验结果已冻结`,
-      detail: total ? `${total - complete} 个研究目标仍未形成最终结果。` : "尚未建立实验目标。",
+      title: total ? `共 ${total} 项工作任务` : "尚未派发工作任务",
+      detail: total ? `${summaryText}（已接纳结果会完整保留）` : "尚未建立工作任务清单。",
     };
   }
   if (stage.projection.reasoning_acceptance.outcome_ref) {
@@ -878,7 +927,7 @@ function researchProductCopy(stage: CurrentStageSurface | null): {
 
 function researchEventCopy(eventType: string): string {
   if (eventType === "agent_runtime.target_root_observations_available") {
-    return "实验任务产生了新的命令输出";
+    return "工作任务产生了新的命令输出";
   }
   if (eventType.includes("stage_run_admitted")) {
     return "根 Agent 已开始一段真实工作";
@@ -917,16 +966,10 @@ function acceptedChangeSummary(snapshot: PublicSnapshot): string {
   if (snapshot.quest_completion.current?.status === "ended") {
     return "结题结果已确认，当前研究已正式结束";
   }
-  if (
-    snapshot.bundle_stage?.disposition.report_disposition === "exhausted" &&
-    snapshot.bundle_stage.bundle_exhaustion?.kind === "BundleExhaustion"
-  ) {
-    return "本轮实验探索已穷尽并形成收口依据";
-  }
   for (const [name, projection] of [
     ["研究判断", snapshot.reasoning_stage],
-    ["实验与证据", snapshot.bundle_stage],
-    ["验证计划", snapshot.plan_stage],
+    ["执行与证据", snapshot.bundle_stage],
+    ["研究计划", snapshot.plan_stage],
     ["研究思路", snapshot.idea_stage],
   ] as const) {
     if (projection?.stage_commit) {
@@ -961,7 +1004,7 @@ function nextStepSummary(snapshot: PublicSnapshot): string {
   const stage = currentStageSurface(snapshot);
   if (!stage) return "从当前已接纳 Question 继续";
   const nextStage = stage.projection.stage_commit?.next_stage;
-  if (nextStage) return `由 Advancement Engine 进入 ${nextStage}`;
+  if (nextStage) return `即将进入下一阶段：${nextStage}`;
   if (stage.projection.run) {
     return `等待 ${stage.kind} 的执行、内容接纳、领域接纳与推进各自完成`;
   }
@@ -984,9 +1027,12 @@ function GoalHistory({ questRef, initial }: { questRef: string; initial: QuestGo
     }
   }
   return <>
-    <ol start={page.offset + 1}>{page.items.map((revision) => (
+    <ol start={page.offset + 1}>{page.items.map((revision) => {
+      const background = resolveGoalBackground(revision);
+      return (
       <li key={revision.goal_revision_ref}>
         <b>版本 {revision.sequence ?? 0} · {revision.goal.goal}</b>
+        {background ? <p>研究背景：{background}</p> : null}
         <p>完成标准：{revision.goal.completion_criteria}</p>
         {revision.judgment ? <p>调整理由：{revision.judgment}</p> : null}
         {revision.criteria_review ? <p>标准评审：{revision.criteria_review}</p> : null}
@@ -1008,7 +1054,8 @@ function GoalHistory({ questRef, initial }: { questRef: string; initial: QuestGo
           ))}</ul>
         </> : <p>初始化版本未记录条件快照。</p>}
       </li>
-    ))}</ol>
+      );
+    })}</ol>
     {error ? <p role="alert">{error}</p> : null}
     <nav aria-label="目标历史分页">
       <button type="button" disabled={loading || page.offset === 0} onClick={() => void load(Math.max(0, page.offset - 20))}>上一页</button>
@@ -1022,9 +1069,11 @@ function ReturnSummary({ snapshot }: { snapshot: PublicSnapshot }) {
     status: "unavailable" as const,
     goal: null,
     completion_criteria: null,
+    background: null,
     goal_revision_ref: null,
     reason: { code: "quest_goal_projection_unavailable" },
   };
+  const questBackground = quest.status === "ready" ? resolveGoalBackground(quest) : null;
   return (
     <section
       className="lumen-card research-goal-summary"
@@ -1034,6 +1083,7 @@ function ReturnSummary({ snapshot }: { snapshot: PublicSnapshot }) {
       <article>
         <h2>当前目标</h2>
         <b>{quest.status === "ready" ? quest.goal : quest.reason?.code ?? "unavailable"}</b>
+        {questBackground ? <p>研究背景：{questBackground}</p> : null}
         <span>{quest.status === "ready"
           ? `完成标准：${quest.completion_criteria} · 版本 ${quest.sequence ?? 0}`
           : "当前目标暂不可用"}</span>
@@ -1088,8 +1138,8 @@ type ResearchActivityItem = {
 
 const managedActivityKinds = {
   idea_stage: { lane: "stage", label: "研究思路" },
-  plan_stage: { lane: "stage", label: "验证计划" },
-  bundle_stage: { lane: "bundle", label: "实验策略" },
+  plan_stage: { lane: "stage", label: "研究计划" },
+  bundle_stage: { lane: "bundle", label: "执行与证据" },
   reasoning_stage: { lane: "stage", label: "研究判断" },
   deepfetch: { lane: "acquisition", label: "文献检索" },
   acquisition: { lane: "acquisition", label: "资料获取任务" },
@@ -1134,17 +1184,18 @@ function targetActivity(
 
 function activityStatusCopy(status: string): string {
   const labels: Record<string, string> = {
-    running: "正在运行",
-    active: "正在运行",
+    running: "运行中",
+    active: "运行中",
+    pending: "待启动",
     completed: "已完成",
-    committed: "已完成",
-    realized: "已形成结果",
+    committed: "结果已接纳",
+    semantic_barrier: "遇到科学障碍",
+    technical_blocker: "执行遇阻",
     suspended: "已暂停",
     paused: "已暂停",
-    blocked: "等待处理",
-    failed: "运行失败",
+    waiting: "等待继续条件",
+    awaiting_acceptance: "等待核验接纳",
     cancelled: "已取消",
-    fenced: "已停止",
   };
   return labels[status.toLowerCase()] ?? "状态已记录";
 }
@@ -1395,7 +1446,7 @@ function StageRawOutputFeed({ item }: { item: ResearchActivityItem }) {
   const phaseLabel = terminal?.phase === "review" ? "历史审查"
     : terminal?.phase === "primary" ? "主任务"
       : terminal?.phase === "autonomous-resume" ? "继续研究"
-        : terminal?.phase?.startsWith("target-batch-") ? `第 ${terminal.phase.slice(13)} 批实验调度`
+        : terminal?.phase?.startsWith("target-batch-") ? `第 ${terminal.phase.slice(13)} 批任务调度`
           : terminal?.phase?.startsWith("dispatch-") ? `第 ${terminal.phase.slice(9)} 次调度`
             : terminal?.phase ?? (selectedPhase === "primary" ? "主任务" : "当前任务");
   useEffect(() => {
@@ -1841,7 +1892,7 @@ function receiptSubject(value: unknown): string | null {
 }
 
 function isRunBlocked(status: string): boolean {
-  return ["blocked", "unavailable", "failed", "fenced", "outcome_unknown"].includes(
+  return ["unavailable", "failed", "outcome_unknown"].includes(
     status,
   );
 }
@@ -1870,54 +1921,54 @@ function ideaFactRows(
     acceptance.status,
   );
 
-  let acceptanceTitle = "尚未提交 Owner 接纳";
+  let acceptanceTitle = "尚未提交结果核验";
   if (acceptance.status === "awaiting_content") {
-    acceptanceTitle = `Attempt 执行证据已形成；${outcomeKind} 正等待 Research Memory 接纳内容`;
+    acceptanceTitle = `本轮产出已提交；${outcomeKind} 正等待内容归档核验`;
   } else if (acceptance.status === "awaiting_domain") {
-    acceptanceTitle = `Attempt 执行证据已形成；${outcomeKind} 正等待 Research Graph 接纳`;
+    acceptanceTitle = `本轮产出已提交；${outcomeKind} 正等待研究图谱核验`;
   } else if (acceptance.status === "accepted") {
     acceptanceTitle = run?.status === "completed"
-      ? `${outcomeKind} 已由 Research Graph 接纳；Run completion 已独立形成`
-      : `${outcomeKind} 已由 Research Graph 接纳；仍未等于 Run completed 或 Stage 推进`;
+      ? `${outcomeKind} 已核验接纳；阶段执行已结束`
+      : `${outcomeKind} 已核验接纳；等待阶段收口推进`;
   } else if (acceptance.status === "rejected") {
-    acceptanceTitle = `${outcomeKind} 已被退回；current Session 将依据反馈修订重提`;
+    acceptanceTitle = `${outcomeKind} 已被退回；当前会话将依据反馈修订重提`;
   } else if (acceptance.status === "stale") {
-    acceptanceTitle = `${outcomeKind} 的 frozen basis 已陈旧，不能继续推进`;
+    acceptanceTitle = `${outcomeKind} 的上下文依据已过时，不能继续推进`;
   } else if (acceptance.status === "needs_input") {
-    acceptanceTitle = `${outcomeKind} 需要精确输入；相关工作保持等待`;
+    acceptanceTitle = `${outcomeKind} 需要补充输入；相关工作保持等待`;
   }
 
   return [
     {
       slot: "eligibility",
-      label: "Idea eligibility",
-      owner: "AE",
+      label: "启动条件",
+      owner: "推进调度",
       state: eligibilityBlocked
         ? "blocked"
         : phase === "eligibility" ? "current" : "done",
       title: eligibility.status === "eligible"
-        ? "首个 Idea Stage 已具备启动资格"
+        ? "研究思路阶段已具备启动条件"
         : eligibility.status === "requested"
-          ? "启动资格已由 current StageRunRequest 消费"
-          : `Idea eligibility · ${eligibility.status}`,
+          ? "启动条件已确认并派发阶段请求"
+          : `启动条件 · ${eligibility.status}`,
       status: eligibility.status,
     },
     {
       slot: "stage-run-request",
-      label: "StageRunRequest",
-      owner: "AE",
+      label: "阶段请求",
+      owner: "推进调度",
       state: request
         ? phase === "stage-run-request" ? "current" : "done"
         : "pending",
       title: request
-        ? "已冻结 AcceptedQuestionBinding 与 Idea ContextPack"
-        : "等待 Advancement Engine 签发冻结请求",
+        ? "已锁定当前研究问题与本轮思路上下文"
+        : "等待推进调度签发阶段请求",
       status: request ? request.status ?? "issued" : "not_issued",
     },
     {
       slot: "run",
-      label: "Run",
-      owner: "AR",
+      label: "阶段执行",
+      owner: "运行调度",
       state: run
         ? isRunBlocked(run.status)
           ? "blocked"
@@ -1928,22 +1979,22 @@ function ideaFactRows(
               : "done"
         : "pending",
       title: !run
-        ? "等待 Agent Runtime admission"
+        ? "等待运行调度接入启动"
         : isRunBlocked(run.status)
-          ? "Run 被类型化 blocker 阻塞；不会伪造 Idea outcome"
+          ? "执行遇到阻塞；不会伪造研究思路结果"
           : run.status === "completed"
-            ? "Owner 接纳已验证，Run 已正式完成"
+            ? "结果核验已完成，阶段执行已结束"
             : run.status === "awaiting_acceptance"
-              ? "Attempt 执行证据已形成；Run 等待 Owner 接纳后完成"
+              ? "已形成待核验结果；等待核验完成后结束"
               : run.status === "admitted"
-                ? "Agent Runtime 已 admission；实际 Idea Skill 尚未形成 Attempt 执行证据"
-                : "Run 正在执行实际 Idea Skill",
+                ? "执行已接入；正在启动思路构思"
+                : "正在开展研究思路构思",
       status: run?.status ?? "not_created",
     },
     {
       slot: "outcome-acceptance",
-      label: "awaiting acceptance",
-      owner: "RM / RG",
+      label: "结果核验",
+      owner: "档案与图谱",
       state: acceptanceBlocked
         ? "blocked"
         : acceptance.status === "accepted"
@@ -2046,19 +2097,19 @@ function IdeaStageCard({
             value={reasonCode(ideaStage.eligibility.reason)}
           />
           <IdeaDetail
-            label="StageRunRequest"
+            label="阶段请求"
             value={request?.request_ref ?? request?.stage_run_request_ref}
           />
           <IdeaDetail
-            label="StageRunRequest receipt"
+            label="阶段请求回执"
             value={receiptRef(request?.receipt)}
           />
           <IdeaDetail
-            label="StageRunRequest receipt kind"
+            label="阶段请求回执类型"
             value={receiptKind(request?.receipt)}
           />
           <IdeaDetail
-            label="AcceptedQuestionBinding"
+            label="已立项问题绑定"
             value={request?.accepted_question_binding?.ref
               ?? request?.accepted_question_binding?.binding_ref
               ?? request?.accepted_question_binding?.question_ref}
@@ -2230,54 +2281,54 @@ function planFactRows(
     acceptance.status,
   );
 
-  let acceptanceTitle = "尚未提交 Owner 接纳";
+  let acceptanceTitle = "尚未提交结果核验";
   if (acceptance.status === "awaiting_content") {
-    acceptanceTitle = "Attempt 执行证据已形成；PlanDocument 正等待 Research Memory 接纳";
+    acceptanceTitle = "已形成计划文稿；正等待内容归档核验";
   } else if (acceptance.status === "awaiting_domain") {
-    acceptanceTitle = "PlanDocument 已接纳；FormalPlan 正等待 Research Graph 接纳";
+    acceptanceTitle = "计划文稿已归档；正式计划正等待研究图谱核验";
   } else if (acceptance.status === "accepted") {
     acceptanceTitle = run?.status === "completed"
-      ? "PlanDocument 与 FormalPlan 均已接纳；Run completion 已独立形成"
-      : "FormalPlan 已接纳；仍未等于 Run completed 或 Stage 推进";
+      ? "计划文稿与正式计划均已核验接纳；阶段执行已结束"
+      : "正式计划已核验接纳；等待阶段收口推进";
   } else if (acceptance.status === "rejected") {
-    acceptanceTitle = "FormalPlan 已被退回；current Session 将依据结构化反馈修订重提";
+    acceptanceTitle = "正式计划已被退回；当前会话将依据反馈修订重提";
   } else if (acceptance.status === "stale") {
-    acceptanceTitle = "Plan 的 frozen basis 已陈旧，不能继续推进";
+    acceptanceTitle = "计划上下文依据已过时，不能继续推进";
   } else if (acceptance.status === "needs_input") {
-    acceptanceTitle = "Plan 需要精确输入；相关工作保持等待";
+    acceptanceTitle = "计划阶段需要补充输入；相关工作保持等待";
   }
 
   return [
     {
       slot: "eligibility",
-      label: "Plan eligibility",
-      owner: "AE",
+      label: "启动条件",
+      owner: "推进调度",
       state: eligibilityBlocked
         ? "blocked"
         : phase === "eligibility" ? "current" : "done",
       title: eligibility.status === "eligible"
-        ? "已接纳完整 IdeaSet，Plan Stage 具备启动资格"
+        ? "候选路线已就绪，研究计划阶段具备启动条件"
         : eligibility.status === "requested"
-          ? "启动资格已由 current Plan StageRunRequest 消费"
-          : `Plan eligibility · ${eligibility.status}`,
+          ? "启动条件已确认并派发计划阶段请求"
+          : `启动条件 · ${eligibility.status}`,
       status: eligibility.status,
     },
     {
       slot: "stage-run-request",
-      label: "StageRunRequest",
-      owner: "AE",
+      label: "阶段请求",
+      owner: "推进调度",
       state: request
         ? phase === "stage-run-request" ? "current" : "done"
         : "pending",
       title: request
-        ? "已冻结 AcceptedQuestionBinding、AcceptedIdeaSetBinding 与 Plan ContextPack"
-        : "等待 Advancement Engine 签发冻结请求",
+        ? "已锁定当前问题、候选路线与计划上下文"
+        : "等待推进调度签发阶段请求",
       status: request ? request.status ?? "issued" : "not_issued",
     },
     {
       slot: "run",
-      label: "Run",
-      owner: "AR",
+      label: "阶段执行",
+      owner: "运行调度",
       state: run
         ? isRunBlocked(run.status)
           ? "blocked"
@@ -2288,22 +2339,22 @@ function planFactRows(
               : "done"
         : "pending",
       title: !run
-        ? "等待 Agent Runtime admission"
+        ? "等待运行调度接入启动"
         : isRunBlocked(run.status)
-          ? "Run 被类型化 blocker 阻塞；不会伪造 PlanDocument 或 FormalPlan"
+          ? "执行遇到阻塞；不会伪造研究计划结果"
           : run.status === "completed"
-            ? "Owner 接纳已验证，Run 已正式完成"
+            ? "结果核验已完成，阶段执行已结束"
             : run.status === "awaiting_acceptance"
-              ? "Attempt 执行证据已形成；Run 等待 Owner 接纳后完成"
+              ? "已形成待核验计划；等待核验完成后结束"
               : run.status === "admitted"
-                ? "Agent Runtime 已 admission；实际 Plan Skill 尚未形成 Attempt 执行证据"
-                : "Run 正在执行实际 Plan Skill",
+                ? "执行已接入；正在制定本轮研究计划"
+                : "正在制定本轮研究计划",
       status: run?.status ?? "not_created",
     },
     {
       slot: "plan-acceptance",
-      label: "Plan acceptance",
-      owner: "RM / RG",
+      label: "计划核验",
+      owner: "档案与图谱",
       state: acceptanceBlocked
         ? "blocked"
         : acceptance.status === "accepted"
@@ -2438,16 +2489,16 @@ function PlanStageCard({
             value={reasonCode(planStage.eligibility.reason)}
           />
           <IdeaDetail
-            label="StageRunRequest"
+            label="阶段请求"
             value={request?.request_ref ?? request?.stage_run_request_ref}
           />
-          <IdeaDetail label="StageRunRequest receipt" value={receiptRef(request?.receipt)} />
-          <IdeaDetail label="AcceptedQuestionBinding" value={
+          <IdeaDetail label="阶段请求回执" value={receiptRef(request?.receipt)} />
+          <IdeaDetail label="已立项问题绑定" value={
             request?.accepted_question_binding?.ref
               ?? request?.accepted_question_binding?.binding_ref
               ?? request?.accepted_question_binding?.question_ref
           } />
-          <IdeaDetail label="AcceptedIdeaSetBinding" value={
+          <IdeaDetail label="候选路线绑定" value={
             ideaSet?.ref ?? ideaSet?.binding_ref ?? ideaSet?.idea_set_ref ?? ideaSet?.outcome_ref
           } />
           <IdeaDetail label="IdeaSet content" value={ideaSet?.content_ref} />
@@ -2536,116 +2587,104 @@ function bundleFactRows(
   const graph = bundleStage.target_graph;
   const commit = bundleStage.stage_commit;
   const skipped = bundleStage.disposition.status === "skipped";
-  const exhaustion = bundleStage.bundle_exhaustion;
-  const exhausted = bundleStage.disposition.report_disposition === "exhausted" &&
-    exhaustion?.kind === "BundleExhaustion";
+  const counts = summarizeBundleTargetCounts(bundleStage);
   const targetCount = graph.targets.length;
-  const committedCount = bundleStage.target_commits.length;
-  const blockedTargets = graph.targets.filter((target) =>
-    ["blocked", "failed", "fenced", "replan_required"].includes(target.status)
-  );
+  const allSettled = targetCount > 0 && counts.running === 0 && counts.pending === 0;
+  const distributionText = formatBundleTargetDistributionText(counts);
 
   return [
     {
       slot: "eligibility",
-      label: "Bundle eligibility",
-      owner: "AE",
+      label: "启动条件",
+      owner: "推进调度",
       state: bundleStage.eligibility.status === "eligible"
         ? phase === "eligibility" ? "current" : "done"
         : "blocked",
       title: bundleStage.eligibility.status === "eligible"
-        ? "已接纳 FormalPlan 与精确 GapSet，Bundle 具备处理资格"
-        : `Bundle eligibility · ${bundleStage.eligibility.status}`,
+        ? "已接纳本轮研究计划，具备执行调度条件"
+        : `启动条件 · ${bundleStage.eligibility.status}`,
       status: bundleStage.eligibility.status,
     },
     {
       slot: "stage-run-request",
-      label: "StageRunRequest",
-      owner: "AE",
+      label: "阶段请求",
+      owner: "推进调度",
       state: request
         ? phase === "stage-run-request" ? "current" : "done"
         : "pending",
       title: request
-        ? "已冻结 AcceptedFormalPlanBinding、request epoch 与 ContextPack"
-        : "等待 Advancement Engine 签发冻结请求",
+        ? "已锁定正式计划绑定、轮次代次与执行上下文"
+        : "等待推进调度签发阶段请求",
       status: request ? request.status ?? "issued" : "not_issued",
     },
     {
       slot: "root-run",
-      label: "Bundle root Run",
-      owner: "AR",
+      label: "执行调度会话",
+      owner: "运行调度",
       state: skipped
         ? "done"
         : run
           ? isRunBlocked(run.status)
             ? "blocked"
             : run.status === "completed" ? "done" : "current"
-          : exhausted ? "blocked" : "pending",
+          : "pending",
       title: skipped
-        ? "当前无未覆盖证据缺口，无需新增实验"
+        ? "本轮无需新增工作任务，跳过执行阶段"
         : run
-          ? exhausted
-            ? "本轮实验探索已穷尽，已形成收口依据"
-            : "主实验会话正在调度正式实验任务"
-          : exhausted
-            ? "探索收口缺少公开主执行记录"
-            : "等待调度器启动实验阶段",
+          ? "主执行会话正在调度与汇总本轮工作任务"
+          : "等待调度器启动执行与证据阶段",
       status: skipped
         ? "not_created_by_design"
-        : run?.status ?? (exhausted ? "run_projection_missing" : "not_created"),
+        : run?.status ?? "not_created",
     },
     {
       slot: "target-dag",
-      label: "实验任务清单",
+      label: "工作任务清单",
       owner: "研究图谱",
-      state: skipped || exhausted
+      state: skipped
         ? "done"
         : graph.status === "accepted"
-          ? blockedTargets.length ? "blocked" : "done"
+          ? counts.technical_blocker > 0 ? "blocked" : "done"
           : "pending",
-      title: skipped || exhausted
-        ? exhausted
-          ? "正式探索范围已穷尽，不再追加新任务"
-          : "当前无未覆盖缺口，未派发新实验"
+      title: skipped
+        ? "本轮未派发新工作任务"
         : graph.status === "accepted"
-          ? `共 ${targetCount} 项实验任务 · 当前可推进 ${graph.frontier.length} 项`
-          : "等待接纳实验任务清单与依赖关系",
-      status: skipped ? "not_created_by_design" : exhausted ? "exhausted" : graph.status,
+          ? `共 ${targetCount} 项工作任务 · 当前可推进 ${graph.frontier.length} 项`
+          : "等待接纳工作任务清单与依赖关系",
+      status: skipped ? "not_created_by_design" : graph.status,
     },
     {
       slot: "target-closure",
-      label: "实验交付与结算",
-      owner: "账本结算",
-      state: skipped || exhausted
+      label: "工作交付与终态分布",
+      owner: "成果结算",
+      state: skipped
         ? "done"
-        : blockedTargets.length
+        : counts.technical_blocker > 0
           ? "blocked"
-          : targetCount > 0 && committedCount === targetCount
+          : allSettled
             ? "done"
             : graph.status === "accepted" ? "current" : "pending",
-      title: skipped || exhausted
-        ? exhausted
-          ? "本轮实验探索收口决定已正式接纳"
-          : "无新增实验任务"
-        : `已完成 ${committedCount}/${targetCount} 项实验交付；已接纳结果会完整保留`,
+      title: skipped
+        ? "无新增工作任务"
+        : targetCount > 0
+          ? `共 ${targetCount} 项（${distributionText}）；已接纳结果会完整保留`
+          : "尚未派发工作任务",
       status: skipped
         ? "not_attempted"
-        : exhausted
-          ? "exhausted"
-        : blockedTargets.length
-          ? "partial_blocked"
-          : bundleStage.disposition.status,
+        : bundleStage.disposition.status,
     },
     {
       slot: "stage-commit",
-      label: "实验阶段提交",
-      owner: "推进引擎",
-      state: commit ? "done" : committedCount === targetCount && targetCount > 0
+      label: "执行阶段提交",
+      owner: "推进调度",
+      state: commit ? "done" : allSettled
         ? "current"
         : "pending",
       title: commit
-        ? "实验阶段提交记录已核验全部交付"
-        : "尚无实验阶段提交记录；等待任务完成并汇总",
+        ? "执行阶段汇总报告已核验提交"
+        : allSettled
+          ? "本轮工作项已全部结束，等待汇总并提交"
+          : "尚无执行阶段提交记录；等待任务完成并汇总",
       status: commit?.status ?? "not_committed",
     },
   ];
@@ -2976,9 +3015,6 @@ function TargetTerminalDialog({
     "committed",
     "semantic_barrier",
     "technical_blocker",
-    "failed",
-    "blocked",
-    "fenced",
     "cancelled",
   ].includes(target.status.toLowerCase());
   useEffect(() => {
@@ -3057,7 +3093,7 @@ function TargetTerminalDialog({
         <div className="lumen-target-terminal-body">
           {onShowLogFiles ? <ExperimentOutputViews view="records" onChange={view => { if (view === "files") onShowLogFiles(); }} /> : null}
           <p className="lumen-target-terminal-boundary">
-            显示任务准备、命令与 Agent 的实际输出。{onShowLogFiles ? "训练与评估文件可在对应页签查看。" : ""}
+            显示任务准备、命令与 Agent 的实际输出。{onShowLogFiles ? "运行与评估日志文件可在对应页签查看。" : ""}
           </p>
           {terminal ? (
             <details className="research-terminal-source"><summary>执行来源</summary><dl className="lumen-target-terminal-identity">
@@ -3208,8 +3244,8 @@ function BundleStageCard({
         >
           <span aria-hidden="true">!</span>
           <div>
-            <b>实验调度暂时无法继续</b>
-            <small>已形成的实验结果保持可见；恢复后会从原任务继续。</small>
+            <b>执行调度暂时无法继续</b>
+            <small>已形成的工作结果保持可见；恢复后会从原任务继续。</small>
           </div>
           <code>{healthBlocker.code}</code>
         </div>
@@ -3255,7 +3291,7 @@ function BundleStageCard({
             );
           })}
           {targetPageCount > 1 ? (
-            <nav className="lumen-bundle-target-pagination" aria-label="实验任务分页">
+            <nav className="lumen-bundle-target-pagination" aria-label="工作任务分页">
               <button
                 type="button"
                 disabled={boundedTargetPage === 0}
@@ -3287,32 +3323,27 @@ function BundleStageCard({
         <summary>技术身份与核验记录</summary>
         <dl>
           <IdeaDetail label="研究轮次" value={bundleStage.eligibility.cycle_ref} />
-          <IdeaDetail label="FormalPlan" value={bundleStage.eligibility.formal_plan_ref} />
-          <IdeaDetail label="StageRunRequest" value={request?.request_ref} />
-          <IdeaDetail label="StageRunRequest receipt" value={receiptRef(request?.receipt)} />
-          <IdeaDetail label="AcceptedFormalPlanBinding" value={recordText(formalPlan, "formal_plan_ref")} />
-          <IdeaDetail label="Plan StageCommit" value={recordText(formalPlan, "stage_commit_ref")} />
-          <IdeaDetail label="ContextPack" value={request?.context_pack_ref} />
-          <IdeaDetail label="Bundle Run" value={run?.run_ref} />
-          <IdeaDetail label="Root Session" value={run?.root_session_ref} />
-          <IdeaDetail label="Native Session" value={run?.native_session_ref} />
-          <IdeaDetail label="Attempt" value={run?.attempt_ref} />
-          <IdeaDetail label="Fence" value={run?.fence_ref} />
-          <IdeaDetail label="Child reviewer agent" value={run?.review?.reviewer_agent_ref} />
-          <IdeaDetail label="TargetGraph" value={graph.graph_ref} />
-          <IdeaDetail label="TargetGraph receipt" value={receiptRef(graph.receipt)} />
-          <IdeaDetail label="Target count" value={graph.targets.length} />
-          <IdeaDetail label="Frontier count" value={graph.frontier.length} />
-          <IdeaDetail label="TargetCommit count" value={bundleStage.target_commits.length} />
-          <IdeaDetail label="Baseline Pool count" value={bundleStage.baseline_pool.length} />
-          <IdeaDetail label="BundleExhaustion" value={exhaustion?.proposal_ref} />
-          <IdeaDetail label="Exhaustion basis kind" value={exhaustion?.basis_kind} />
-          <IdeaDetail label="Exhaustion basis" value={exhaustion?.basis_ref} />
-          <IdeaDetail label="Exhaustion basis receipt" value={receiptRef(exhaustion?.basis_receipt)} />
-          <IdeaDetail label="Exhaustion decision receipt" value={receiptRef(exhaustion?.decision_receipt)} />
-          <IdeaDetail label="StageCommit" value={commit?.commit_ref ?? commit?.stage_commit_ref} />
-          <IdeaDetail label="StageCommit receipt" value={receiptRef(commit?.receipt)} />
-          <IdeaDetail label="Next Stage" value={commit?.next_stage} />
+          <IdeaDetail label="正式计划" value={bundleStage.eligibility.formal_plan_ref} />
+          <IdeaDetail label="阶段请求" value={request?.request_ref} />
+          <IdeaDetail label="阶段请求回执" value={receiptRef(request?.receipt)} />
+          <IdeaDetail label="计划绑定引用" value={recordText(formalPlan, "formal_plan_ref")} />
+          <IdeaDetail label="计划阶段提交" value={recordText(formalPlan, "stage_commit_ref")} />
+          <IdeaDetail label="上下文包" value={request?.context_pack_ref} />
+          <IdeaDetail label="执行阶段运行" value={run?.run_ref} />
+          <IdeaDetail label="根会话" value={run?.root_session_ref} />
+          <IdeaDetail label="原生会话" value={run?.native_session_ref} />
+          <IdeaDetail label="尝试编号" value={run?.attempt_ref} />
+          <IdeaDetail label="执行围栏" value={run?.fence_ref} />
+          <IdeaDetail label="子审阅代理" value={run?.review?.reviewer_agent_ref} />
+          <IdeaDetail label="任务图谱" value={graph.graph_ref} />
+          <IdeaDetail label="任务图谱回执" value={receiptRef(graph.receipt)} />
+          <IdeaDetail label="工作项总数" value={graph.targets.length} />
+          <IdeaDetail label="前沿可推进数" value={graph.frontier.length} />
+          <IdeaDetail label="已交付数" value={bundleStage.target_commits.length} />
+          <IdeaDetail label="基线池数量" value={bundleStage.baseline_pool.length} />
+          <IdeaDetail label="阶段提交" value={commit?.commit_ref ?? commit?.stage_commit_ref} />
+          <IdeaDetail label="阶段提交回执" value={receiptRef(commit?.receipt)} />
+          <IdeaDetail label="下一阶段" value={commit?.next_stage} />
         </dl>
         {runtimeControl}
       </details>
@@ -3383,82 +3414,82 @@ function reasoningFactRows(
   return [
     {
       slot: "eligibility",
-      label: "Reasoning eligibility",
-      owner: "AE",
+      label: "启动条件",
+      owner: "推进调度",
       state: eligibilityBlocked
         ? "blocked"
         : phase === "eligibility" ? "current" : "done",
       title: reasoningStage.eligibility.status === "eligible"
-        ? "上游路线 closure 已由 Advancement Engine 证明可收口"
+        ? "上游阶段结果已齐备，可进入综合研究判断"
         : reasoningStage.eligibility.status === "requested"
-          ? "资格已由 current Reasoning StageRunRequest 消费"
-          : `Reasoning eligibility · ${reasoningStage.eligibility.status}`,
+          ? "启动条件已确认并派发研究判断请求"
+          : `启动条件 · ${reasoningStage.eligibility.status}`,
       status: reasoningStage.eligibility.status,
     },
     {
       slot: "stage-run-request",
-      label: "StageRunRequest",
-      owner: "AE",
+      label: "阶段请求",
+      owner: "推进调度",
       state: request
         ? phase === "stage-run-request" ? "current" : "done"
         : "pending",
       title: request
-        ? "已冻结 AcceptedQuestion、Foreground epoch、route closure 与证据输入"
-        : "等待 Advancement Engine 签发冻结请求",
+        ? "已锁定当前研究问题、轮次代次与上游证据输入"
+        : "等待推进调度签发阶段请求",
       status: request ? request.status ?? "issued" : "not_issued",
     },
     {
       slot: "run",
-      label: "Run / Attempt",
-      owner: "AR",
+      label: "阶段执行",
+      owner: "运行调度",
       state: run
         ? isRunBlocked(run.status)
           ? "blocked"
           : run.status === "completed" ? "done" : "current"
         : "pending",
       title: !run
-        ? "等待 Agent Runtime admission"
+        ? "等待运行调度接入启动"
         : isRunBlocked(run.status)
-          ? "Run 被类型化 blocker 阻塞；不会伪造 ScientificOutcome"
+          ? "执行遇到阻塞；不会伪造研究判断结论"
           : run.status === "admitted" && !run.attempt_execution_receipt
-            ? "Agent Runtime 已 admission；实际 Reasoning Skill 尚未形成 Attempt 执行证据"
+            ? "执行已接入；正在开展综合研究判断"
             : run.status === "completed"
-              ? "领域接纳已验证，Run completion 已独立形成"
-              : "Attempt 执行证据已形成；等待 Owner 分层接纳",
+              ? "研究判断核验已完成，阶段执行已结束"
+              : "已形成待核验判断；等待档案与图谱核验",
       status: run?.status ?? "not_created",
     },
     {
       slot: "content-acceptance",
-      label: "Content acceptance",
-      owner: "RM",
+      label: "内容归档",
+      owner: "研究档案",
       state: contentAccepted
         ? "done"
         : phase === "content-acceptance" ? "current" : "pending",
       title: contentAccepted
-        ? "ScientificOutcome 与唯一 transition 已作为不可变内容接纳"
-        : "等待 Research Memory 校验 evidence role 与闭合内容",
+        ? "研究判断与下一步决定已作为不可变内容归档"
+        : "等待研究档案校验依据与闭合内容",
       status: content.status,
     },
     {
       slot: "domain-acceptance",
-      label: "Domain acceptance",
-      owner: "RG",
+      label: "图谱核验",
+      owner: "研究图谱",
       state: domainBlocked
         ? "blocked"
         : domainAccepted
           ? "done"
           : phase === "domain-acceptance" ? "current" : "pending",
       title: domainBlocked
-        ? "正式科学语义被拒绝；current Session 将按结构化依据修订"
+        ? "研究判断未通过核验；当前会话将按结构化反馈修订"
         : domainAccepted
-          ? "Research Graph 已独立接纳正式科学语义"
-          : "等待 Research Graph 形成独立 domain decision",
+          ? "研究图谱已核验接纳正式研究判断"
+          : "等待研究图谱形成正式核验决定",
       status: domain.status,
     },
     {
       slot: "successor",
-      label: "Successor candidate",
-      owner: "RG / AE / HC",
+      label: "下一步去向",
+      owner: "协同推进",
       state: commit
         ? "done"
         : transition.status === "proposed" ? "current" : "pending",
@@ -3582,8 +3613,8 @@ function ReasoningStageCard({
         <summary>技术身份与核验记录</summary>
         <dl>
           <IdeaDetail label="研究轮次" value={reasoningStage.eligibility.cycle_ref} />
-          <IdeaDetail label="StageRunRequest" value={request?.request_ref} />
-          <IdeaDetail label="StageRunRequest receipt" value={receiptRef(request?.receipt)} />
+          <IdeaDetail label="阶段请求" value={request?.request_ref} />
+          <IdeaDetail label="阶段请求回执" value={receiptRef(request?.receipt)} />
           <IdeaDetail label="Foreground epoch" value={request?.epoch} />
           <IdeaDetail label="Accepted Question" value={request?.accepted_question_binding?.question_ref} />
           <IdeaDetail label="Question content receipt" value={receiptRef(
@@ -3657,14 +3688,14 @@ function autonomousStatusCopy(
     if (createdQuestionRef) {
       return `已按直达路线（direct）创建新 Question（${createdQuestionRef}），跳过文献深检索`;
     }
-    return "等待 preliminary science 与自动创建范围完成 Owner 接纳";
+    return "等待阶段判断与新建问题范围完成核验接纳";
   }
-  if (current.human_request) return "自动路径已停止；类型化 HumanRequest 保持可见";
+  if (current.human_request) return "自动路径已停止；待处理的求助请求保持可见";
   if (current.status === "ready_for_reasoning_resume") {
-    return "新 Question 与研究上下文已接纳；同一 Reasoning Run 可以恢复";
+    return "新问题与研究上下文已接纳；当前研究判断可以恢复";
   }
   if (current.content_acceptance.status === "accepted") {
-    return "Question 内容已接纳；等待 RG identity 与研究上下文绑定";
+    return "新问题内容已接纳；等待研究图谱身份与上下文绑定";
   }
   if (current.acquisition_mode === "direct" || (current.deepfetch && !current.deepfetch.required)) {
     return "已按直达路线（direct）创建新 Question，跳过文献深检索";
@@ -3682,17 +3713,17 @@ function autonomousStatusCopy(
 }
 
 function completionStatusCopy(current: QuestCompletionView | null): string {
-  if (!current) return "CandidateCompletion 只是候选；需要人类确认才可进入领域接纳";
-  if (current.status === "ended") return "RG 已接纳完成语义，AE 已正式结束当前 Quest";
-  if (current.status === "rejected") return "人类已选择暂不结束；不会形成 RG completion 或 AE ending";
-  if (current.status === "stale") return "Goal 或来源已变化；陈旧候选不能结束 Quest";
+  if (!current) return "结题提案仅为候选；需要你确认后才会正式结束当前研究";
+  if (current.status === "ended") return "结题结果已确认并核验，当前研究已正式结束";
+  if (current.status === "rejected") return "你已选择暂不结束；研究将继续保持开启";
+  if (current.status === "stale") return "目标或来源已变化；旧候选不能直接结束研究";
   if (current.human_confirmation.status === "confirmed") {
-    return "人类确认已记录；RG 与 AE 将在各自边界继续核验";
+    return "你的确认已记录；系统正在完成最终结题核验";
   }
   if (current.human_confirmation.preview?.status === "current") {
-    return "当前 Goal、里程碑与候选已冻结，等待你的明确决定";
+    return "当前目标、里程碑与拟交付候选已锁定，等待你的明确决定";
   }
-  return "结束上下文已准备；daemon 正在形成可核验的 Impact Preview";
+  return "结题确认上下文已准备；后台正在生成可供审阅的预览";
 }
 
 function ReasoningFollowupDock({
@@ -3948,6 +3979,7 @@ function ReasoningFollowupDock({
                 <IdeaDetail label="Source outcome" value={recordText(questCompletion?.source ?? {}, "scientific_outcome_ref") ?? reasoningStage?.reasoning_acceptance.outcome_ref} />
                 <IdeaDetail label="Goal revision" value={recordText(questCompletion?.goal_revision ?? {}, "goal_revision_ref")} />
                 <IdeaDetail label="Goal" value={typeof questCompletion?.goal_revision?.goal === "string" ? questCompletion.goal_revision.goal : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "goal")} />
+                <IdeaDetail label="研究背景" value={resolveGoalBackground(questCompletion?.goal_revision)} />
                 <IdeaDetail label="Completion criteria" value={typeof questCompletion?.goal_revision?.completion_criteria === "string" ? questCompletion.goal_revision.completion_criteria : recordText(objectValue(questCompletion?.goal_revision?.goal) ?? {}, "completion_criteria")} />
                 <IdeaDetail label="Milestone basis" value={milestoneBasis.length ? milestoneBasis.join(" · ") : null} />
                 <IdeaDetail label="Preview" value={preview?.ref} />
@@ -4008,15 +4040,15 @@ function ExperimentLogLauncher({snapshot, blocked, paused, observationPointers, 
           rootConversations.selectStage("bundle", publicTarget.session_ref);
             onOpenOutput();
         } else {if (!open) setView("records"); setOpen(true); setMinimized(false);}
-      }}>⌘ {publicTarget ? "实验工作记录" : "实验日志"} <MetaTrace variant="entry" working={executing} /></button>
-    {available.length > 1 ? <select aria-label="选择实验任务" value={target?.target_ref ?? ""} onChange={event => {setSelected(event.currentTarget.value); setMinimized(false);}}>
+      }}>⌘ {publicTarget ? "工作执行记录" : "工作日志"} <MetaTrace variant="entry" working={executing} /></button>
+    {available.length > 1 ? <select aria-label="选择工作任务" value={target?.target_ref ?? ""} onChange={event => {setSelected(event.currentTarget.value); setMinimized(false);}}>
       {available.map(item => <option key={item.target_ref} value={item.target_ref}>{item.target_key}</option>)}
-    </select> : !target && publicTargets.length > 1 ? <select aria-label="选择实验工作记录" value={publicTarget?.session_ref ?? ""}
+    </select> : !target && publicTargets.length > 1 ? <select aria-label="选择工作执行记录" value={publicTarget?.session_ref ?? ""}
       onChange={event => setSelected(event.currentTarget.value)}>
       {publicTargets.map(item => <option key={item.session_ref} value={item.session_ref}>{item.title}</option>)}
     </select> : <small>{target ? target.target_key : publicTarget ? `${publicTarget.title} · 公开工作记录`
-      : recordsPending ? "实验工作记录暂待确认" : !rootConversations.data ? "正在读取实验工作记录…"
-      : targets.length ? "实验尚未开始执行" : "本轮尚无实验日志"}</small>}
+      : recordsPending ? "工作执行记录暂待确认" : !rootConversations.data ? "正在读取工作执行记录…"
+      : targets.length ? "工作任务尚未开始执行" : "本轮尚无工作日志"}</small>}
     {open && target ? view === "records" ? <TargetTerminalDialog key={`records:${target.target_ref}:${target.target_run_ref}`} target={target}
       observationPointer={observationPointers[target.target_ref] ?? null}
       minimized={minimized} blockedByHumanRequest={blocked} activityPaused={paused}
@@ -4300,7 +4332,7 @@ function WorkspaceMain({
           </PanelErrorBoundary>
         </div> : null}
       </div>
-      {snapshot && foreground && !showingLiveOverview ? <section className="research-experiment-row" aria-label="实验日志区域">
+      {snapshot && foreground && !showingLiveOverview ? <section className="research-experiment-row" aria-label="工作日志区域">
         <div className="research-primary-actions">
           <ExperimentLogLauncher snapshot={snapshot} blocked={humanRequestModalOpen} paused={hidden} observationPointers={targetRootObservationPointers} rootConversations={rootConversations} onOpenOutput={() => openOutput()} />
           <div><button onClick={onBrowseAssets}>研究资料 <MetaTrace variant="entry" /></button><button onClick={onBrowseQuestions}>问题树 <MetaTrace variant="entry" /></button></div>
