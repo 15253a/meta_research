@@ -55,6 +55,10 @@ from meta_research.bundle_target_contract import (
     normalized_completion_contract_from_dict,
     primary_metric_overlap_feedback,
 )
+from meta_research.target_outcome_card import (
+    batch_resolve_target_statuses,
+    build_bundle_summary,
+)
 from meta_research.database import Database
 from meta_research.feed import DurableFeed
 from meta_research.harness import HarnessAdmissionError, HarnessRuntime
@@ -2843,6 +2847,14 @@ class BundleStageWorker:
                 if target.target_ref not in commit_by_target
                 and frontier_by_target[target.target_ref] is None
             }
+            canonical_statuses: dict[str, str] = {}
+            if self._database is not None:
+                with self._database.read() as connection:
+                    canonical_statuses = batch_resolve_target_statuses(
+                        connection,
+                        [target.target_ref for target in graph.targets],
+                        quest_ref=graph.quest_ref,
+                    )
             target_rows: list[dict[str, object]] = []
             for target in graph.targets:
                 target_frontier = frontier_by_target[target.target_ref]
@@ -2931,6 +2943,14 @@ class BundleStageWorker:
                     status = "ready"
                 else:
                     status = "blocked_by_dependency"
+                canonical_status = canonical_statuses.get(target.target_ref)
+                if canonical_status is None:
+                    if target.target_ref in commit_by_target:
+                        canonical_status = "committed"
+                    elif target_frontier is not None or target_launch is not None:
+                        canonical_status = "running"
+                    else:
+                        canonical_status = "pending"
                 target_rows.append(
                     {
                         "target_ref": target.target_ref,
@@ -2951,6 +2971,7 @@ class BundleStageWorker:
                             )
                         ),
                         "status": status,
+                        "canonical_status": canonical_status,
                         "current_execution": self._current_target_execution(target_frontier),
                         "blocker": blocker,
                         "receipt": target.receipt.as_public_dict(),
@@ -3097,6 +3118,33 @@ class BundleStageWorker:
                 "status": "skipped",
                 "reason": {"code": "no_bundle_run_required"},
             }
+        bundle_summary: dict[str, object] | None = None
+        if (
+            graph is not None
+            or bundle_report is not None
+            or (stage_commit is not None and stage_commit.disposition == "skipped")
+        ):
+            canonical_list = (
+                [
+                    str(row.get("canonical_status") or "pending")
+                    for row in cast(list[dict[str, object]], graph_projection["targets"])
+                ]
+                if graph is not None
+                else []
+            )
+            bundle_summary = build_bundle_summary(
+                statuses=canonical_list,
+                report_accepted=bundle_report is not None,
+                skipped=(
+                    stage_commit is not None and stage_commit.disposition == "skipped"
+                ),
+                escalation=(
+                    None
+                    if bundle_report is None
+                    else projection_plain_value(bundle_report.report.escalation)
+                ),
+                notes=None if bundle_report is None else bundle_report.report.notes,
+            )
         return {
             "eligibility": {
                 "status": "eligible",
@@ -3112,6 +3160,7 @@ class BundleStageWorker:
             "target_commits": target_commit_projection,
             "baseline_pool": baseline_pool,
             "bundle_report": report_projection,
+            **({"bundle_summary": bundle_summary} if bundle_summary is not None else {}),
             "disposition": disposition,
             "stage_commit": (
                 None if stage_commit is None else _public_commit(stage_commit)

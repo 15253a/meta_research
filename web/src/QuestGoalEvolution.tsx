@@ -3,9 +3,29 @@ import { fetchQuestGoalHistory, type PublicSnapshot, type QuestGoalHistory } fro
 import "./quest-goal-evolution.css";
 
 export type QuestGoalDisplay = Pick<PublicSnapshot["research_space"]["current_quest"],
-  "status" | "quest_ref" | "goal_revision_ref" | "goal" | "sequence" | "origin" | "judgment" | "history">;
+  "status" | "quest_ref" | "goal_revision_ref" | "goal" | "background" | "sequence" | "origin" | "judgment" | "history">;
 
-type GoalRow = { ref: string; version: number | null; text: string; judgment?: string | null };
+type GoalRow = { ref: string; version: number | null; text: string; background?: string | null; judgment?: string | null };
+
+export function resolveGoalBackground(
+  source: {
+    background?: string | null;
+    goal?: { background?: string | null; background_and_initial_direction?: string | null } | string | null;
+  } | null | undefined,
+): string | null {
+  if (!source) return null;
+  const goalObj = typeof source.goal === "object" && source.goal !== null ? source.goal : null;
+  for (const candidate of [
+    source.background,
+    goalObj?.background,
+    goalObj?.background_and_initial_direction,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
 
 function historyRows(page: QuestGoalHistory): GoalRow[] {
   return page.items.map((item, index) => ({ ref: item.goal_revision_ref,
@@ -13,7 +33,7 @@ function historyRows(page: QuestGoalHistory): GoalRow[] {
     // or research Cycle is never used to invent a formal goal version.
     version: Number.isInteger(item.sequence) && item.sequence! >= 0 ? item.sequence! + 1
       : page.offset === 0 && index === 0 ? 1 : null,
-    text: item.goal.goal, judgment: item.judgment }));
+    text: item.goal.goal, background: resolveGoalBackground(item), judgment: item.judgment }));
 }
 
 function GoalRows({ rows, current }: { rows: GoalRow[]; current: string }) {
@@ -25,6 +45,7 @@ function GoalRows({ rows, current }: { rows: GoalRow[]; current: string }) {
       </summary>
       <div className="quest-goal-full">
         <p>{row.text}</p>
+        {row.background ? <div><b>研究背景</b><p>{row.background}</p></div> : null}
         {row.judgment ? <div><b>调整依据</b><p>{row.judgment}</p></div> : null}
       </div>
     </details>
@@ -49,7 +70,9 @@ export function QuestGoalEvolution({ goal, stale = false, scopeKey }: {
   }
   const history = [goal.history, ...currentState.pages].filter((page): page is QuestGoalHistory => Boolean(page));
   const byRef = new Map(history.flatMap(historyRows).map(row => [row.ref, row]));
-  const current: GoalRow = { ref: goal.goal_revision_ref, text: goal.goal, judgment: goal.judgment,
+  const current: GoalRow = { ref: goal.goal_revision_ref, text: goal.goal,
+    background: resolveGoalBackground(goal) ?? byRef.get(goal.goal_revision_ref)?.background ?? null,
+    judgment: goal.judgment,
     version: Number.isInteger(goal.sequence) && goal.sequence! >= 0 ? goal.sequence! + 1
       : byRef.get(goal.goal_revision_ref)?.version ?? (goal.origin === "initialization" ? 1 : null) };
   byRef.set(current.ref, current);

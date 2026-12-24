@@ -83,9 +83,9 @@ function SourceSpans({ spans, label = "查看原始记录" }: { spans: readonly 
 }
 
 const actionLabels: Record<string, string> = {
-  wait: "等待", dispatch: "安排执行", complete: "提交结果", complete_bundle: "收口本批实验",
-  propose_targets: "派发实验任务", stop: "停止", continue: "继续",
-  revise_strategy: "修订工作安排", replan_required: "交接后续安排",
+  wait: "等待", dispatch: "安排执行", complete: "提交结果", close_bundle: "收口本轮执行",
+  complete_bundle: "收口本轮执行", propose_targets: "派发工作任务", stop: "停止", continue: "继续",
+  revise_strategy: "修订工作安排",
 };
 
 function CommandContents({ command }: { command: ReadableCommand }) {

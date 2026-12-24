@@ -18,6 +18,75 @@ const materialRoles: Record<CompanionWritingMaterial["role"], string> = {
   presentation_template: "PPT 模板", dependency: "模板依赖、图表或书目",
 };
 
+/**
+ * Merge a parent polling snapshot (always page 1) into the paginated writing inventory.
+ * Appended pages are preserved in exact order whenever scope & inventory_revision match,
+ * while genuine scope switches or inventory_revision changes reset cleanly.
+ */
+export function mergeWritingAssetsInventory(
+  current: ResearchAssetsView,
+  incoming: ResearchAssetsView,
+  scopeChanged: boolean,
+): ResearchAssetsView {
+  if (scopeChanged) return incoming;
+  if (
+    typeof current.revision === "number"
+    && typeof incoming.revision === "number"
+    && incoming.revision < current.revision
+  ) {
+    return current;
+  }
+  if (current.inventory_revision !== incoming.inventory_revision) {
+    return incoming;
+  }
+  const merged = new Map<string, ResearchAssetItem>();
+  for (const item of incoming.items) {
+    merged.set(item.version_ref, item);
+  }
+  for (const item of current.items) {
+    if (!merged.has(item.version_ref)) {
+      merged.set(item.version_ref, item);
+    }
+  }
+  const mergedItems = [...merged.values()];
+  const hasAppendedPages = current.items.length > incoming.items.length;
+  const totalCount = typeof incoming.total_count === "number" ? incoming.total_count : current.total_count;
+  const hasMore = hasAppendedPages
+    ? (current.has_more && (typeof totalCount !== "number" || mergedItems.length < totalCount))
+    : incoming.has_more;
+  return {
+    ...incoming,
+    offset: incoming.offset,
+    items: mergedItems,
+    has_more: hasMore,
+  };
+}
+
+/**
+ * Append a paginated page response ONLY when request revision, current state revision,
+ * and response revision all match — preventing cross-revision page splicing or offset deadlocks
+ * regardless of whether parent polling or the page request resolves first.
+ */
+export function appendWritingAssetsPage(
+  current: ResearchAssetsView,
+  next: ResearchAssetsView,
+  requestInventoryRevision: ResearchAssetsView["inventory_revision"],
+): ResearchAssetsView {
+  if (
+    current.inventory_revision !== requestInventoryRevision
+    || next.inventory_revision !== requestInventoryRevision
+  ) {
+    return current;
+  }
+  const items = new Map<string, ResearchAssetItem>(
+    current.items.map((item) => [item.version_ref, item]),
+  );
+  for (const item of next.items) {
+    items.set(item.version_ref, item);
+  }
+  return { ...next, offset: current.offset, items: [...items.values()] };
+}
+
 export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, onSent }: {
   assets: ResearchAssetsView;
   scopeRef: string | null;
@@ -32,6 +101,8 @@ export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, o
   // Kept outside the resumable draft: closing this dialog discards an unsubmitted key.
   const [apiKey, setApiKey] = useState("");
   const [inventory, setInventory] = useState(assets);
+  const inventoryRef = useRef(inventory);
+  inventoryRef.current = inventory;
   const [materialRef, setMaterialRef] = useState("");
   const [materialRole, setMaterialRole] = useState<CompanionWritingMaterial["role"]>("source");
   const [loading, setLoading] = useState(false);
@@ -40,6 +111,8 @@ export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, o
   const [credentialNotice, setCredentialNotice] = useState<string | null>(null);
   const busy = sending || savingCredential;
   const sendingRef = useRef(false);
+  const prevScopeRef = useRef<string | null>(scopeRef);
+  const moreTokenRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const change = (patch: Partial<Draft>) => setDraft(current => ({ ...current, ...patch }));
   const changeTaskApi = (patch: Partial<TaskApiModel>) => setDraft(current => current.model.kind === "task_api"
@@ -76,9 +149,19 @@ export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, o
     return () => dialog.close();
   }, []);
 
-  // Inventory refreshes never replace a material version already selected.
-  useEffect(() => { setInventory(assets); }, [assets]);
-  useEffect(() => { setApiKey(""); }, [scopeRef]);
+  // Inventory refreshes never wipe already-loaded extra pages or selected material versions.
+  useEffect(() => {
+    const scopeChanged = prevScopeRef.current !== scopeRef;
+    if (scopeChanged) {
+      prevScopeRef.current = scopeRef;
+      moreTokenRef.current += 1;
+      setApiKey("");
+      setMaterialRef("");
+      setLoading(false);
+      setError(null);
+    }
+    setInventory((current) => mergeWritingAssetsInventory(current, assets, scopeChanged));
+  }, [assets, scopeRef]);
 
   const addMaterial = () => {
     const material = inventory.items.find(item => item.version_ref === materialRef);
@@ -92,14 +175,27 @@ export function WritingRequestForm({ assets, scopeRef, workspacePath, onClose, o
 
   const moreMaterials = async () => {
     if (loading) return;
+    const token = ++moreTokenRef.current;
+    const requestInventoryRevision = inventory.inventory_revision;
+    const nextOffset = inventory.offset + inventory.items.length;
     setLoading(true); setError(null);
     try {
-      const next = await fetchResearchAssets(undefined, inventory.offset + inventory.items.length, inventory.limit);
-      const items = new Map<string, ResearchAssetItem>(inventory.items.map(item => [item.version_ref, item]));
-      next.items.forEach(item => items.set(item.version_ref, item));
-      setInventory({ ...next, offset: inventory.offset, items: [...items.values()] });
-    } catch (caught) { setError(errorText(caught)); }
-    finally { setLoading(false); }
+      const next = await fetchResearchAssets(undefined, nextOffset, inventory.limit);
+      if (token !== moreTokenRef.current) return;
+      if (next.inventory_revision !== requestInventoryRevision) {
+        if (inventoryRef.current.inventory_revision === requestInventoryRevision) {
+          const fresh = await fetchResearchAssets(undefined, 0, inventory.limit);
+          if (token !== moreTokenRef.current) return;
+          setInventory((current) => mergeWritingAssetsInventory(current, fresh, false));
+        }
+        return;
+      }
+      setInventory((current) => appendWritingAssetsPage(current, next, requestInventoryRevision));
+    } catch (caught) {
+      if (token === moreTokenRef.current) setError(errorText(caught));
+    } finally {
+      if (token === moreTokenRef.current) setLoading(false);
+    }
   };
 
   const submit = async (event: FormEvent) => {

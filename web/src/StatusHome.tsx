@@ -5,6 +5,7 @@ import {
   ProductError,
   resolveAuthoritativeBlockWithRefresh,
   startQuestCompletion,
+  type BundleSummaryView,
   type QuestCompletionView,
 } from "./api";
 import { ResearchIcon, SpectrumStages, spectrumStage } from "./Spectrum";
@@ -33,10 +34,19 @@ export type RuntimeStatus = {
   observed_at: string;
   updated_at: string;
   state: string;
-  current_task: { kind: string; title: string; run_ref: string | null; target_ref: string | null; status: string } | null;
+  phase?: string | null;
+  current_task: {
+    kind: string;
+    title: string;
+    run_ref: string | null;
+    target_ref: string | null;
+    status: string;
+    started_at?: string | null;
+  } | null;
   waiting_reason: string | null;
   pending_requests: number;
   foreground: { quest_ref: string; stage: string; question_ref: string; cycle_ref: string; status?: string } | null;
+  bundle_summary?: BundleSummaryView | null;
   autonomous_deepfetch?: {
     request_ref: string;
     context_ref: string;
@@ -84,10 +94,19 @@ export function readStatus(): Promise<RuntimeStatus> {
 }
 
 const states: Record<string, string> = {
-  running: "执行中", advancing: "推进中", waiting: "等待继续条件", paused: "已暂停",
-  completed: "已完成", pending: "等待接续", idle: "尚未开始", failed: "执行异常",
+  running: "运行中",
+  advancing: "推进中",
+  awaiting_bundle_synthesis: "等 Bundle 汇总",
+  awaiting_reasoning: "待研究判断",
+  awaiting_quest_completion: "待确认结题",
+  waiting: "等待继续条件",
+  paused: "已暂停",
+  completed: "已完成",
+  pending: "等待接续",
+  idle: "尚未开始",
+  failed: "执行异常",
 };
-const stages: Record<string, string> = { idea: "研究思路", plan: "验证计划", bundle: "实验与证据", reasoning: "研究判断" };
+const stages: Record<string, string> = { idea: "研究思路", plan: "研究计划", bundle: "执行与证据", reasoning: "研究判断" };
 
 // Keep one bounded index request across StrictMode remounts and manual refreshes.
 type HomeRootObservation = {
@@ -120,9 +139,35 @@ function timeLabel(value: string): string {
   return Number.isNaN(time.getTime()) ? value : time.toLocaleString("zh-CN", { hour12: false });
 }
 
+function formatElapsedMinutes(startedAt: string | null | undefined, observedAt: string | null | undefined): string | null {
+  if (!startedAt || !observedAt) return null;
+  const startMs = Date.parse(startedAt);
+  const obsMs = Date.parse(observedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(obsMs)) return null;
+  const totalSeconds = Math.max(0, Math.floor((obsMs - startMs) / 1_000));
+  if (totalSeconds < 60) return `${totalSeconds} 秒`;
+  const minutes = Math.floor(totalSeconds / 60);
+  if (minutes < 60) return `${minutes} 分`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} 小时 ${minutes % 60} 分`;
+}
+
+function formatBundleDistribution(summary: BundleSummaryView): string {
+  const { counts } = summary;
+  const parts: string[] = [];
+  if (counts.committed > 0) parts.push(`已交付 ${counts.committed}`);
+  if (counts.semantic_barrier > 0) parts.push(`科学障碍 ${counts.semantic_barrier}`);
+  if (counts.technical_blocker > 0) parts.push(`执行遇阻 ${counts.technical_blocker}`);
+  if (counts.cancelled > 0) parts.push(`已取消 ${counts.cancelled}`);
+  if (counts.running > 0) parts.push(`运行中 ${counts.running}`);
+  if (counts.pending > 0) parts.push(`待启动 ${counts.pending}`);
+  return parts.length ? `共 ${summary.total} 项 · ${parts.join(" / ")}` : `共 ${summary.total} 项`;
+}
+
 export function completionCardCopy(view: QuestCompletionView): {
   title: string;
   completionCriteria: string | null;
+  background: string | null;
 } {
   const goalObj = typeof view.goal_revision.goal === "object" && view.goal_revision.goal !== null
     ? view.goal_revision.goal
@@ -136,9 +181,21 @@ export function completionCardCopy(view: QuestCompletionView): {
   const completionCriteria = typeof view.goal_revision.completion_criteria === "string" && view.goal_revision.completion_criteria.trim()
     ? view.goal_revision.completion_criteria
     : (typeof goalObj?.completion_criteria === "string" && goalObj.completion_criteria.trim() ? goalObj.completion_criteria : null);
+  let background: string | null = null;
+  for (const candidate of [
+    view.goal_revision.background,
+    goalObj?.background,
+    goalObj?.background_and_initial_direction,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      background = candidate.trim();
+      break;
+    }
+  }
   return {
     title: candidateTitle ?? goalTitle ?? "研究成果已整理完成，请核对后决定是否结束项目",
     completionCriteria,
+    background,
   };
 }
 
@@ -347,12 +404,16 @@ export function StatusHome() {
         <div className="home-task-panel">
         <div className="home-task-copy">
         <div className="status-home-topline">
-          <p className="status-home-caption">{status?.current_task?.kind === "target" ? "当前实验任务" : "当前任务"}</p>
+          <p className="status-home-caption">{status?.current_task?.kind === "target" ? "当前工作任务" : "当前任务"}</p>
           <span className="status-state" data-state={error ? "stale" : status?.state ?? "pending"}>
             <i />{error ? "刷新失败" : status ? states[status.state] ?? "状态待确认" : "读取状态…"}
           </span>
         </div>
         <h1 id="current-task-title">{status?.current_task?.title ?? (status ? "还没有运行中的研究任务" : error ? "暂时无法读取运行状态" : "正在读取当前任务")}</h1>
+        {executing && status?.current_task?.started_at ? (() => {
+          const elapsed = formatElapsedMinutes(status.current_task.started_at, status.observed_at);
+          return elapsed ? <p className="status-home-elapsed" data-testid="current-task-elapsed">已运行 {elapsed}</p> : null;
+        })() : null}
         {authBlocks.length > 0 ? (
           <div className="status-home-error" role="alert" data-testid="status-home-authoritative-blocks">
             {authBlocks.map(block => (
@@ -405,7 +466,7 @@ export function StatusHome() {
         ) : null}
         {error ? <p className="status-home-error" role="status">暂时无法更新状态，将自动重试。{status ? "下面保留上次成功读取的状态，不代表此刻的最新进度。" : "尚未取得有效状态。"}</p> : null}
         <div className="status-home-primary">
-          <a className="status-home-primary-link" href={status?.state === "idle" ? "/?panel=create-quest" : "/?workspace=1"}>{status?.state === "idle" ? "开始研究" : "当前任务与实验日志"} <MetaTrace variant="entry" working={executing} /></a>
+          <a className="status-home-primary-link" href={status?.state === "idle" ? "/?panel=create-quest" : "/?workspace=1"}>{status?.state === "idle" ? "开始研究" : "当前任务与工作日志"} <MetaTrace variant="entry" working={executing} /></a>
           {status && status.pending_requests > 0 ? <a className="status-home-response" href="/?panel=human-requests">需要你回应 · {status.pending_requests} 项 <MetaTrace variant="entry" /></a> : null}
         </div>
         </div>
@@ -413,6 +474,18 @@ export function StatusHome() {
         <div className="home-detail-title"><span>运行摘要{status?.foreground ? ` / ${stages[status.foreground.stage] ?? status.foreground.stage}` : ""}</span><button type="button" disabled={loading} onClick={() => { refresh.current(); refreshRoots.current(); }}>{loading ? "刷新中…" : "刷新状态"}</button></div>
         <dl className="status-home-facts">
           <div><dt>任务状态{error && status ? " · 上次记录" : ""}</dt><dd>{status ? states[status.state] ?? status.state : "待确认"}</dd></div>
+          {status?.bundle_summary && status.bundle_summary.total > 0 ? (
+            <div data-testid="status-home-bundle-distribution">
+              <dt>工作项分布</dt>
+              <dd>{formatBundleDistribution(status.bundle_summary)}</dd>
+            </div>
+          ) : null}
+          {status?.bundle_summary?.escalation ? (
+            <div data-testid="status-home-bundle-escalation" data-tone="neutral">
+              <dt>协调说明</dt>
+              <dd>{status.bundle_summary.escalation.reason || status.bundle_summary.escalation.details}</dd>
+            </div>
+          ) : null}
           <div><dt>等待原因</dt><dd>{primaryAuthBlock ? primaryAuthBlock.summary_zh : checkAlert ? checkAlert.reason_zh : status ? status.waiting_reason ?? "未记录等待原因" : "待确认"}</dd></div>
           {targetObservation ? <div><dt>执行观测时间</dt><dd><time dateTime={targetObservation.observedAt}>{timeLabel(targetObservation.observedAt)}</time></dd></div> : null}
           <div><dt>数据更新时间</dt><dd><time dateTime={status?.updated_at}>{status ? timeLabel(status.updated_at) : "—"}</time></dd></div>
@@ -461,6 +534,9 @@ export function StatusHome() {
               <h2 id="delivery-confirmation-title">{cardCopy.title}</h2>
               {typeof completionView.candidate_completion.rationale === "string" && completionView.candidate_completion.rationale.trim() ? (
                 <p>{completionView.candidate_completion.rationale}</p>
+              ) : null}
+              {cardCopy.background ? (
+                <p>研究背景：{cardCopy.background}</p>
               ) : null}
               {cardCopy.completionCriteria ? (
                 <p>完成标准：{cardCopy.completionCriteria}</p>

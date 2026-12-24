@@ -981,6 +981,7 @@ def _query_current_quest_goal(
         "draft_hash": None,
         "goal": None,
         "completion_criteria": None,
+        "background": None,
         "origin": None,
         "sequence": None,
         "parent_ref": None,
@@ -1038,6 +1039,15 @@ def _query_current_quest_goal(
         not isinstance(view, dict) or view.get("current") != binding
     ):
         raise OwnerConflict("quest_goal_projection_invalid")
+    raw_background = binding.get("background")
+    if isinstance(raw_background, str):
+        background = raw_background
+    elif isinstance(goal_document.get("background"), str):
+        background = str(goal_document["background"])
+    elif isinstance(goal_document.get("background_and_initial_direction"), str):
+        background = str(goal_document["background_and_initial_direction"])
+    else:
+        background = ""
     return {
         "status": "ready",
         "quest_ref": quest_ref,
@@ -1046,6 +1056,7 @@ def _query_current_quest_goal(
         "draft_hash": binding["draft_hash"],
         "goal": goal_document["goal"],
         "completion_criteria": goal_document["completion_criteria"],
+        "background": background,
         "origin": binding.get("origin", "initialization"),
         "sequence": int(binding.get("sequence", 0)),
         "parent_ref": binding.get("parent_ref"),

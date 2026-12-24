@@ -17,6 +17,7 @@ Barrier attribution:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 from types import SimpleNamespace
@@ -1061,3 +1062,269 @@ def project_target_outcome_cards(
                 )
             )
     return cards
+
+
+TARGET_STATUS_DISTRIBUTION_KEYS: tuple[str, ...] = (
+    "committed",
+    "semantic_barrier",
+    "technical_blocker",
+    "cancelled",
+    "running",
+    "pending",
+)
+
+
+def _strip_target_prefix(value: str) -> str:
+    return value[len("target:") :] if value.startswith("target:") else value
+
+
+def batch_resolve_target_statuses(
+    connection: Any,
+    target_refs: Sequence[str],
+    *,
+    quest_ref: str | None = None,
+) -> dict[str, str]:
+    """Batch-resolve authoritative 4+2 Target status strictly from SQLite tables (zero disk IO)."""
+    unique_refs = sorted({str(ref) for ref in target_refs if isinstance(ref, str) and ref})
+    if not unique_refs:
+        return {}
+
+    wanted_tables = (
+        "rg_target_commits",
+        "ar_target_handoff_manifests",
+        "ar_target_root_lifecycles",
+        "ar_target_frontier_entries",
+        "owner_human_requests",
+        "owner_human_request_dispositions",
+        "owner_human_request_evaluations",
+        "rg_goal_work_intents",
+        "rg_quest_goal_revisions",
+        "rg_quest_goal_heads",
+        "ar_target_goal_admission_blocks",
+    )
+    placeholders = ",".join(f":t{i}" for i in range(len(wanted_tables)))
+    tables = {
+        str(row[0])
+        for row in connection.execute(
+            text(f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})"),
+            {f"t{i}": name for i, name in enumerate(wanted_tables)},
+        ).all()
+    }
+
+    statuses: dict[str, str] = {}
+    trefs_json = json.dumps(unique_refs)
+
+    if "rg_target_commits" in tables:
+        for row in connection.execute(
+            text(
+                "SELECT target_ref FROM rg_target_commits "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs))"
+            ),
+            {"trefs": trefs_json},
+        ).all():
+            statuses[str(row[0])] = "committed"
+
+    remaining = [ref for ref in unique_refs if ref not in statuses]
+    if remaining and "ar_target_handoff_manifests" in tables:
+        latest_handoffs: dict[str, tuple[str, str | None]] = {}
+        for row in connection.execute(
+            text(
+                "SELECT target_ref, handoff_json, semantic_barrier_fact_ref "
+                "FROM ar_target_handoff_manifests "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs)) "
+                "ORDER BY rowid ASC"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            latest_handoffs[str(row[0])] = (
+                str(row[1] or ""),
+                str(row[2]) if row[2] else None,
+            )
+        for tref, (hjson, sem_ref) in latest_handoffs.items():
+            if sem_ref:
+                statuses[tref] = "semantic_barrier"
+                continue
+            try:
+                handoff_obj = json.loads(hjson) if hjson else {}
+            except (TypeError, ValueError):
+                handoff_obj = {}
+            term = handoff_obj.get("terminal") if isinstance(handoff_obj, dict) else None
+            if isinstance(term, Mapping):
+                parsed = _extract_terminal_mapping(term, default_handoff_ref=None)
+                if parsed is not None:
+                    parsed_status = str(parsed["status"])
+                    if parsed_status in TARGET_OUTCOME_STATUSES:
+                        statuses[tref] = parsed_status
+
+    remaining = [ref for ref in unique_refs if ref not in statuses]
+    if remaining and "ar_target_root_lifecycles" in tables:
+        latest_lc: dict[str, str] = {}
+        for row in connection.execute(
+            text(
+                "SELECT target_ref, status FROM ar_target_root_lifecycles "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs)) "
+                "ORDER BY created_at ASC, lifecycle_ref ASC"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            latest_lc[str(row[0])] = str(row[1] or "").lower()
+        for tref, lc_status in latest_lc.items():
+            if lc_status in _RUNNING_ALIASES:
+                statuses[tref] = "running"
+            elif lc_status == "cancelled":
+                statuses[tref] = "cancelled"
+            elif lc_status in {"failed", "interrupted"}:
+                statuses[tref] = "technical_blocker"
+
+    remaining = [ref for ref in unique_refs if ref not in statuses]
+    if remaining and "ar_target_frontier_entries" in tables:
+        for row in connection.execute(
+            text(
+                "SELECT target_ref, state FROM ar_target_frontier_entries "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs))"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            if str(row[1] or "") == "running":
+                statuses[str(row[0])] = "running"
+
+    remaining = [ref for ref in unique_refs if ref not in statuses]
+    if remaining and {
+        "owner_human_requests",
+        "owner_human_request_dispositions",
+        "owner_human_request_evaluations",
+    } <= tables:
+        seen_auth: set[str] = set()
+        for row in connection.execute(
+            text(
+                "SELECT COALESCE("
+                "  json_extract(r.target_assertion_json, '$.condition.target_ref'), "
+                "  json_extract(r.target_assertion_json, '$.target_ref')"
+                ") AS target_ref, r.status, d.decision, e.reason_code "
+                "FROM owner_human_requests r "
+                "LEFT JOIN owner_human_request_dispositions d ON d.request_ref = r.request_ref "
+                "LEFT JOIN owner_human_request_evaluations e ON e.evaluation_ref = d.evaluation_ref "
+                "WHERE r.kind = 'capability_authorization' "
+                "AND ("
+                "  json_extract(r.target_assertion_json, '$.condition.target_ref') IN (SELECT value FROM json_each(:trefs)) "
+                "  OR json_extract(r.target_assertion_json, '$.target_ref') IN (SELECT value FROM json_each(:trefs))"
+                ") "
+                "ORDER BY r.is_current DESC, r.revision DESC, r.created_at DESC"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            tref = str(row[0] or "")
+            if not tref or tref in seen_auth:
+                continue
+            seen_auth.add(tref)
+            req_status = str(row[1] or "")
+            decision = str(row[2] or "")
+            reason_code = str(row[3] or "")
+            if (
+                req_status == "declined"
+                or decision == "declined"
+                or (
+                    req_status == "unsatisfied"
+                    and reason_code
+                    in {"human_declined_exact_obligation", "target_authorization_declined"}
+                )
+            ):
+                statuses[tref] = "cancelled"
+
+    remaining = [ref for ref in unique_refs if ref not in statuses]
+    if remaining and "ar_target_goal_admission_blocks" in tables:
+        for row in connection.execute(
+            text(
+                "SELECT target_ref FROM ar_target_goal_admission_blocks "
+                "WHERE target_ref IN (SELECT value FROM json_each(:trefs))"
+            ),
+            {"trefs": json.dumps(remaining)},
+        ).all():
+            statuses[str(row[0])] = "cancelled"
+
+    remaining = [ref for ref in unique_refs if ref not in statuses]
+    if remaining and quest_ref and {"rg_goal_work_intents", "rg_quest_goal_revisions"} <= tables:
+        head_clause = (
+            " AND (NOT EXISTS (SELECT 1 FROM rg_quest_goal_heads h WHERE h.quest_ref = r.quest_ref) "
+            "      OR r.sequence <= (SELECT h.current_sequence FROM rg_quest_goal_heads h WHERE h.quest_ref = r.quest_ref))"
+            if "rg_quest_goal_heads" in tables
+            else ""
+        )
+        remaining_set = set(remaining)
+        for row in connection.execute(
+            text(
+                "SELECT i.work_ref "
+                "FROM rg_goal_work_intents i "
+                "JOIN rg_quest_goal_revisions r ON r.revision_ref = i.revision_ref "
+                f"WHERE r.quest_ref = :quest AND i.decision_kind = 'do_not_start'{head_clause}"
+            ),
+            {"quest": quest_ref},
+        ).all():
+            tref = _strip_target_prefix(str(row[0] or ""))
+            if tref in remaining_set:
+                statuses[tref] = "cancelled"
+
+    for tref in unique_refs:
+        statuses.setdefault(tref, "pending")
+    return statuses
+
+
+def summarize_target_status_counts(statuses: Iterable[str]) -> dict[str, int]:
+    """Return authoritative 4+2 distribution counts (never a synthetic completion rate)."""
+    counts = {key: 0 for key in TARGET_STATUS_DISTRIBUTION_KEYS}
+    for raw in statuses:
+        if raw in counts:
+            counts[raw] += 1
+        elif raw in _RUNNING_ALIASES:
+            counts["running"] += 1
+        else:
+            counts["pending"] += 1
+    return counts
+
+
+def normalize_bundle_escalation(raw: object) -> dict[str, object] | None:
+    """Normalize BundleReport.escalation cleanly without ever classifying it as failure."""
+    if not isinstance(raw, Mapping):
+        return None
+    kind = _trim_text(raw.get("kind"), 120) or ""
+    reason = _trim_text(raw.get("reason"), 320) or ""
+    details = _trim_text(raw.get("details"), 400) or ""
+    suggested = _trim_text(raw.get("suggested_changes"), 320)
+    raw_refs = raw.get("evidence_refs")
+    evidence_refs = (
+        [str(item).strip() for item in raw_refs if isinstance(item, str) and item.strip()][:16]
+        if isinstance(raw_refs, Sequence) and not isinstance(raw_refs, (str, bytes))
+        else []
+    )
+    if not (kind or reason or details or suggested or evidence_refs):
+        return None
+    out: dict[str, object] = {
+        "kind": kind,
+        "reason": reason,
+        "details": details,
+    }
+    if suggested:
+        out["suggested_changes"] = suggested
+    if evidence_refs:
+        out["evidence_refs"] = evidence_refs
+    return out
+
+
+def build_bundle_summary(
+    *,
+    statuses: Iterable[str],
+    report_accepted: bool = False,
+    skipped: bool = False,
+    escalation: object = None,
+    notes: object = None,
+) -> dict[str, object]:
+    """Build the canonical homomorphic bundle_summary shared by runtime_status & research_overview."""
+    counts = summarize_target_status_counts(statuses)
+    return {
+        "total": sum(counts.values()),
+        "counts": counts,
+        "report_accepted": bool(report_accepted),
+        "skipped": bool(skipped),
+        "escalation": normalize_bundle_escalation(escalation),
+        "notes": _trim_text(notes, 320),
+    }

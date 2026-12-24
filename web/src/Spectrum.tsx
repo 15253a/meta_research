@@ -5,10 +5,10 @@ import { useResearchMotion } from "./ResearchMotion";
 import { QuestGoalEvolution, type QuestGoalDisplay } from "./QuestGoalEvolution";
 
 export const spectrumStages = [
-  { id: "idea", name: "Idea", label: "研究思路", description: "探索问题，形成假设", color: "#3ecfb2" },
-  { id: "plan", name: "Plan", label: "验证计划", description: "设计路径，定义验证", color: "#5a97f5" },
-  { id: "bundle", name: "Bundle", label: "实验与证据", description: "开展实验，汇集证据", color: "#9183f9" },
-  { id: "reasoning", name: "Reasoning", label: "研究判断", description: "综合发现，形成判断", color: "#f0a96c" },
+  { id: "idea", name: "Idea", label: "研究思路", description: "梳理问题，提出可行路线", color: "#3ecfb2" },
+  { id: "plan", name: "Plan", label: "研究计划", description: "明确目标，安排本轮工作", color: "#5a97f5" },
+  { id: "bundle", name: "Bundle", label: "执行与证据", description: "推进任务，汇集可核查证据", color: "#9183f9" },
+  { id: "reasoning", name: "Reasoning", label: "研究判断", description: "综合发现，决定下轮或结题", color: "#f0a96c" },
 ] as const;
 
 export type SpectrumStage = typeof spectrumStages[number]["id"];
