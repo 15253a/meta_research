@@ -92,14 +92,32 @@ export function OverviewWorkspace({
 
   const roots = useRootConversations(activeRootContext, Boolean(activeQuestRef));
 
-  // Sync URL `selectedStage` prop into root conversations when user arrives via ?stage=...
+  // Sync URL `selectedStage` prop into root conversations only for external route changes
+  // (initial deep link `?stage=...` or browser Back/Forward), never overwriting local precise selections.
   const prevPropStageRef = React.useRef<StageKey | null>(null);
+  const syncStageUrlLocally = React.useCallback(
+    (nextStage: StageKey | null) => {
+      prevPropStageRef.current = nextStage;
+      onSelectStage(nextStage);
+    },
+    [onSelectStage],
+  );
   React.useEffect(() => {
-    if (selectedStage && selectedStage !== prevPropStageRef.current) {
-      prevPropStageRef.current = selectedStage;
+    if (!data.activeQuestRef || !roots.questRef) return;
+    if (selectedStage === prevPropStageRef.current) return;
+    prevPropStageRef.current = selectedStage;
+    if (selectedStage) {
       roots.selectStage(selectedStage);
+    } else {
+      roots.returnCurrent();
     }
-  }, [selectedStage, roots]);
+  }, [
+    selectedStage,
+    data.activeQuestRef,
+    roots.questRef,
+    roots.selectStage,
+    roots.returnCurrent,
+  ]);
 
   const questMatchedOverview =
     data.overview && (!activeQuestRef || data.overview.quest_ref === activeQuestRef)
@@ -405,7 +423,7 @@ export function OverviewWorkspace({
           }
         }}
         onSelectStage={(stage) => {
-          onSelectStage(stage);
+          syncStageUrlLocally(stage);
           roots.selectStage(stage);
           if (!showStream) setShowStream(true);
         }}
@@ -478,12 +496,12 @@ export function OverviewWorkspace({
                 roots.returnCurrent();
               }}
               onSelectTimelineStage={(stage, cycleRef, questionRef, sessionRef) => {
-                onSelectStage(stage);
+                syncStageUrlLocally(stage);
                 roots.selectTimelineStage(stage, cycleRef, questionRef, sessionRef);
                 if (!showStream) setShowStream(true);
               }}
               onSelectTimelineTarget={(targetRef, cycleRef, questionRef, sessionRef, runRef) => {
-                onSelectStage("bundle");
+                syncStageUrlLocally("bundle");
                 roots.selectTimelineTarget(targetRef, cycleRef, questionRef, sessionRef, runRef);
                 setPreferredLogTargetRef(targetRef);
                 if (!showStream) setShowStream(true);
@@ -527,8 +545,8 @@ export function OverviewWorkspace({
               connected={data.sseConnected}
               stillMotion={stillMotion}
               overviewTargets={allOverviewTargets}
-              onSelectStage={onSelectStage}
-              onReturnToCurrent={() => onSelectStage(fgStageKey)}
+              onSelectStage={syncStageUrlLocally}
+              onReturnToCurrent={() => syncStageUrlLocally(fgStageKey)}
               onHidePane={showTimeline ? () => setShowStream(false) : undefined}
             />
           </div>

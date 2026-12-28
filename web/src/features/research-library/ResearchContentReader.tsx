@@ -306,8 +306,30 @@ export function ResearchContentReader({
       ? bodyMeta.access_path_omitted_reason
       : null,
   );
-  const downloadHref = readerFields.source_ref
-    ? researchContentDownloadUrl(questRef, selected.reader, activeEntryPath ?? undefined)
+  const sourceRef = readerFields.source_ref ?? "";
+  const versionRef = readerFields.version_ref ?? null;
+  const effectiveEntryPath = activeEntryPath;
+  const isDownloadable =
+    Boolean(sourceRef) &&
+    bodyMeta?.kind !== "selections" &&
+    (sourceRef.startsWith("asset_version_") ||
+      (Boolean(versionRef) &&
+        (sourceRef.startsWith("target_commit_") ||
+          (sourceRef.startsWith("dataset_") &&
+            !sourceRef.startsWith("dataset_reference_")) ||
+          (sourceRef.startsWith("environment_") &&
+            !sourceRef.startsWith("environment_reference_")) ||
+          (sourceRef.startsWith("literature_") &&
+            !sourceRef.startsWith("literature_snapshot_") &&
+            !sourceRef.startsWith("literature_reference_")))) ||
+      Boolean(effectiveEntryPath) ||
+      (bodyMeta?.text === null && Boolean(versionRef)));
+  const downloadHref = isDownloadable
+    ? researchContentDownloadUrl(
+        questRef,
+        selected.reader,
+        effectiveEntryPath ?? undefined,
+      )
     : null;
 
   const markdownEligible =

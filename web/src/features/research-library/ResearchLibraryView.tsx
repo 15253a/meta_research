@@ -120,6 +120,7 @@ export function ResearchLibraryView({
   const [guidanceBusy, setGuidanceBusy] = React.useState(false);
   const [guidanceError, setGuidanceError] = React.useState<string | null>(null);
   const guidancePageAbortRef = React.useRef<AbortController | null>(null);
+  const softRefreshAbortRef = React.useRef<AbortController | null>(null);
 
   // Right-pane / overlay content reader state
   const [selected, setSelected] = React.useState<ReaderSelection | null>(null);
@@ -149,6 +150,8 @@ export function ResearchLibraryView({
   const [uploadedFiles, setUploadedFiles] = React.useState<WorkMaterialUpload[]>([]);
   const [materialDesc, setMaterialDesc] = React.useState("");
   const [serverPickerOpen, setServerPickerOpen] = React.useState(false);
+  const [encodingUpload, setEncodingUpload] = React.useState(false);
+  const encodingUploadRef = React.useRef(false);
   const [inputBusy, setInputBusy] = React.useState(false);
   const inputBusyRef = React.useRef(false);
   const [inputSaved, setInputSaved] = React.useState(false);
@@ -254,19 +257,23 @@ export function ResearchLibraryView({
     lastHardScopeRef.current = hardScopeKey;
     lastLocalRevisionRef.current = revision;
 
-    // Preserve already-expanded human pagination against background snapshot refresh ticks.
+    // Preserve already-expanded (or in-flight load-more) human pagination against background snapshot refresh ticks.
     if (
       !isHardChange &&
       !isLocalRevisionChange &&
       entry === "human" &&
-      humanExpandedRef.current
+      (humanExpandedRef.current ||
+        guidancePageAbortRef.current !== null ||
+        requestPageAbortRef.current !== null)
     ) {
       return;
     }
 
     listVersionRef.current += 1;
     requestPageAbortRef.current?.abort();
+    requestPageAbortRef.current = null;
     guidancePageAbortRef.current?.abort();
+    guidancePageAbortRef.current = null;
     setRequestBusy(false);
     setGuidanceBusy(false);
 
@@ -282,6 +289,8 @@ export function ResearchLibraryView({
     }
 
     if (!questRef) {
+      softRefreshAbortRef.current?.abort();
+      softRefreshAbortRef.current = null;
       setBusy(false);
       setSoftRefreshing(false);
       return;
@@ -289,6 +298,12 @@ export function ResearchLibraryView({
 
     const controller = new AbortController();
     const expectedVersion = listVersionRef.current;
+    const isBackgroundSoftRefresh = !isHardChange && !isLocalRevisionChange;
+    if (isBackgroundSoftRefresh) {
+      softRefreshAbortRef.current = controller;
+    } else {
+      softRefreshAbortRef.current = null;
+    }
     if (isHardChange) {
       setBusy(true);
       setSoftRefreshing(false);
@@ -329,6 +344,9 @@ export function ResearchLibraryView({
         }
       })
       .finally(() => {
+        if (softRefreshAbortRef.current === controller) {
+          softRefreshAbortRef.current = null;
+        }
         if (!controller.signal.aborted && listVersionRef.current === expectedVersion) {
           setBusy(false);
           setSoftRefreshing(false);
@@ -336,6 +354,9 @@ export function ResearchLibraryView({
       });
 
     return () => {
+      if (softRefreshAbortRef.current === controller) {
+        softRefreshAbortRef.current = null;
+      }
       controller.abort();
     };
   }, [entry, questRef, query, offset, revision, refreshRevision, filters]);
@@ -343,8 +364,12 @@ export function ResearchLibraryView({
   // Abort auxiliary fetches on unmount
   React.useEffect(
     () => () => {
+      softRefreshAbortRef.current?.abort();
+      softRefreshAbortRef.current = null;
       requestPageAbortRef.current?.abort();
+      requestPageAbortRef.current = null;
       guidancePageAbortRef.current?.abort();
+      guidancePageAbortRef.current = null;
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
       }
@@ -443,6 +468,11 @@ export function ResearchLibraryView({
     if (!questRef || page?.guidance_next_offset == null || !page.guidance_query_revision) {
       return;
     }
+    if (softRefreshAbortRef.current) {
+      softRefreshAbortRef.current.abort();
+      softRefreshAbortRef.current = null;
+      setSoftRefreshing(false);
+    }
     guidancePageAbortRef.current?.abort();
     const controller = new AbortController();
     guidancePageAbortRef.current = controller;
@@ -480,6 +510,7 @@ export function ResearchLibraryView({
       }
     } finally {
       if (guidancePageAbortRef.current === controller) {
+        guidancePageAbortRef.current = null;
         setGuidanceBusy(false);
       }
     }
@@ -487,6 +518,11 @@ export function ResearchLibraryView({
 
   const moreRequests = async () => {
     if (!questRef || !page?.request_next_cursor) return;
+    if (softRefreshAbortRef.current) {
+      softRefreshAbortRef.current.abort();
+      softRefreshAbortRef.current = null;
+      setSoftRefreshing(false);
+    }
     requestPageAbortRef.current?.abort();
     const controller = new AbortController();
     requestPageAbortRef.current = controller;
@@ -520,6 +556,7 @@ export function ResearchLibraryView({
       }
     } finally {
       if (requestPageAbortRef.current === controller) {
+        requestPageAbortRef.current = null;
         setRequestBusy(false);
       }
     }
@@ -528,14 +565,28 @@ export function ResearchLibraryView({
   const hasAttachedMaterials =
     serverSelections.length > 0 || uploadedFiles.length > 0;
 
-  const handleAttachLocalFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleAttachLocalFiles = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const input = event.target;
+    const files = input.files ? Array.from(input.files) : [];
+    input.value = "";
+    if (files.length === 0 || encodingUploadRef.current || inputBusyRef.current) {
+      return;
+    }
+    encodingUploadRef.current = true;
+    setEncodingUpload(true);
+    setInputError(null);
+    setInputSaved(false);
     try {
       const encoded = await encodeUploadedFiles(files);
       setUploadedFiles((prev) => [...prev, ...encoded]);
       setInputSaved(false);
     } catch (caught) {
       setInputError(String(caught instanceof Error ? caught.message : caught));
+    } finally {
+      encodingUploadRef.current = false;
+      setEncodingUpload(false);
     }
   };
 
@@ -544,6 +595,7 @@ export function ResearchLibraryView({
     if (
       !questRef ||
       inputBusyRef.current ||
+      encodingUploadRef.current ||
       (!guidanceText.trim() && !hasAttachedMaterials)
     ) {
       return;
@@ -553,19 +605,25 @@ export function ResearchLibraryView({
     setInputError(null);
     setInputSaved(false);
     try {
+      const trimmedGuidance = guidanceText.trim();
+      const hiddenMaterialOnly = hasAttachedMaterials && hideNewFromAgents;
       const workMaterials: WorkMaterialSubmission | null = hasAttachedMaterials
         ? {
             receiver: questMaterialReceiver(questRef),
             selections: serverSelections,
             description:
-              materialDesc.trim() || guidanceText.trim() || "补充研究材料",
+              materialDesc.trim() || trimmedGuidance || "补充研究材料",
             ...(uploadedFiles.length > 0 ? { uploads: uploadedFiles } : {}),
             ...(hideNewFromAgents ? { visible_to_agents: false } : {}),
           }
         : null;
       await submitDirectGuidance({
         scope_ref: `quest:${questRef}`,
-        text: guidanceText.trim() || materialDesc.trim() || "补充研究材料",
+        text: trimmedGuidance
+          ? trimmedGuidance
+          : hiddenMaterialOnly
+            ? "人类留存材料（暂对研究隐藏）"
+            : materialDesc.trim() || "补充研究材料",
         strength: guidanceStrength,
         semantic_scope:
           questionScope && questionRef
@@ -580,7 +638,12 @@ export function ResearchLibraryView({
       setHideNewFromAgents(false);
       setInputSaved(true);
       setRevision((v) => v + 1);
-      onToast("已发送指导与研究材料，后续研究将可检索与采纳。", "committed");
+      onToast(
+        hiddenMaterialOnly && !trimmedGuidance
+          ? "已保存仅人类留存材料（暂对研究隐藏）。"
+          : "已发送指导与研究材料，后续研究将可检索与采纳。",
+        "committed",
+      );
     } catch (caught) {
       setInputError(String(caught instanceof Error ? caught.message : caught));
     } finally {
@@ -920,15 +983,29 @@ export function ResearchLibraryView({
                             <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>添加服务器文件/目录</span>
                           </Button>
-                          <label className="inline-flex h-8 items-center gap-1.5 rounded-[10px] border border-mr-border bg-white px-3 text-[12px] font-medium text-mr-ink hover:bg-mr-accent-soft/55 hover:border-mr-accent-border cursor-pointer transition-colors">
-                            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>上传本地文件</span>
+                          <label
+                            className={cn(
+                              "inline-flex h-8 items-center gap-1.5 rounded-[10px] border border-mr-border bg-white px-3 text-[12px] font-medium text-mr-ink transition-colors",
+                              inputBusy || encodingUpload
+                                ? "opacity-60 cursor-not-allowed pointer-events-none"
+                                : "hover:bg-mr-accent-soft/55 hover:border-mr-accent-border cursor-pointer",
+                            )}
+                          >
+                            {encodingUpload ? (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin mr-spin"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>{encodingUpload ? "正在编码附件…" : "上传本地文件"}</span>
                             <input
                               type="file"
                               multiple
                               className="sr-only"
-                              disabled={inputBusy}
-                              onChange={(e) => void handleAttachLocalFiles(e.target.files)}
+                              disabled={inputBusy || encodingUpload}
+                              onChange={(e) => void handleAttachLocalFiles(e)}
                             />
                           </label>
                         </div>
@@ -1009,7 +1086,20 @@ export function ResearchLibraryView({
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
-                            {inputSaved ? (
+                            {encodingUpload ? (
+                              <span
+                                role="status"
+                                data-testid="library-upload-encoding-status"
+                                className="inline-flex items-center gap-1.5 text-mr-accent-fg-soft font-medium"
+                              >
+                                <Loader2
+                                  className="h-3.5 w-3.5 animate-spin mr-spin"
+                                  aria-hidden="true"
+                                />
+                                <span>正在编码附件…</span>
+                              </span>
+                            ) : null}
+                            {!encodingUpload && inputSaved ? (
                               <span role="status" className="text-mr-committed-fg font-medium">
                                 已保存，后续研究可以发现这条指导与材料。
                               </span>
@@ -1025,11 +1115,19 @@ export function ResearchLibraryView({
                             variant="primary"
                             size="sm"
                             disabled={
-                              inputBusy || (!guidanceText.trim() && !hasAttachedMaterials)
+                              inputBusy ||
+                              encodingUpload ||
+                              (!guidanceText.trim() && !hasAttachedMaterials)
                             }
                           >
                             <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{inputBusy ? "正在发送…" : "确认并发送给研究"}</span>
+                            <span>
+                              {inputBusy
+                                ? "正在发送…"
+                                : encodingUpload
+                                  ? "正在编码附件…"
+                                  : "确认并发送给研究"}
+                            </span>
                           </Button>
                         </div>
                       </form>
@@ -1207,7 +1305,7 @@ export function ResearchLibraryView({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={requestBusy || busy}
+                      disabled={requestBusy || busy || softRefreshing}
                       onClick={() => void moreRequests()}
                     >
                       {requestBusy ? "正在读取回复…" : "更多请求回复"}
@@ -1217,7 +1315,7 @@ export function ResearchLibraryView({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={guidanceBusy || busy}
+                      disabled={guidanceBusy || busy || softRefreshing}
                       onClick={() => void moreGuidance()}
                     >
                       {guidanceBusy ? "正在读取指导…" : "更多正式指导"}
@@ -1587,6 +1685,83 @@ function LibraryResultCard({
       ? (item.metadata as Record<string, unknown>)
       : null;
 
+  const variantBaselineRef =
+    readText(item.baseline_ref) || readText(filters?.baseline_ref);
+  const isBaselineAttemptItem =
+    entry === "baselines" &&
+    (filters?.section === "attempts" || item.kind === "EvaluationAttempt");
+  const isBaselineMetricItem =
+    entry === "baselines" &&
+    !isBaselineAttemptItem &&
+    (filters?.section === "metrics" ||
+      item.kind === "MetricResult" ||
+      Boolean(item.metric_result_ref));
+  const isBaselineArtifactItem =
+    entry === "baselines" &&
+    (filters?.section === "artifacts" ||
+      item.kind === "Artifact" ||
+      Boolean(item.role_ref));
+  const isBaselineRunItem =
+    entry === "baselines" &&
+    !isBaselineAttemptItem &&
+    !isBaselineMetricItem &&
+    !isBaselineArtifactItem &&
+    !Array.isArray(item.runs) &&
+    (filters?.section === "runs" ||
+      item.kind === "VariantRun" ||
+      Boolean(item.variant_run_ref));
+  const isBaselineVariantCard =
+    entry === "baselines" &&
+    Boolean(readText(item.variant_ref)) &&
+    Boolean(variantBaselineRef) &&
+    !isBaselineRunItem &&
+    !isBaselineAttemptItem &&
+    !isBaselineMetricItem &&
+    !isBaselineArtifactItem &&
+    !item.evaluation_ref;
+
+  const artifactReader =
+    item.artifact_reader &&
+    typeof item.artifact_reader === "object" &&
+    !Array.isArray(item.artifact_reader)
+      ? (item.artifact_reader as ResearchContentReaderRef)
+      : null;
+  const artifactReaderFields = readResearchRef(artifactReader);
+  const artifactPath = readText(item.artifact_path);
+
+  const exactMetricEntries: Array<[string, string]> | null =
+    item.metrics &&
+    typeof item.metrics === "object" &&
+    !Array.isArray(item.metrics)
+      ? Object.entries(item.metrics as Record<string, unknown>).map(([k, v]) => [
+          k,
+          typeof v === "string" ? v : v === null || v === undefined ? "" : String(v),
+        ])
+      : null;
+  const metricsTotal = numericCount(item.metrics_total);
+  const metricsTruncated =
+    item.metrics_truncated === true ||
+    (metricsTotal !== null &&
+      exactMetricEntries !== null &&
+      metricsTotal > exactMetricEntries.length);
+
+  const formalExpandRef =
+    entry === "baselines" && !readerFields.source_ref
+      ? isBaselineRunItem
+        ? readText(item.variant_run_ref) || readText(readerFields.ref)
+        : isBaselineAttemptItem || isBaselineMetricItem
+          ? readText(readerFields.ref) ||
+            readText(item.evaluation_attempt_ref) ||
+            readText(item.metric_result_ref)
+          : ""
+      : "";
+
+  const hasDirectAction = Boolean(
+    (reader && readerFields.source_ref) ||
+      (artifactReader && artifactReaderFields.source_ref) ||
+      formalExpandRef,
+  );
+
   return (
     <article
       data-library-entry={entry}
@@ -1901,9 +2076,160 @@ function LibraryResultCard({
         </div>
       ) : null}
 
+      {/* Baseline Variant 5 Drill-Down Sections */}
+      {isBaselineVariantCard ? (
+        <div
+          data-testid="baseline-variant-sections"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          {(
+            [
+              { section: "runs", label: "运行记录" },
+              { section: "evaluations", label: "评估结论" },
+              { section: "attempts", label: "评估尝试" },
+              { section: "metrics", label: "精确指标" },
+              { section: "artifacts", label: "关联产物" },
+            ] as const
+          ).map(({ section, label }) => (
+            <Button
+              key={section}
+              size="sm"
+              variant="ghost"
+              data-baseline-section={section}
+              onClick={() =>
+                onExpand(`${name} · ${label}`, {
+                  baseline_ref: variantBaselineRef,
+                  variant_ref: readText(item.variant_ref),
+                  section,
+                })
+              }
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Baseline Drilled-Down Attempt / Metrics / Artifact Details */}
+      {isBaselineAttemptItem || isBaselineMetricItem ? (
+        <div
+          data-testid={
+            isBaselineAttemptItem
+              ? "baseline-attempt-details"
+              : "baseline-metrics-details"
+          }
+          className="space-y-2 text-[12px]"
+        >
+          {isBaselineAttemptItem ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {readText(item.status) ? (
+                <Badge
+                  tone={
+                    readText(item.status) === "failed"
+                      ? "blocker"
+                      : readText(item.status) === "executed"
+                        ? "committed"
+                        : "neutral"
+                  }
+                >
+                  {readText(item.status) === "failed"
+                    ? "评估失败"
+                    : readText(item.status) === "executed"
+                      ? "已执行"
+                      : readText(item.status)}
+                </Badge>
+              ) : null}
+              {readText(item.verdict) ? (
+                <Badge tone="accent">{readText(item.verdict)}</Badge>
+              ) : null}
+              {artifactPath ? (
+                <span className="font-mono text-mr-ink-muted break-all">
+                  产物：{artifactPath}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {exactMetricEntries && exactMetricEntries.length > 0 ? (
+            <div
+              data-testid="baseline-exact-metrics-table"
+              className="overflow-x-auto rounded-[10px] border border-mr-divider bg-white"
+            >
+              <table className="w-full border-collapse text-[12.5px] leading-[1.45] mr-tabular">
+                <thead>
+                  <tr className="border-b border-mr-divider bg-mr-surface-subtle text-[12px] font-semibold text-mr-ink-secondary">
+                    <th scope="col" className="px-3 py-1.5 text-left">
+                      指标名称
+                    </th>
+                    <th scope="col" className="px-3 py-1.5 text-right">
+                      精确读数
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-mr-divider">
+                  {exactMetricEntries.map(([metricKey, valueText]) => (
+                    <tr key={metricKey}>
+                      <td className="px-3 py-1.5 font-mono text-mr-ink-secondary">
+                        {metricKey}
+                      </td>
+                      <td className="px-3 py-1.5 text-right font-mono font-medium text-mr-ink whitespace-nowrap">
+                        <code data-metric-value={valueText}>{valueText}</code>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : isBaselineAttemptItem && item.metrics === null ? (
+            <p className="m-0 text-mr-ink-muted">评估尝试未成功，无指标读数。</p>
+          ) : isBaselineAttemptItem ? (
+            <p className="m-0 text-mr-ink-muted">定性评估或无数值指标。</p>
+          ) : null}
+
+          {metricsTruncated ? (
+            <p
+              role="note"
+              data-testid="baseline-metrics-truncated"
+              className="m-0 border-l-2 border-mr-border-strong pl-2.5 text-[12px] leading-[1.5] text-mr-ink-muted mr-tabular"
+            >
+              {metricsTotal !== null && exactMetricEntries !== null
+                ? `已展示前 ${exactMetricEntries.length} / 共 ${metricsTotal} 项精确指标（后端已截断）；完整指标请展开对应正式结果或技术详情核查。`
+                : "已展示部分精确指标（后端已截断）；完整指标请展开对应正式结果或技术详情核查。"}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {isBaselineArtifactItem ? (
+        <div
+          data-testid="baseline-artifact-details"
+          className="flex flex-wrap items-center gap-1.5 text-[12px] text-mr-ink-secondary"
+        >
+          {readText(item.role) ? (
+            <Badge tone="neutral">{readText(item.role)}</Badge>
+          ) : null}
+          {readText(item.selection_path) ? (
+            <span className="font-mono text-mr-ink break-all">
+              选区：{readText(item.selection_path)}
+            </span>
+          ) : null}
+          {readText(item.subject_kind) && readText(item.subject_ref) ? (
+            <span className="font-mono text-mr-ink-muted">
+              {readText(item.subject_kind)}:{readText(item.subject_ref)}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* Primary Actions Row */}
       <div className="flex flex-wrap items-center gap-1.5 border-t border-mr-divider pt-2.5">
-        {entry === "baselines" && readText(item.baseline_ref) && !item.variant_ref ? (
+        {entry === "baselines" &&
+        readText(item.baseline_ref) &&
+        !item.variant_ref &&
+        !isBaselineRunItem &&
+        !isBaselineAttemptItem &&
+        !isBaselineMetricItem &&
+        !isBaselineArtifactItem ? (
           <Button
             size="sm"
             variant="outline"
@@ -1914,18 +2240,13 @@ function LibraryResultCard({
             查看方法变体
           </Button>
         ) : null}
-        {entry === "baselines" &&
-        readText(item.variant_ref) &&
-        readText(item.baseline_ref) &&
-        !item.variant_run_ref &&
-        !item.evaluation_ref &&
-        !Array.isArray(item.runs) ? (
+        {isBaselineVariantCard && !Array.isArray(item.runs) ? (
           <Button
             size="sm"
             variant="outline"
             onClick={() =>
               onExpand(name, {
-                baseline_ref: readText(item.baseline_ref),
+                baseline_ref: variantBaselineRef,
                 variant_ref: readText(item.variant_ref),
               })
             }
@@ -1933,19 +2254,37 @@ function LibraryResultCard({
             查看实施与评价
           </Button>
         ) : null}
-        {entry === "baselines" &&
-        readText(item.variant_run_ref) &&
-        !Array.isArray(item.runs) ? (
+        {formalExpandRef ? (
           <Button
             size="sm"
             variant="outline"
             onClick={() =>
-              onExpand(itemDisplayName(item, "实施产物"), {
-                formal_ref: readText(item.variant_run_ref),
-              })
+              onExpand(
+                itemDisplayName(
+                  item,
+                  isBaselineRunItem ? "实施产物" : "关联正式产物",
+                ),
+                { formal_ref: formalExpandRef },
+              )
             }
           >
-            查看实施产物
+            {isBaselineRunItem ? "查看实施产物" : "查看关联正式产物"}
+          </Button>
+        ) : null}
+
+        {artifactReader && artifactReaderFields.source_ref ? (
+          <Button
+            size="sm"
+            variant="primary"
+            data-testid="baseline-artifact-reader-btn"
+            onClick={() =>
+              onRead(
+                artifactReader,
+                artifactPath ? `${name} · ${artifactPath}` : `${name} · 评估产物`,
+              )
+            }
+          >
+            阅读评估产物
           </Button>
         ) : null}
 
@@ -1957,7 +2296,7 @@ function LibraryResultCard({
           >
             {entry === "environments" ? "阅读说明或材料" : "阅读原文"}
           </Button>
-        ) : isResourceReference ? null : (
+        ) : isResourceReference || hasDirectAction ? null : (
           <span className="inline-flex items-center gap-1 text-[12px] text-mr-ink-muted">
             <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>

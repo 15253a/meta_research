@@ -395,7 +395,8 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
   const decisionGate = new Promise<void>((resolve) => {
     releaseDecision = resolve;
   });
-  let isEnded = false;
+  // #10 regression: POST first returns human_confirmed (async verification), then status/snapshot advances to ended.
+  let completionStage: "awaiting" | "verifying" | "ended" = "awaiting";
 
   const nowIso = new Date().toISOString();
   const snapshot = JSON.parse(await readFile(new URL("./snapshot-before.json", import.meta.url), "utf8"));
@@ -411,10 +412,15 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
   snapshot.authoritative_blocks = [];
   snapshot.human_collaboration.human_requests.items = [];
 
-  const makeCompletion = (ended: boolean) => ({
+  const makeCompletion = (stage: "awaiting" | "verifying" | "ended") => ({
     context_ref: "qctx_qa_001",
-    status: ended ? "ended" : "awaiting_human_confirmation",
-    quest: { quest_ref: questRef, status: ended ? "ended" : "active" },
+    status:
+      stage === "ended"
+        ? "ended"
+        : stage === "verifying"
+          ? "human_confirmed"
+          : "awaiting_human_confirmation",
+    quest: { quest_ref: questRef, status: stage === "ended" ? "ended" : "active" },
     candidate_completion_ref: "cand_qa_001",
     candidate_completion_hash: "cand_hash_qa_001",
     candidate_completion: {
@@ -436,11 +442,11 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
       },
     },
     human_confirmation: {
-      status: ended ? "confirmed" : "preview_ready",
+      status: stage === "awaiting" ? "preview_ready" : "confirmed",
       preview: { status: "current", ref: "prev_qa_1", hash: "prev_hash_qa_1" },
-      decision: ended ? { decision: "confirmed", decided_at: nowIso } : null,
+      decision: stage === "awaiting" ? null : { decision: "confirmed", decided_at: nowIso },
     },
-    domain_acceptance: { status: ended ? "accepted" : "not_attempted" },
+    domain_acceptance: { status: stage === "ended" ? "accepted" : "not_attempted" },
     ending_transition: null,
     successor_cycle: null,
     pending_guidance: { has_pending: false, pending_count: 0, items: [] },
@@ -459,9 +465,10 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
       });
 
     if (url.pathname === "/api/v1/status") {
+      const isEnded = completionStage === "ended";
       return json({
         schema_ref: "meta-research/runtime-status/v1",
-        revision: isEnded ? 22 : 21,
+        revision: completionStage === "ended" ? 23 : completionStage === "verifying" ? 22 : 21,
         revision_domain: snapshot.revision_domain ?? "qa-domain-2",
         observed_at: nowIso,
         updated_at: nowIso,
@@ -489,7 +496,7 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
               source_outcome_ref: "out_qa_3",
               candidate_completion_ref: "cand_qa_001",
               context_ref: "qctx_qa_001",
-              decision: null,
+              decision: completionStage === "verifying" ? "confirmed" : null,
             },
         health: { status: "ready", checks: [{ name: "database", status: "ready" }] },
       });
@@ -497,18 +504,18 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
     if (url.pathname === "/api/v1/snapshot") {
       return json({
         ...snapshot,
-        revision: isEnded ? 22 : 21,
-        quest_completion: { status: "ready", current: makeCompletion(isEnded) },
+        revision: completionStage === "ended" ? 23 : completionStage === "verifying" ? 22 : 21,
+        quest_completion: { status: "ready", current: makeCompletion(completionStage) },
       });
     }
     if (url.pathname === "/api/v1/quest-completions/current") {
-      return json(makeCompletion(isEnded));
+      return json(makeCompletion(completionStage));
     }
     if (url.pathname === "/api/v1/quest-completions/qctx_qa_001/decision" && req.method() === "POST") {
       decisionCalls.push(JSON.parse(req.postData() || "{}"));
       await decisionGate;
-      isEnded = true;
-      return json(makeCompletion(true));
+      completionStage = "verifying";
+      return json(makeCompletion("verifying"));
     }
     if (url.pathname === "/api/v1/preferences") return json({ output_language: "zh", codex_fast_mode: false });
     if (url.pathname.endsWith("/runtime-conditions")) {
@@ -567,6 +574,15 @@ test("View 5: Completion Confirmation Card distinguishes awaiting_quest_completi
   expect(decisionCalls).toHaveLength(1);
 
   releaseDecision();
+  await expect(card).toHaveAttribute("data-card-state", "advancing");
+  await expect(card).toContainText("核验归档中");
+
+  // Backend finishes async verification -> status & snapshot advance from human_confirmed to ended
+  completionStage = "ended";
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("online"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
   await expect(card).toHaveAttribute("data-card-state", "completed");
   await expect(card).toContainText("已确认结题");
 
@@ -1424,6 +1440,19 @@ test("View 6: QuestionTree, P4 Wide-Screen Writing (Route A honest single sessio
   await maybeShot(page, "06c-settings-center-1440.png", false);
   await page.keyboard.press("Escape");
   await expect(settingsDialog).toBeHidden();
+
+  // 4. #17 regression: At 800px narrow viewport on Question Tree, Companion is accessible via slide-over drawer and Escape restores focus
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "问题树" }).click();
+  await page.setViewportSize({ width: 800, height: 900 });
+  const openCompanionBtn = page.getByRole("button", { name: "展开研究助手" }).first();
+  await openCompanionBtn.click();
+  const mobileDrawer = page.getByTestId("mobile-companion-drawer");
+  await expect(mobileDrawer).toBeVisible();
+  await expect(mobileDrawer).toContainText("本轮核心进展");
+  await runA11yAndLayoutAudit(page, "Mobile-Companion-Drawer-800");
+  await page.keyboard.press("Escape");
+  await expect(mobileDrawer).toBeHidden();
+  await expect(openCompanionBtn).toBeFocused();
 
   errors.assertClean("View 6 Tree + Writing + Companion");
 });

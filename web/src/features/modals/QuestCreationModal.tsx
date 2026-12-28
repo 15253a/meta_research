@@ -58,7 +58,6 @@ import {
   setWorkMaterialVisibility,
   stageMaterialCommand,
   workMaterialErrorMessage,
-  type MaterialReceiver,
   type PendingMaterialCommand,
   type ServerMaterialSelection,
   type WorkMaterialReceipt,
@@ -158,6 +157,23 @@ function cloneDraft(value: QuestDraft): QuestDraft {
       accepted_material_bindings: value.literature.accepted_material_bindings.map(
         (b) => ({ ...b }),
       ),
+    },
+  };
+}
+
+function mergeServerManagedDraft(
+  local: QuestDraft,
+  server: QuestDraft,
+): QuestDraft {
+  return {
+    ...cloneDraft(local),
+    material_manifest: server.material_manifest,
+    resource_envelope_ref: server.resource_envelope_ref,
+    resource_envelope_hash: server.resource_envelope_hash,
+    literature: {
+      ...local.literature,
+      accepted_material_bindings:
+        server.literature.accepted_material_bindings.map((b) => ({ ...b })),
     },
   };
 }
@@ -596,8 +612,6 @@ export function QuestCreationModal({
   const [stagedSelection, setStagedSelection] =
     React.useState<ServerMaterialSelection | null>(null);
   const [stagedUploads, setStagedUploads] = React.useState<WorkMaterialUpload[]>([]);
-  const [materialReceiver, setMaterialReceiver] =
-    React.useState<MaterialReceiver | null>(null);
   const [pendingMaterialCmd, setPendingMaterialCmd] =
     React.useState<PendingMaterialCommand | null>(null);
   const [materialBusy, setMaterialBusy] = React.useState(false);
@@ -622,16 +636,13 @@ export function QuestCreationModal({
   >(null);
 
   const mountedRef = React.useRef(true);
+  const closingRef = React.useRef(false);
   const completedNotifiedRef = React.useRef<string | null>(null);
   const autoProbedRef = React.useRef<string | null>(null);
   const draftTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const proposalTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draftSavePromiseRef = React.useRef<Promise<QuestCreationView | null> | null>(
-    null,
-  );
-  const proposalSavePromiseRef = React.useRef<Promise<QuestCreationView | null> | null>(
-    null,
-  );
+  const draftSavePromiseRef = React.useRef<Promise<boolean> | null>(null);
+  const proposalSavePromiseRef = React.useRef<Promise<boolean> | null>(null);
   const searchSourcesContainerRef = React.useRef<HTMLDivElement>(null);
 
   const setOp = React.useCallback((key: OperationKey, active: boolean) => {
@@ -642,32 +653,78 @@ export function QuestCreationModal({
   const applyView = React.useCallback(
     (
       received: QuestCreationView,
-      opts: { syncDraft?: boolean; syncProposal?: boolean; notify?: boolean } = {},
-    ) => {
+      opts: {
+        syncDraft?: boolean;
+        syncProposal?: boolean;
+        adoptDirtyDraftBasis?: boolean;
+        adoptDirtyProposalBasis?: boolean;
+        notify?: boolean;
+      } = {},
+    ): boolean => {
       const next = normalizeView(received);
       const prev = creationRef.current;
-      if (prev && prev.initialization_id !== next.initialization_id) return;
-      if (prev && next.quest_draft.revision < prev.quest_draft.revision) return;
+      if (prev && prev.initialization_id !== next.initialization_id) return false;
+      if (prev && next.quest_draft.revision < prev.quest_draft.revision) {
+        return false;
+      }
       creationRef.current = next;
       setCreation(next);
 
-      if (opts.syncDraft && !draftDirtyRef.current) {
-        const cloned = cloneDraft(next.quest_draft.value);
-        draftRef.current = cloned;
-        draftWriteBasisRef.current = null;
-        setDraft(cloned);
+      if (opts.adoptDirtyDraftBasis && proposalWriteBasisRef.current) {
+        proposalWriteBasisRef.current = {
+          ...proposalWriteBasisRef.current,
+          draftRevision: next.quest_draft.revision,
+          draftHash: next.quest_draft.hash,
+        };
       }
-      if (opts.syncProposal && !proposalDirtyRef.current) {
+
+      if (opts.adoptDirtyDraftBasis && draftDirtyRef.current) {
+        const nextDraft = cloneDraft(next.quest_draft.value);
+        const mergedDraft = mergeServerManagedDraft(draftRef.current, nextDraft);
+        const stillDirty = !sameDraft(mergedDraft, nextDraft);
+        draftRef.current = mergedDraft;
+        draftDirtyRef.current = stillDirty;
+        draftWriteBasisRef.current = stillDirty ? draftBasisOf(next) : null;
+        setDraft(mergedDraft);
+        if (!stillDirty) setDraftSaveState("saved");
+      } else if (opts.syncDraft) {
+        const nextDraft = cloneDraft(next.quest_draft.value);
+        if (!draftDirtyRef.current || sameDraft(draftRef.current, nextDraft)) {
+          const wasDirty = draftDirtyRef.current;
+          draftRef.current = nextDraft;
+          draftDirtyRef.current = false;
+          draftWriteBasisRef.current = null;
+          setDraft(nextDraft);
+          if (wasDirty) setDraftSaveState("saved");
+        }
+      }
+
+      if (opts.adoptDirtyProposalBasis && proposalDirtyRef.current) {
         const nextProp = next.proposal ? { ...next.proposal.content } : null;
-        proposalRef.current = nextProp;
-        proposalWriteBasisRef.current = null;
-        setProposal(nextProp);
-        setProposalDirty(false);
-        setProposalSaveState(nextProp ? "saved" : "opening");
+        const stillDirty = !sameQuestion(proposalRef.current, nextProp);
+        proposalDirtyRef.current = stillDirty;
+        proposalWriteBasisRef.current = stillDirty ? proposalBasisOf(next) : null;
+        if (!stillDirty) {
+          proposalRef.current = nextProp;
+          setProposal(nextProp);
+          setProposalDirty(false);
+          setProposalSaveState(nextProp ? "saved" : "opening");
+        }
+      } else if (opts.syncProposal) {
+        const nextProp = next.proposal ? { ...next.proposal.content } : null;
+        if (!proposalDirtyRef.current || sameQuestion(proposalRef.current, nextProp)) {
+          proposalRef.current = nextProp;
+          proposalDirtyRef.current = false;
+          proposalWriteBasisRef.current = null;
+          setProposal(nextProp);
+          setProposalDirty(false);
+          setProposalSaveState(nextProp ? "saved" : "opening");
+        }
       }
       if (opts.notify !== false) {
         void data.reloadSnapshot();
       }
+      return true;
     },
     [data],
   );
@@ -683,6 +740,7 @@ export function QuestCreationModal({
     if (!open) return;
 
     let active = true;
+    closingRef.current = false;
     creationRef.current = null;
     setCreation(null);
     draftDirtyRef.current = false;
@@ -749,7 +807,11 @@ export function QuestCreationModal({
           void observeHostCompute(normalized, [])
             .then((probed) => {
               if (!active) return null;
-              applyView(probed, { syncDraft: true, syncProposal: true });
+              applyView(probed, {
+                syncDraft: true,
+                syncProposal: !proposalDirtyRef.current,
+                adoptDirtyDraftBasis: true,
+              });
               if (
                 probed.compute?.status === "ready" &&
                 probed.compute.devices.length > 0 &&
@@ -764,7 +826,11 @@ export function QuestCreationModal({
             })
             .then((selected) => {
               if (active && selected) {
-                applyView(selected, { syncDraft: true, syncProposal: true });
+                applyView(selected, {
+                  syncDraft: true,
+                  syncProposal: !proposalDirtyRef.current,
+                  adoptDirtyDraftBasis: true,
+                });
               }
             })
             .catch(() => undefined);
@@ -862,39 +928,78 @@ export function QuestCreationModal({
     };
   }, [open, creation, applyView]);
 
-  const persistDraft = React.useCallback(async (): Promise<QuestCreationView | null> => {
-    if (!validTimeBudget(draftRef.current.time_budget)) return null;
-    if (writeConflictRef.current) return null;
+  const persistDraft = React.useCallback(async function persist(): Promise<boolean> {
+    if (!validTimeBudget(draftRef.current.time_budget)) return false;
+    if (writeConflictRef.current) return false;
     if (draftSavePromiseRef.current) {
-      await draftSavePromiseRef.current;
-      return creationRef.current;
+      const prevOk = await draftSavePromiseRef.current;
+      if (!prevOk || writeConflictRef.current) return false;
+      const latest = creationRef.current;
+      if (
+        mountedRef.current &&
+        latest &&
+        !creationIsLocked(latest) &&
+        !sameDraft(latest.quest_draft.value, draftRef.current)
+      ) {
+        return persist();
+      }
+      return true;
     }
     const basis = creationRef.current;
-    if (!basis || creationIsLocked(basis)) return basis;
+    if (!basis || creationIsLocked(basis)) return true;
+    if (draftTimerRef.current) {
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
     const captured = cloneDraft(draftRef.current);
     if (sameDraft(basis.quest_draft.value, captured)) {
       draftDirtyRef.current = false;
       draftWriteBasisRef.current = null;
       setDraftSaveState(hasEditedDraft ? "saved" : "restored");
-      return basis;
+      return true;
     }
     const expected = draftWriteBasisRef.current ?? draftBasisOf(basis);
     setDraftSaveState("saving");
     setError(null);
 
-    const task = (async () => {
+    const task = (async (): Promise<boolean> => {
       try {
         const saved = await reviseQuestDraft(basis, captured, expected);
-        if (!mountedRef.current) return saved;
+        if (!mountedRef.current) return true;
         const unchanged = sameDraft(draftRef.current, captured);
-        draftDirtyRef.current = !unchanged;
-        if (unchanged) draftWriteBasisRef.current = null;
-        applyView(saved, {
+        if (unchanged) {
+          draftDirtyRef.current = false;
+          draftWriteBasisRef.current = null;
+        }
+        const accepted = applyView(saved, {
           syncDraft: unchanged,
           syncProposal: !proposalDirtyRef.current,
+          adoptDirtyDraftBasis: true,
         });
-        setDraftSaveState(unchanged ? "saved" : "unsaved");
-        return saved;
+        if (!accepted) {
+          if (unchanged) {
+            const latest = creationRef.current;
+            if (latest) {
+              applyView(latest, {
+                syncDraft: true,
+                syncProposal: !proposalDirtyRef.current,
+                notify: false,
+              });
+            }
+          } else {
+            draftDirtyRef.current = true;
+            draftWriteBasisRef.current = draftBasisOf(saved);
+            if (proposalWriteBasisRef.current) {
+              proposalWriteBasisRef.current = {
+                ...proposalWriteBasisRef.current,
+                draftRevision: saved.quest_draft.revision,
+                draftHash: saved.quest_draft.hash,
+              };
+            }
+          }
+        }
+        setDraftSaveState(draftDirtyRef.current ? "unsaved" : "saved");
+        return true;
       } catch (caught) {
         if (mountedRef.current) {
           if (caught instanceof ProductError && caught.code === "quest_draft_stale") {
@@ -904,33 +1009,81 @@ export function QuestCreationModal({
           setDraftSaveState("error");
           showError(caught);
         }
-        return null;
+        return false;
       }
     })();
 
     draftSavePromiseRef.current = task;
-    const result = await task;
-    if (draftSavePromiseRef.current === task) draftSavePromiseRef.current = null;
-    return result;
+    let ok = false;
+    try {
+      ok = await task;
+    } finally {
+      if (draftSavePromiseRef.current === task) draftSavePromiseRef.current = null;
+    }
+    if (!ok) return false;
+    if (
+      mountedRef.current &&
+      !writeConflictRef.current &&
+      creationRef.current &&
+      !creationIsLocked(creationRef.current) &&
+      !sameDraft(creationRef.current.quest_draft.value, draftRef.current)
+    ) {
+      return persist();
+    }
+    return true;
   }, [applyView, hasEditedDraft, showError]);
 
-  const persistProposal = React.useCallback(async (): Promise<QuestCreationView | null> => {
-    if (writeConflictRef.current) return null;
+  const persistProposal = React.useCallback(async function persistQuestion(): Promise<boolean> {
+    if (writeConflictRef.current) return false;
     if (proposalSavePromiseRef.current) {
-      await proposalSavePromiseRef.current;
-      return creationRef.current;
+      const prevOk = await proposalSavePromiseRef.current;
+      if (!prevOk || writeConflictRef.current) return false;
+      const latest = creationRef.current;
+      const latestServerProp = latest?.proposal?.content ?? null;
+      if (
+        mountedRef.current &&
+        latest?.proposal &&
+        !creationIsLocked(latest) &&
+        proposalRef.current &&
+        (proposalDirtyRef.current ||
+          !sameQuestion(latestServerProp, proposalRef.current))
+      ) {
+        return persistQuestion();
+      }
+      return true;
     }
-    const savedBasis = await persistDraft();
+    const draftOk = await persistDraft();
+    if (!draftOk) return false;
+    const savedBasis = creationRef.current;
     const content = proposalRef.current;
-    if (!savedBasis || !savedBasis.proposal || !content || !proposalDirtyRef.current) {
-      return savedBasis;
+    if (!savedBasis || creationIsLocked(savedBasis)) return true;
+    if (!savedBasis.proposal || !content) return true;
+    if (
+      !proposalDirtyRef.current &&
+      sameQuestion(savedBasis.proposal.content, content)
+    ) {
+      return true;
+    }
+    if (proposalTimerRef.current) {
+      clearTimeout(proposalTimerRef.current);
+      proposalTimerRef.current = null;
+    }
+    if (
+      savedBasis.proposal.status !== "stale" &&
+      sameQuestion(savedBasis.proposal.content, content)
+    ) {
+      proposalDirtyRef.current = false;
+      proposalWriteBasisRef.current = null;
+      setProposalDirty(false);
+      setProposalSaveState("saved");
+      return true;
     }
     const captured = { ...content };
     const expected = proposalWriteBasisRef.current ?? proposalBasisOf(savedBasis);
     setProposalSaveState("saving");
     setError(null);
 
-    const task = (async () => {
+    const task = (async (): Promise<boolean> => {
       try {
         const next = await saveQuestionProposal(
           savedBasis,
@@ -938,35 +1091,75 @@ export function QuestCreationModal({
           savedBasis.proposal?.status === "stale",
           expected,
         );
-        if (!mountedRef.current) return next;
+        if (!mountedRef.current) return true;
         const unchanged = sameQuestion(proposalRef.current, captured);
         if (unchanged) {
           proposalDirtyRef.current = false;
           proposalWriteBasisRef.current = null;
+        }
+        const accepted = applyView(next, {
+          syncProposal: unchanged,
+          adoptDirtyProposalBasis: true,
+        });
+        if (!accepted) {
+          if (unchanged) {
+            setProposalDirty(false);
+            const latest = creationRef.current;
+            if (latest) {
+              applyView(latest, { syncProposal: true, notify: false });
+            }
+          } else {
+            proposalDirtyRef.current = true;
+            proposalWriteBasisRef.current = proposalBasisOf(next);
+          }
+        }
+        if (!proposalDirtyRef.current) {
           setProposalDirty(false);
           setProposalSaveState("saved");
         } else {
           setProposalSaveState("unsaved");
         }
-        applyView(next, { syncProposal: unchanged });
-        return next;
+        return true;
       } catch (caught) {
         if (mountedRef.current) {
-          if (caught instanceof ProductError && caught.code === "question_proposal_stale") {
-            writeConflictRef.current = "proposal";
-            setWriteConflict("proposal");
+          if (
+            caught instanceof ProductError &&
+            (caught.code === "question_proposal_stale" ||
+              caught.code === "quest_draft_stale")
+          ) {
+            writeConflictRef.current =
+              caught.code === "quest_draft_stale" ? "draft" : "proposal";
+            setWriteConflict(writeConflictRef.current);
           }
           setProposalSaveState("error");
           showError(caught);
         }
-        return null;
+        return false;
       }
     })();
 
     proposalSavePromiseRef.current = task;
-    const result = await task;
-    if (proposalSavePromiseRef.current === task) proposalSavePromiseRef.current = null;
-    return result;
+    let ok = false;
+    try {
+      ok = await task;
+    } finally {
+      if (proposalSavePromiseRef.current === task) {
+        proposalSavePromiseRef.current = null;
+      }
+    }
+    if (!ok) return false;
+    if (
+      mountedRef.current &&
+      !writeConflictRef.current &&
+      creationRef.current?.proposal &&
+      !creationIsLocked(creationRef.current) &&
+      proposalRef.current &&
+      (proposalDirtyRef.current ||
+        !sameQuestion(creationRef.current.proposal.content, proposalRef.current))
+    ) {
+      return persistQuestion();
+    }
+    return true;
   }, [applyView, persistDraft, showError]);
 
   // Debounced autosave for draft
@@ -1062,12 +1255,17 @@ export function QuestCreationModal({
     setOp("compute", true);
     setError(null);
     try {
-      const basis = await persistDraft();
-      if (!basis) return;
+      const ok = await persistDraft();
+      const basis = creationRef.current;
+      if (!ok || !basis) return;
       const targetUuids =
         selectedUuids ?? basis.resource_envelope?.selected_device_uuids ?? [];
       const next = await observeHostCompute(basis, targetUuids);
-      applyView(next, { syncDraft: true, syncProposal: !proposalDirtyRef.current });
+      applyView(next, {
+        syncDraft: true,
+        syncProposal: !proposalDirtyRef.current,
+        adoptDirtyDraftBasis: true,
+      });
       onToast(
         next.compute?.status === "ready"
           ? `检测到 ${next.compute.devices.length} 张本机计算卡。`
@@ -1115,10 +1313,15 @@ export function QuestCreationModal({
     setOp("acquisition", true);
     setError(null);
     try {
-      const basis = await persistDraft();
-      if (!basis) return;
+      const ok = await persistDraft();
+      const basis = creationRef.current;
+      if (!ok || !basis) return;
       const next = await settleAcquisition(basis);
-      applyView(next, { syncDraft: true, syncProposal: !proposalDirtyRef.current });
+      applyView(next, {
+        syncDraft: true,
+        syncProposal: !proposalDirtyRef.current,
+        adoptDirtyDraftBasis: true,
+      });
       if (next.acquisition_session && next.acquisition_session.status !== "ready") {
         showError(
           new ProductError(
@@ -1144,9 +1347,7 @@ export function QuestCreationModal({
     setMaterialError(null);
     try {
       const receiverPath = `/api/v1/quest-initializations/${encodeURIComponent(basis.initialization_id)}/material-receiver`;
-      const exactReceiver =
-        materialReceiver ?? (await fetchMaterialReceiver(receiverPath));
-      setMaterialReceiver(exactReceiver);
+      const exactReceiver = await fetchMaterialReceiver(receiverPath);
       const submission: WorkMaterialSubmission = {
         receiver: exactReceiver,
         selections: stagedSelection ? [stagedSelection] : [],
@@ -1168,7 +1369,11 @@ export function QuestCreationModal({
         setLocalReceipts(res.work_materials as WorkMaterialReceipt[]);
       }
       const latest = await fetchQuestCreation(basis.initialization_id);
-      applyView(latest, { syncDraft: true, syncProposal: !proposalDirtyRef.current });
+      applyView(latest, {
+        syncDraft: true,
+        syncProposal: !proposalDirtyRef.current,
+        adoptDirtyDraftBasis: true,
+      });
       onToast("研究材料已关联到创建草稿。", "committed");
     } catch (caught) {
       setMaterialError(workMaterialErrorMessage(caught));
@@ -1217,8 +1422,9 @@ export function QuestCreationModal({
     setOp("generating", true);
     setError(null);
     try {
-      let basis = await persistProposal();
-      if (!basis) return;
+      const ok = await persistProposal();
+      let basis = creationRef.current;
+      if (!ok || !basis) return;
       if (!draftIsComplete(draftRef.current)) {
         showError(new ProductError("quest_basis_incomplete"));
         return;
@@ -1234,7 +1440,11 @@ export function QuestCreationModal({
           basis.acquisition_session.status !== "ready")
       ) {
         basis = await settleAcquisition(basis);
-        applyView(basis, { syncDraft: true, syncProposal: !proposalDirtyRef.current });
+        applyView(basis, {
+          syncDraft: true,
+          syncProposal: !proposalDirtyRef.current,
+          adoptDirtyDraftBasis: true,
+        });
         if (
           basis.acquisition_session?.status !== "ready" ||
           basis.acquisition_session.freshness !== "current"
@@ -1310,8 +1520,9 @@ export function QuestCreationModal({
     setError(null);
     let accepted = false;
     try {
-      const saved = await persistDraft();
-      if (!saved) return;
+      const ok = await persistDraft();
+      const saved = creationRef.current;
+      if (!ok || !saved) return;
       const queued = await sendIntentMessage(saved, cleaned);
       accepted = true;
       applyView(queued);
@@ -1334,9 +1545,11 @@ export function QuestCreationModal({
     setOp("confirming", true);
     setError(null);
     try {
-      const savedDraft = await persistDraft();
-      if (!savedDraft) return;
-      const exact = await persistProposal();
+      const draftOk = await persistDraft();
+      if (!draftOk) return;
+      const proposalOk = await persistProposal();
+      if (!proposalOk) return;
+      const exact = creationRef.current;
       if (!exact || !confirmationIsCurrent(exact)) {
         showError(new ProductError("confirmation_preview_required"));
         return;
@@ -1369,17 +1582,30 @@ export function QuestCreationModal({
   };
 
   const handleClosePreservingDraft = async () => {
-    if (inFlight.closing) return;
+    if (closingRef.current || inFlight.closing) return;
     if (!creationRef.current || writeConflictRef.current) {
       onOpenChange(false);
       return;
     }
+    if (draftTimerRef.current) {
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    if (proposalTimerRef.current) {
+      clearTimeout(proposalTimerRef.current);
+      proposalTimerRef.current = null;
+    }
+    closingRef.current = true;
     setOp("closing", true);
     try {
-      await persistProposal();
+      const draftOk = await persistDraft();
+      const proposalOk = draftOk ? await persistProposal() : false;
+      if (draftOk && proposalOk) {
+        onOpenChange(false);
+      }
     } finally {
+      closingRef.current = false;
       setOp("closing", false);
-      onOpenChange(false);
     }
   };
 
@@ -2076,8 +2302,9 @@ export function QuestCreationModal({
                     literatureMode={draft.literature.mode}
                     onSelectionDirtyChange={setSearchSelectionDirty}
                     onEnsureInitialization={async () => {
-                      const saved = await persistDraft();
-                      if (!saved) {
+                      const ok = await persistDraft();
+                      const saved = creationRef.current;
+                      if (!ok || !saved) {
                         throw new Error("创建草稿尚未保存，请稍后重试。");
                       }
                       return saved.initialization_id;
@@ -2265,6 +2492,7 @@ export function QuestCreationModal({
                       applyView(latest, {
                         syncDraft: true,
                         syncProposal: !proposalDirtyRef.current,
+                        adoptDirtyDraftBasis: true,
                       });
                     } catch (caught) {
                       setMaterialError(workMaterialErrorMessage(caught));

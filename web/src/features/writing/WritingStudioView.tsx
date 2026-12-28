@@ -630,6 +630,16 @@ export function WritingStudioView({
     saveScopedWritingDraft(scopeRef, launchDraft);
   }, [scopeRef, launchDraft]);
 
+  // Close and reset the in-place re-key panel whenever quest scope or session generation changes
+  React.useEffect(() => {
+    setRekeyPopoverOpen(false);
+    setRekeyPlaintext("");
+    setRekeyEndpoint("");
+    setRekeyModel("");
+    setRekeyApiKeyRef("");
+    setRekeyError(null);
+  }, [scopeRef, effectiveGeneration]);
+
   // Derive active session's bound writing metadata (for model chip & in-place re-keying!)
   const activeSessionMeta = React.useMemo(
     () => resolveActiveSessionWritingMeta(scopedMessages, effectiveGeneration),
@@ -977,14 +987,18 @@ export function WritingStudioView({
           "openai_chat_completions",
         savedAt: Date.now(),
       });
-      setSavedCredentials(updated);
-      setRekeyPopoverOpen(false);
+      if (prevScopeRef.current === scopeRef) {
+        setSavedCredentials(updated);
+        setRekeyPopoverOpen(false);
+      }
       onToast(
         `已原地更新引用 ${result.api_key_ref} 的 API 密钥（明文已清除），原会话绑定不变，可直接继续发送。`,
         "committed",
       );
     } catch (caught) {
-      setRekeyError(formatWritingApiError(caught));
+      if (prevScopeRef.current === scopeRef) {
+        setRekeyError(formatWritingApiError(caught));
+      }
     } finally {
       setRekeyPlaintext("");
       setRekeySaving(false);
@@ -1536,6 +1550,7 @@ export function WritingStudioView({
               aria-expanded={seamPopoverOpen}
               onClick={() => {
                 setSeamPopoverOpen((prev) => !prev);
+                setRekeyPlaintext("");
                 setRekeyPopoverOpen(false);
               }}
               className={cn(

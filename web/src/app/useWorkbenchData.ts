@@ -98,11 +98,18 @@ export function useWorkbenchData(
     Boolean(activeQuestRef && (route.nav === "overview" || route.nav === "home")),
   );
 
-  const questionCount =
-    snapshot?.question_tree?.status === "ready" ? snapshot.question_tree.items.length : 0;
-  const questionVersion = `${questionCount}:${snapshot?.revision ?? 0}`;
+  const questionVersion = useMemo(() => {
+    if (activeQuestRef && liveQuestRef && activeQuestRef !== liveQuestRef) {
+      return `history:${activeQuestRef}`;
+    }
+    if (snapshot?.question_tree?.status !== "ready") return "unready";
+    return snapshot.question_tree.items
+      .map((item) => item.question_ref)
+      .join(",");
+  }, [activeQuestRef, liveQuestRef, snapshot?.question_tree]);
+
   const timelineHistory = useTimelineHistory(
-    activeQuestRef,
+    route.nav === "overview" ? activeQuestRef : null,
     liveQuestRef,
     questionVersion,
   );

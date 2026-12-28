@@ -164,6 +164,7 @@ export function CompanionComposer({
 
   const strengthInfo = GUIDANCE_STRENGTH_META[draft.strength];
   const materialCount = draft.selections.length + draft.uploads.length;
+  const hasHiddenMaterials = !draft.visibleToAgents && materialCount > 0;
 
   const buildWorkMaterials = (): WorkMaterialSubmission | null => {
     if (draft.selections.length === 0 && draft.uploads.length === 0) return null;
@@ -291,6 +292,13 @@ export function CompanionComposer({
     ) {
       return;
     }
+    if (hasHiddenMaterials) {
+      setError({
+        summary: "暂对研究隐藏的材料不会发给助手审阅，请直接保存指导",
+        code: "hidden_materials_review_blocked",
+      });
+      return;
+    }
     let workMaterials: WorkMaterialSubmission | null;
     try {
       workMaterials = buildWorkMaterials();
@@ -385,6 +393,11 @@ export function CompanionComposer({
     }
     const cleanedText = draft.text.trim();
     if (!cleanedText && !workMaterials) return;
+    const guidanceText = cleanedText
+      ? cleanedText
+      : !draft.visibleToAgents
+        ? "人类留存材料（暂对研究隐藏）"
+        : workMaterials?.description || "补充研究材料";
 
     setDirectSaving(true);
     setError(null);
@@ -392,7 +405,7 @@ export function CompanionComposer({
     try {
       await submitDirectGuidance({
         scope_ref: scopeRef,
-        text: cleanedText || workMaterials?.description || "补充研究材料",
+        text: guidanceText,
         strength: draft.strength,
         semantic_scope: resolvedSemanticScope,
         work_materials: workMaterials,
@@ -775,12 +788,22 @@ export function CompanionComposer({
                 <Switch
                   id={hideSwitchId}
                   checked={!draft.visibleToAgents}
-                  onCheckedChange={(hidden) =>
-                    updateDraft({ visibleToAgents: !hidden })
-                  }
+                  onCheckedChange={(hidden) => {
+                    updateDraft({ visibleToAgents: !hidden });
+                    if (error) setError(null);
+                  }}
                   disabled={disabledAll}
                 />
               </label>
+
+              {hasHiddenMaterials ? (
+                <p
+                  role="status"
+                  className="m-0 rounded-[9px] border border-mr-caution-border bg-mr-caution-bg px-2.5 py-1.5 text-[12px] text-mr-caution-fg"
+                >
+                  暂对研究隐藏的材料不会发给助手审阅，请直接保存指导
+                </p>
+              ) : null}
             </div>
           ) : null}
 
@@ -871,11 +894,20 @@ export function CompanionComposer({
                 type="button"
                 variant="brand"
                 size="sm"
-                disabled={disabledAll || encodingUpload || !hasSteeringContent}
+                disabled={
+                  disabledAll ||
+                  encodingUpload ||
+                  !hasSteeringContent ||
+                  hasHiddenMaterials
+                }
                 loading={sending}
                 loadingText="发送中…"
                 onClick={() => void handleSendReviewedGuidance()}
-                title="交由研究助手理解并生成「确认研究指导」卡片后再确认"
+                title={
+                  hasHiddenMaterials
+                    ? "暂对研究隐藏的材料不会发给助手审阅，请直接保存指导"
+                    : "交由研究助手理解并生成「确认研究指导」卡片后再确认"
+                }
                 className="h-8 px-2.5 text-[12px]"
               >
                 <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />

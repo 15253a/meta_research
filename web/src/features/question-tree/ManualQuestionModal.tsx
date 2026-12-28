@@ -180,6 +180,45 @@ function validateRequiredFields(fields: Question5Fields): {
   return { valid: true, firstMissingKey: null, message: null };
 }
 
+function isProposalConfirmedState(
+  view: ManualQuestionCreationView | null,
+  rawStatus?: ManualQuestionCreationRawView["status"] | null,
+): boolean {
+  if (!view) return false;
+  const status: string = view.status;
+  return (
+    view.receipts.proposal_confirmation.status === "accepted" ||
+    status === "confirmed" ||
+    status === "confirming" ||
+    rawStatus === "confirmed"
+  );
+}
+
+function isQuestionCommittedState(
+  view: ManualQuestionCreationView | null,
+): boolean {
+  if (!view) return false;
+  return (
+    view.receipts.question_identity.status === "accepted" ||
+    view.status === "completed"
+  );
+}
+
+function isCommitTerminalFailureState(
+  view: ManualQuestionCreationView | null,
+): boolean {
+  if (!view) return false;
+  const status: string = view.status;
+  return (
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "stale" ||
+    status === "unavailable" ||
+    view.receipts.question_content.status === "rejected" ||
+    view.receipts.question_identity.status === "rejected"
+  );
+}
+
 function busyStatusText(action: BusyAction | null): string | null {
   switch (action) {
     case "open":
@@ -262,6 +301,10 @@ export function ManualQuestionModal({
     code: string;
     message: string;
   } | null>(null);
+  const [commitPollError, setCommitPollError] = React.useState<{
+    code: string;
+    message: string;
+  } | null>(null);
   const [busyAction, setBusyAction] = React.useState<BusyAction | null>(null);
 
   // Editable form state
@@ -313,6 +356,12 @@ export function ManualQuestionModal({
   const loadSeqRef = React.useRef(0);
   const openAbortRef = React.useRef<AbortController | null>(null);
   const mountedRef = React.useRef(true);
+  const isOpenRef = React.useRef(isOpen);
+  isOpenRef.current = isOpen;
+  const activeCreationIdRef = React.useRef<string | null>(null);
+  const awaitingCommitRef = React.useRef(false);
+  const pendingCommitCreationIdRef = React.useRef<string | null>(null);
+  const finalizingCommitRef = React.useRef<string | null>(null);
   const aiDraftRequestedRef = React.useRef(false);
   const aiDraftBaselineTurnRef = React.useRef<string | null>(null);
   const busyRef = React.useRef<BusyAction | null>(null);
@@ -480,11 +529,15 @@ export function ManualQuestionModal({
       setOpenLoading(false);
       setOpenError(null);
       setActionError(null);
+      setCommitPollError(null);
       setMaterialError(null);
       setStagedSelections([]);
       setStagedUploads([]);
       setPendingMaterialCmd(null);
       setPendingChatMessage(null);
+      activeCreationIdRef.current = null;
+      pendingCommitCreationIdRef.current = null;
+      finalizingCommitRef.current = null;
       return;
     }
     void openOrResumeContext();
@@ -503,8 +556,12 @@ export function ManualQuestionModal({
     try {
       const latest = await fetchManualQuestionCreation(contextRef);
       if (seq !== loadSeqRef.current || !mountedRef.current) return;
+      setCommitPollError(null);
       await applyRawResponse(latest);
-    } catch {
+    } catch (caught) {
+      if (awaitingCommitRef.current && mountedRef.current) {
+        setCommitPollError(formatManualError(caught));
+      }
       // Next poll or explicit action retries without discarding accepted turns.
     } finally {
       refreshPendingRef.current = false;
@@ -622,7 +679,7 @@ export function ManualQuestionModal({
     if (pendingMessageProjected) setPendingChatMessage(null);
   }, [pendingMessageProjected]);
 
-  // Active polling while DeepFetch, AI draft, or drafting assistant reply is running
+  // Active polling while DeepFetch, AI draft, drafting assistant reply, or async question commit is running
   const researchRunning = Boolean(
     (rawDeepfetch &&
       ["queued", "running"].includes(rawDeepfetch.status)) ||
@@ -630,14 +687,76 @@ export function ManualQuestionModal({
       view?.ai_draft_status === "running",
   );
 
+  const proposalConfirmed = isProposalConfirmedState(view, rawContext?.status);
+  const questionCommitted = isQuestionCommittedState(view);
+  const commitTerminalFailure = Boolean(
+    proposalConfirmed &&
+      !questionCommitted &&
+      isCommitTerminalFailureState(view),
+  );
+  const awaitingCommit = Boolean(
+    proposalConfirmed && !questionCommitted && !commitTerminalFailure,
+  );
+  activeCreationIdRef.current = view?.creation_id ?? null;
+  awaitingCommitRef.current = awaitingCommit;
+
   React.useEffect(() => {
-    if (!isOpen || (!replyStreamPath && !researchRunning)) return;
+    if (!isOpen || (!replyStreamPath && !researchRunning && !awaitingCommit)) {
+      return;
+    }
     const pollTimer = window.setInterval(() => {
       setNowMs(Date.now());
       void refreshManualContext();
     }, 1500);
     return () => window.clearInterval(pollTimer);
-  }, [isOpen, replyStreamPath, researchRunning, refreshManualContext]);
+  }, [
+    isOpen,
+    replyStreamPath,
+    researchRunning,
+    awaitingCommit,
+    refreshManualContext,
+  ]);
+
+  // Complete async commit once polling observes question_identity accepted or status completed
+  React.useEffect(() => {
+    if (!isOpen || !view) return;
+    if (awaitingCommit) {
+      pendingCommitCreationIdRef.current = view.creation_id;
+      return;
+    }
+    if (
+      questionCommitted &&
+      pendingCommitCreationIdRef.current === view.creation_id &&
+      finalizingCommitRef.current !== view.creation_id
+    ) {
+      const committedCreationId = view.creation_id;
+      pendingCommitCreationIdRef.current = null;
+      finalizingCommitRef.current = committedCreationId;
+      void (async () => {
+        try {
+          await data.refreshAll();
+        } finally {
+          if (mountedRef.current) {
+            onToast("后续研究问题已正式添加至问题树。", "committed");
+            if (
+              isOpenRef.current &&
+              activeCreationIdRef.current === committedCreationId
+            ) {
+              onOpenManualCreation(null);
+            }
+          }
+        }
+      })();
+    }
+  }, [
+    awaitingCommit,
+    data,
+    isOpen,
+    onOpenManualCreation,
+    onToast,
+    questionCommitted,
+    view,
+  ]);
 
   React.useEffect(() => {
     const el = chatTranscriptRef.current;
@@ -667,14 +786,20 @@ export function ManualQuestionModal({
     [],
   );
 
-  const proposalConfirmed =
-    view?.receipts.proposal_confirmation.status === "accepted";
-  const isTerminal = view?.status === "completed" || view?.status === "cancelled";
+  const isTerminal =
+    questionCommitted ||
+    view?.status === "completed" ||
+    view?.status === "cancelled";
   const isWritesUnavailable =
     view?.status === "stale" || view?.status === "unavailable";
   const isBusy = busyAction !== null || openLoading;
   const controlsLocked = Boolean(
-    !view || proposalConfirmed || isTerminal || isWritesUnavailable || isBusy,
+    !view ||
+      proposalConfirmed ||
+      questionCommitted ||
+      isTerminal ||
+      isWritesUnavailable ||
+      isBusy,
   );
 
   const validation = React.useMemo(
@@ -969,16 +1094,28 @@ export function ManualQuestionModal({
       return;
     }
 
+    let committedImmediately = false;
+    setCommitPollError(null);
     const ok = await runAction("confirm", async () => {
       const normalized = normalizeFields(fieldsRef.current);
       const raw = await confirmManualQuestionProposal(view.creation_id, {
         content: normalized,
         intent: intentDraft.trim() || normalized.title,
       });
-      await applyRawResponse(raw);
-      await data.refreshAll();
+      const updated = await applyRawResponse(raw);
+      if (isQuestionCommittedState(updated)) {
+        committedImmediately = true;
+        pendingCommitCreationIdRef.current = null;
+        finalizingCommitRef.current = updated.creation_id;
+        await data.refreshAll();
+      } else if (
+        isProposalConfirmedState(updated, raw.status) &&
+        !isCommitTerminalFailureState(updated)
+      ) {
+        pendingCommitCreationIdRef.current = updated.creation_id;
+      }
     });
-    if (ok && mountedRef.current) {
+    if (ok && committedImmediately && mountedRef.current) {
       onToast("后续研究问题已正式添加至问题树。", "committed");
       onOpenManualCreation(null);
     }
@@ -1068,6 +1205,7 @@ export function ManualQuestionModal({
     view &&
       validation.valid &&
       !proposalConfirmed &&
+      !questionCommitted &&
       !pendingMaterialCmd &&
       !researchRunning &&
       !isTerminal &&
@@ -1075,13 +1213,17 @@ export function ManualQuestionModal({
       !isBusy,
   );
 
-  const stepLabel = proposalConfirmed
+  const stepLabel = questionCommitted
     ? "已添加问题"
-    : researchRunning
-      ? "正在补充检索与起草"
-      : view?.seed.ref
-        ? "已确认种子 · 完善草案"
-        : "填写研究问题";
+    : awaitingCommit
+      ? "正在写入问题树"
+      : commitTerminalFailure
+        ? "写入未完成"
+        : researchRunning
+          ? "正在补充检索与起草"
+          : view?.seed.ref
+            ? "已确认种子 · 完善草案"
+            : "填写研究问题";
 
   const chatSessionReady = Boolean(
     view &&
@@ -1107,14 +1249,42 @@ export function ManualQuestionModal({
       !controlsLocked,
   );
 
+  const commitReceiptError = React.useMemo(() => {
+    if (!view || questionCommitted) return null;
+    const identity = view.receipts.question_identity;
+    if (
+      identity.status === "rejected" ||
+      identity.status === "stale" ||
+      identity.status === "unavailable"
+    ) {
+      return formatManualError(identity.reason);
+    }
+    const content = view.receipts.question_content;
+    if (
+      content.status === "rejected" ||
+      content.status === "stale" ||
+      content.status === "unavailable"
+    ) {
+      return formatManualError(content.reason);
+    }
+    if (commitTerminalFailure && view.status !== "cancelled") {
+      return {
+        code: `manual_question_commit_${view.status}`,
+        message: "确认已记录，但正式写入问题树未能完成，请刷新状态后检查。",
+      };
+    }
+    return null;
+  }, [commitTerminalFailure, questionCommitted, view]);
+
   const visibleError =
     actionError ??
+    commitPollError ??
     (view?.failure
       ? {
           code: view.failure.code,
           message: view.failure.message ?? formatManualError(view.failure).message,
         }
-      : null);
+      : commitReceiptError);
 
   return (
     <>
@@ -1140,9 +1310,17 @@ export function ManualQuestionModal({
                     </span>
                   </Badge>
                   <Badge
-                    tone={researchRunning ? "running" : "accent"}
+                    tone={
+                      questionCommitted
+                        ? "committed"
+                        : commitTerminalFailure
+                          ? "blocker"
+                          : researchRunning || awaitingCommit
+                            ? "running"
+                            : "accent"
+                    }
                     dot
-                    pulse={researchRunning && !stillMotion}
+                    pulse={(researchRunning || awaitingCommit) && !stillMotion}
                   >
                     {openLoading ? "准备上下文中…" : stepLabel}
                   </Badge>
@@ -1245,6 +1423,33 @@ export function ManualQuestionModal({
                           {visibleError.code}
                         </div>
                       </details>
+                    </div>
+                  ) : null}
+
+                  {awaitingCommit ? (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      data-testid="manual-commit-status-banner"
+                      className="flex items-start gap-2.5 rounded-[12px] border border-mr-accent-border/80 bg-[#F4F3FF] px-3.5 py-2.5 text-[12px] text-mr-ink"
+                    >
+                      <Loader2
+                        className={cn(
+                          "h-4 w-4 text-mr-accent-fg-soft shrink-0 mt-0.5",
+                          !stillMotion && "animate-spin",
+                        )}
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-mr-ink">
+                          确认已记录，正在正式写入问题树，请稍候…
+                        </div>
+                        <p className="m-0 text-mr-ink-secondary">
+                          {view.failure || commitPollError
+                            ? "后台写入过程中遇到异常，系统正在继续轮询并等待自动重试恢复；你可以查看上方错误提示，或先关闭窗口稍后复查。"
+                            : "系统正在后台同步问题内容与问题树节点，正式写入完成后将自动刷新问题树并关闭窗口。"}
+                        </p>
+                      </div>
                     </div>
                   ) : null}
 
@@ -1982,13 +2187,17 @@ export function ManualQuestionModal({
               <footer className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-t border-mr-border bg-white px-5 py-3 text-[12px]">
                 <span aria-live="polite" className="font-medium text-mr-ink">
                   {busyStatusText(busyAction) ??
-                    (proposalConfirmed
+                    (questionCommitted
                       ? "新研究问题已添加并写入问题树。"
-                      : researchRunning
-                        ? "正在进行文献检索与草稿生成，完成后即可确认添加。"
-                        : validation.valid
-                          ? "所有必填内容已就绪，可直接点击「确认添加问题」。"
-                          : "请补齐 3 项必填内容（标题、核心目标、完成标准）后确认添加问题。")}
+                      : commitTerminalFailure
+                        ? "确认已记录，但正式写入问题树未能完成，请查看上方错误提示。"
+                        : awaitingCommit
+                          ? "确认已记录，正在正式写入问题树，请稍候…"
+                          : researchRunning
+                            ? "正在进行文献检索与草稿生成，完成后即可确认添加。"
+                            : validation.valid
+                              ? "所有必填内容已就绪，可直接点击「确认添加问题」。"
+                              : "请补齐 3 项必填内容（标题、核心目标、完成标准）后确认添加问题。")}
                 </span>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2015,12 +2224,20 @@ export function ManualQuestionModal({
                     size="md"
                     data-testid="manual-confirm-add-btn"
                     disabled={!canConfirmFinal}
-                    loading={busyAction === "confirm"}
-                    loadingText="正在添加问题…"
+                    loading={busyAction === "confirm" || awaitingCommit}
+                    loadingText={
+                      awaitingCommit ? "正在写入问题树…" : "正在提交确认…"
+                    }
                     onClick={() => void handleConfirmFinal()}
                   >
                     <GitBranchPlus className="h-4 w-4" aria-hidden="true" />
-                    <span>{proposalConfirmed ? "问题已添加" : "确认添加问题"}</span>
+                    <span>
+                      {questionCommitted
+                        ? "问题已添加"
+                        : commitTerminalFailure
+                          ? "写入未完成"
+                          : "确认添加问题"}
+                    </span>
                   </Button>
                 </div>
               </footer>

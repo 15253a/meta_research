@@ -11,6 +11,23 @@ import { describeQuestCompletionState } from "@/runtimeAlerts";
 import type { RuntimeStatus } from "@/runtimeStatusApi";
 import type { QuestCompletionState, ToastHandler } from "./types";
 
+const COMPLETION_STATUS_RANK: Record<string, number> = {
+  awaiting_human_confirmation: 1,
+  awaiting_human: 1,
+  human_confirmed: 2,
+  human_rejected: 2,
+  rejected: 2,
+  domain_accepted: 3,
+  domain_rejected: 3,
+  ended: 4,
+  stale: 4,
+};
+
+function completionStatusRank(status?: string | null): number {
+  if (!status) return 0;
+  return COMPLETION_STATUS_RANK[status.toLowerCase()] ?? 0;
+}
+
 export function useQuestCompletion(
   status: RuntimeStatus | null,
   snapshot: PublicSnapshot | null,
@@ -96,11 +113,19 @@ export function useQuestCompletion(
 
   useEffect(() => {
     if (!localCompletion) return;
-    if (
-      snapshotCompletion &&
-      snapshotCompletion.context_ref === localCompletion.context_ref &&
-      snapshotCompletion.status === localCompletion.status
-    ) {
+    const localRank = completionStatusRank(localCompletion.status);
+    const authoritativeCandidates = [snapshotCompletion, fetched].filter(
+      (c): c is QuestCompletionView =>
+        c !== null &&
+        c !== localCompletion &&
+        c.context_ref === localCompletion.context_ref,
+    );
+    const caughtUpOrAdvanced = authoritativeCandidates.some(
+      (c) =>
+        c.status === localCompletion.status ||
+        completionStatusRank(c.status) >= localRank,
+    );
+    if (caughtUpOrAdvanced) {
       setLocalCompletion(null);
     } else if (
       foregroundQuestRef &&
@@ -109,19 +134,36 @@ export function useQuestCompletion(
     ) {
       setLocalCompletion(null);
     }
-  }, [localCompletion, snapshotCompletion, foregroundQuestRef]);
+  }, [localCompletion, snapshotCompletion, fetched, foregroundQuestRef]);
 
   const effectiveCompletion = useMemo(() => {
-    const candidate = localCompletion ?? fetched ?? snapshotCompletion ?? null;
-    if (!candidate) return null;
-    if (
-      foregroundQuestRef &&
-      candidate.quest?.quest_ref &&
-      candidate.quest.quest_ref !== foregroundQuestRef
-    ) {
-      return null;
+    const valid = [localCompletion, fetched, snapshotCompletion].filter(
+      (candidate): candidate is QuestCompletionView => {
+        if (!candidate) return false;
+        if (
+          foregroundQuestRef &&
+          candidate.quest?.quest_ref &&
+          candidate.quest.quest_ref !== foregroundQuestRef
+        ) {
+          return false;
+        }
+        return true;
+      },
+    );
+    if (valid.length === 0) return null;
+    // Prefer the highest monotonic completion phase for the same context so
+    // an older local POST view (e.g., human_confirmed) never shadows ended.
+    let best = valid[0];
+    for (let i = 1; i < valid.length; i += 1) {
+      const next = valid[i];
+      if (
+        next.context_ref === best.context_ref &&
+        completionStatusRank(next.status) > completionStatusRank(best.status)
+      ) {
+        best = next;
+      }
     }
-    return candidate;
+    return best;
   }, [localCompletion, fetched, snapshotCompletion, foregroundQuestRef]);
 
   const phaseSummary = useMemo(

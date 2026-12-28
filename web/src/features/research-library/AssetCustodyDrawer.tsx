@@ -177,6 +177,7 @@ export function AssetCustodyDrawer({
     lifecycle: AssetLifecycle;
     referenceRevision: number;
   } | null>(null);
+  const [detailLoading, setDetailLoading] = React.useState(false);
   const [lifecycleQueryTick, setLifecycleQueryTick] = React.useState(0);
   const [retirementFailure, setRetirementFailure] = React.useState<ProductError | null>(
     null,
@@ -359,17 +360,16 @@ export function AssetCustodyDrawer({
       return currRelease;
     });
     const nextSelected =
-      currentSelectedRef &&
-      nextView.items.some((item) => item.memory_ref === currentSelectedRef)
-        ? currentSelectedRef
-        : (nextView.items[0]?.memory_ref ?? null);
+      currentSelectedRef ?? nextView.items[0]?.memory_ref ?? null;
     if (
       nextSelected !== currentSelectedRef ||
       current.inventory_revision !== snapshotAssets.inventory_revision
     ) {
       setHistoryCursor(emptyHistoryCursor(nextSelected));
     }
-    setSelectedRef(nextSelected);
+    if (nextSelected !== currentSelectedRef) {
+      setSelectedRef(nextSelected);
+    }
   }, [snapshotAssets]);
 
   React.useEffect(() => {
@@ -507,19 +507,37 @@ export function AssetCustodyDrawer({
 
   // Fetch selected asset detail & lifecycle whenever selectedRef changes while drawer is open.
   React.useEffect(() => {
-    if (!open || !selectedRef) return;
+    if (!open || !selectedRef) {
+      setDetailLoading(false);
+      return;
+    }
     const controller = new AbortController();
     setLifecycleDetail(null);
+    setDetailLoading(true);
     void fetchResearchAsset(selectedRef, controller.signal)
       .then((detail) => {
         if (controller.signal.aborted) return;
-        if (
+        const revisionDrifted =
           detail.revision < projectionRevisionRef.current ||
           (inventoryRevisionRef.current > 0 &&
             detail.inventory_revision !== inventoryRevisionRef.current) ||
           (referenceRevisionRef.current > 0 &&
-            detail.reference_revision !== referenceRevisionRef.current)
-        ) {
+            detail.reference_revision !== referenceRevisionRef.current);
+        if (revisionDrifted) {
+          const missingFromList = !viewRef.current.items.some(
+            (item) => item.memory_ref === selectedRef,
+          );
+          if (missingFromList) {
+            void refresh(selectedRef)
+              .catch((caught) => {
+                if (!controller.signal.aborted) setError(assetErrorCode(caught));
+              })
+              .finally(() => {
+                if (!controller.signal.aborted) setDetailLoading(false);
+              });
+            return;
+          }
+          setDetailLoading(false);
           return;
         }
         setLifecycleDetail({
@@ -554,12 +572,16 @@ export function AssetCustodyDrawer({
           ),
           reference_revision: detail.reference_revision,
         }));
+        setDetailLoading(false);
       })
       .catch((caught) => {
-        if (!controller.signal.aborted) setError(assetErrorCode(caught));
+        if (!controller.signal.aborted) {
+          setError(assetErrorCode(caught));
+          setDetailLoading(false);
+        }
       });
     return () => controller.abort();
-  }, [open, lifecycleQueryTick, selectedRef]);
+  }, [open, lifecycleQueryTick, selectedRef, refresh]);
 
   const waitForIntake = React.useCallback(
     async (jobRef: string, signal?: AbortSignal) => {
@@ -719,12 +741,12 @@ export function AssetCustodyDrawer({
   };
 
   const runCommand = async (
+    versionRef: string,
     name: string,
     command: () => Promise<{ receipt?: AssetReceipt }>,
     message: string,
   ) => {
-    const commandVersionRef = selectedRef;
-    if (commandVersionRef === null) return;
+    if (!versionRef) return;
     setBusy(name);
     setError(null);
     setReleaseResult(null);
@@ -732,14 +754,14 @@ export function AssetCustodyDrawer({
       const result = await command();
       if (result.receipt) {
         setCommandReceipt({
-          versionRef: commandVersionRef,
+          versionRef,
           label: message,
           receipt: result.receipt,
         });
       }
       setNotice(message);
       onToast(message, "committed");
-      await refreshAfterAcceptedCommand(message, commandVersionRef);
+      await refreshAfterAcceptedCommand(message, versionRef);
     } catch (caught) {
       const code = assetErrorCode(caught);
       setError(code);
@@ -860,9 +882,9 @@ export function AssetCustodyDrawer({
   });
 
   const selected =
-    view.items.find((item) => item.memory_ref === selectedRef) ??
-    filteredItems[0] ??
-    null;
+    selectedRef !== null
+      ? (view.items.find((item) => item.memory_ref === selectedRef) ?? null)
+      : (filteredItems[0] ?? null);
 
   const selectedRoles = view.roles
     .filter((item) => item.version_ref === selected?.memory_ref)
@@ -890,12 +912,13 @@ export function AssetCustodyDrawer({
     );
   const activeHolds = selectedHolds.filter((item) => item.active);
   const lifecycle =
-    lifecycleDetail?.versionRef === selected?.memory_ref
+    selected && lifecycleDetail && lifecycleDetail.versionRef === selected.memory_ref
       ? lifecycleDetail.lifecycle
       : null;
-  const selectedLifecycle = lifecycle?.versions.find(
-    (item) => item.version_ref === selected?.memory_ref,
-  );
+  const selectedLifecycle =
+    selected && lifecycle
+      ? lifecycle.versions.find((item) => item.version_ref === selected.memory_ref)
+      : undefined;
   const canChangeSelected = Boolean(
     selected &&
       lifecycle &&
@@ -1292,7 +1315,9 @@ export function AssetCustodyDrawer({
               size="sm"
               disabled={busy !== null}
               onClick={() =>
-                void refresh().catch((caught) => setError(assetErrorCode(caught)))
+                void refresh(selectedRef ?? undefined).catch((caught) =>
+                  setError(assetErrorCode(caught)),
+                )
               }
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2061,6 +2086,7 @@ export function AssetCustodyDrawer({
                         data-testid="p3-custody-handoff-btn"
                         onClick={() =>
                           void runCommand(
+                            selected.memory_ref,
                             "handoff",
                             () => handoffAssetToManaged(selected.memory_ref),
                             "已接纳受管副本移交命令，原件保持不动。",
@@ -2131,6 +2157,7 @@ export function AssetCustodyDrawer({
                         disabled={busy !== null || !roleQuestInput.trim()}
                         onClick={() =>
                           void runCommand(
+                            selected.memory_ref,
                             "role",
                             () =>
                               acceptAssetRole(
@@ -2482,6 +2509,67 @@ export function AssetCustodyDrawer({
                   </div>
                 </details>
               </>
+            ) : selectedRef !== null ? (
+              <div
+                role="status"
+                data-testid="p3-custody-focused-loading"
+                className="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 p-6 text-center"
+              >
+                {detailLoading || busy === "hydrate" ? (
+                  <>
+                    <Loader2
+                      className="h-5 w-5 animate-spin mr-spin text-mr-accent-fg-soft"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-1">
+                      <div className="text-[14px] font-semibold text-mr-ink">
+                        正在加载目标资产版本…
+                      </div>
+                      <div className="font-mono text-[12px] text-mr-ink-muted">
+                        {selectedRef}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle
+                      className="h-5 w-5 text-mr-caution-fg"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-1 max-w-[380px]">
+                      <div className="text-[14px] font-semibold text-mr-ink">
+                        尚未读取到目标资产版本
+                      </div>
+                      <div className="font-mono text-[12px] text-mr-ink-muted break-all">
+                        {selectedRef}
+                      </div>
+                      {error ? (
+                        <div className="font-mono text-[12px] text-mr-blocker-fg break-all">
+                          {error}
+                        </div>
+                      ) : null}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy !== null}
+                      data-testid="p3-custody-focused-retry-btn"
+                      onClick={() => {
+                        setError(null);
+                        setBusy("hydrate");
+                        void refresh(selectedRef)
+                          .catch((caught) => setError(assetErrorCode(caught)))
+                          .finally(() =>
+                            setBusy((prev) => (prev === "hydrate" ? null : prev)),
+                          );
+                      }}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>重新加载该版本</span>
+                    </Button>
+                  </>
+                )}
+              </div>
             ) : (
               <div className="flex h-full items-center justify-center text-[13px] text-mr-ink-muted">
                 选择左侧资产版本查看详情，或点击右上角登记新资产。

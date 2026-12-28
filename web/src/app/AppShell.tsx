@@ -75,6 +75,14 @@ export function AppShell() {
   const [hostPopoverOpen, setHostPopoverOpen] = React.useState(false);
   const [completionModalOpen, setCompletionModalOpen] = React.useState(false);
   const [companionOpen, setCompanionOpen] = React.useState<boolean>(true);
+  const [isDesktopLg, setIsDesktopLg] = React.useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1024px)").matches
+      : true,
+  );
+  const [mobileCompanionOpen, setMobileCompanionOpen] = React.useState<boolean>(() =>
+    parseRouteFromLocation(window.location.search).companionFocused,
+  );
   const [companionWidth, setCompanionWidth] = React.useState<number>(360);
   const [focusedQuestion, setFocusedQuestion] = React.useState<{
     ref: string;
@@ -83,7 +91,17 @@ export function AppShell() {
 
   const returnUrlRef = React.useRef<string | null>(null);
   const returnFocusRef = React.useRef<HTMLElement | null>(null);
+  const mobileCompanionReturnFocusRef = React.useRef<HTMLElement | null>(null);
   const dragStateRef = React.useRef<{ startX: number; startWidth: number } | null>(null);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const onChange = (e: MediaQueryListEvent) => setIsDesktopLg(e.matches);
+    setIsDesktopLg(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   const pushToast = React.useCallback<ToastHandler>((message, tone = "neutral") => {
     const id = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -227,13 +245,58 @@ export function AppShell() {
     [updateRoute],
   );
 
+  const closeMobileCompanion = React.useCallback(() => {
+    setMobileCompanionOpen(false);
+    const prevEl = mobileCompanionReturnFocusRef.current;
+    mobileCompanionReturnFocusRef.current = null;
+    if (prevEl && prevEl.isConnected) {
+      window.requestAnimationFrame(() => prevEl.focus());
+    }
+  }, []);
+
+  const openCompanionSurface = React.useCallback(() => {
+    if (isDesktopLg) {
+      setCompanionOpen(true);
+    } else {
+      if (!mobileCompanionOpen) {
+        mobileCompanionReturnFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+      setMobileCompanionOpen(true);
+    }
+  }, [isDesktopLg, mobileCompanionOpen]);
+
+  const toggleCompanionSurface = React.useCallback(() => {
+    if (isDesktopLg) {
+      setCompanionOpen((prev) => !prev);
+    } else if (mobileCompanionOpen) {
+      closeMobileCompanion();
+    } else {
+      mobileCompanionReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setMobileCompanionOpen(true);
+    }
+  }, [isDesktopLg, mobileCompanionOpen, closeMobileCompanion]);
+
+  React.useEffect(() => {
+    if (!mobileCompanionOpen || isDesktopLg) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMobileCompanion();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileCompanionOpen, isDesktopLg, closeMobileCompanion]);
+
   const handleDiscussWithCompanion = React.useCallback(
     (questionRef: string, questionTitle?: string) => {
       setFocusedQuestion({ ref: questionRef, title: questionTitle ?? null });
-      setCompanionOpen(true);
+      openCompanionSurface();
       updateRoute((prev) => ({ ...prev, companionFocused: true }), "replace");
     },
-    [updateRoute],
+    [openCompanionSurface, updateRoute],
   );
 
   // Drag resize for right persistent companion pane.
@@ -264,13 +327,21 @@ export function AppShell() {
       (item) => item.status === "open" || item.status === "unsatisfied",
     ).length ??
     0;
-  const runtimeState = data.status?.state ?? "idle";
-  const isRunning = runtimeState === "running" || runtimeState === "advancing";
+  const runtimeState = (data.status?.state ?? "idle").toLowerCase();
+  const isRunning =
+    runtimeState === "running" ||
+    runtimeState === "advancing" ||
+    runtimeState === "awaiting_reasoning" ||
+    runtimeState === "awaiting_bundle_synthesis";
   const hasBlocks = activeAuthoritativeBlocks.length > 0;
+  const companionVisible = isDesktopLg ? companionOpen : mobileCompanionOpen;
 
-  const statusTone = hasBlocks
+  const statusTone = hasBlocks || runtimeState === "failed"
     ? "blocker"
-    : runtimeState === "awaiting_quest_completion" || runtimeState === "paused"
+    : runtimeState === "awaiting_quest_completion" ||
+        runtimeState === "paused" ||
+        runtimeState === "waiting" ||
+        runtimeState === "waiting_human"
       ? "caution"
       : runtimeState === "completed"
         ? "committed"
@@ -280,19 +351,32 @@ export function AppShell() {
 
   const statusLabel = hasBlocks
     ? `阻塞待处理 (${activeAuthoritativeBlocks.length})`
-    : runtimeState === "completed"
-      ? "研究已完成"
-      : runtimeState === "awaiting_quest_completion"
-        ? "待确认结题"
-        : runtimeState === "paused"
-          ? "已暂停"
-          : runtimeState === "waiting_human"
-            ? "等待你的回应"
-            : isRunning
-              ? "推进中"
-              : data.activeQuestRef
-                ? "待命"
-                : "未立项";
+    : runtimeState === "failed"
+      ? "执行异常"
+      : runtimeState === "completed"
+        ? "研究已完成"
+        : runtimeState === "awaiting_quest_completion"
+          ? "待确认结题"
+          : runtimeState === "paused"
+            ? "已暂停"
+            : runtimeState === "waiting_human" ||
+                (runtimeState === "waiting" && pendingRequestCount > 0)
+              ? "等待你的回应"
+              : runtimeState === "waiting"
+                ? "等待继续条件"
+                : runtimeState === "awaiting_bundle_synthesis"
+                  ? "待执行汇总"
+                  : runtimeState === "awaiting_reasoning"
+                    ? "待研究判断"
+                    : runtimeState === "running"
+                      ? "运行中"
+                      : runtimeState === "advancing"
+                        ? "推进中"
+                        : runtimeState === "pending"
+                          ? "等待接续"
+                          : data.activeQuestRef
+                            ? "待命"
+                            : "未立项";
 
   return (
     <div
@@ -446,22 +530,23 @@ export function AppShell() {
             <span className="hidden md:inline">系统配置</span>
           </Button>
 
-          {/* Companion Toggle on P1/P2/P3 */}
+          {/* Companion Toggle on P1/P2/P3 (works on both desktop rail and <1024px drawer) */}
           {showCompanionRail ? (
             <Button
               variant="ghost"
               size="sm"
               className="h-8 px-2.5 text-[12px]"
-              aria-label={companionOpen ? "隐藏研究助手" : "展开研究助手"}
-              onClick={() => setCompanionOpen((prev) => !prev)}
+              aria-expanded={companionVisible}
+              aria-label={companionVisible ? "隐藏研究助手" : "展开研究助手"}
+              onClick={toggleCompanionSurface}
             >
-              {companionOpen ? (
+              {companionVisible ? (
                 <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
                 <PanelRightOpen className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               <span className="hidden xl:inline">
-                {companionOpen ? "隐藏助手" : "研究助手"}
+                {companionVisible ? "隐藏助手" : "研究助手"}
               </span>
             </Button>
           ) : null}
@@ -657,7 +742,7 @@ export function AppShell() {
                 data={data}
                 stillMotion={stillMotion}
                 onSentToCompanion={() => {
-                  setCompanionOpen(true);
+                  openCompanionSurface();
                   updateRoute(
                     (prev) => ({ ...prev, nav: "overview", companionFocused: true }),
                     "push",
@@ -668,8 +753,8 @@ export function AppShell() {
             ) : null}
           </main>
 
-          {/* Persistent Right Companion Rail (P1 / P2 / P3 only; auto-hidden on Home & P4 Writing) */}
-          {showCompanionRail && companionOpen ? (
+          {/* Persistent Right Companion Rail on lg+ (>=1024px) */}
+          {showCompanionRail && isDesktopLg && companionOpen ? (
             <>
               <div
                 role="separator"
@@ -681,12 +766,12 @@ export function AppShell() {
                     startWidth: companionWidth,
                   };
                 }}
-                className="hidden lg:block w-1.5 shrink-0 cursor-col-resize bg-transparent hover:bg-mr-accent/25 transition-colors"
+                className="w-1.5 shrink-0 cursor-col-resize bg-transparent hover:bg-mr-accent/25 transition-colors"
               />
               <aside
                 aria-label="研究助手"
                 style={{ width: `${companionWidth}px` }}
-                className="mr-lumen-companion-surface hidden lg:flex shrink-0 flex-col border-l border-mr-border min-h-0"
+                className="mr-lumen-companion-surface flex shrink-0 flex-col border-l border-mr-border min-h-0"
               >
                 <CompanionWorkspace
                   data={data}
@@ -703,12 +788,42 @@ export function AppShell() {
             </>
           ) : null}
 
-          {showCompanionRail && !companionOpen ? (
+          {/* Responsive Slide-Over Companion Drawer on <1024px (800px / 390px) */}
+          {showCompanionRail && !isDesktopLg && mobileCompanionOpen ? (
+            <div
+              className="fixed inset-0 z-40 flex justify-end bg-mr-navy/35 backdrop-blur-[2px]"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) closeMobileCompanion();
+              }}
+            >
+              <aside
+                role="dialog"
+                aria-modal="true"
+                aria-label="研究助手"
+                data-testid="mobile-companion-drawer"
+                className="mr-lumen-companion-surface flex h-full w-[min(420px,100vw)] flex-col border-l border-mr-border bg-white shadow-2xl"
+              >
+                <CompanionWorkspace
+                  data={data}
+                  stillMotion={stillMotion}
+                  activeNav={route.nav}
+                  focusedQuestionRef={focusedQuestion?.ref ?? null}
+                  focusedQuestionTitle={focusedQuestion?.title ?? null}
+                  onClearFocusedQuestion={() => setFocusedQuestion(null)}
+                  onOpenHumanRequests={handleOpenHumanRequests}
+                  onCollapse={closeMobileCompanion}
+                  onToast={pushToast}
+                />
+              </aside>
+            </div>
+          ) : null}
+
+          {showCompanionRail && !companionVisible ? (
             <button
               type="button"
               aria-label="展开研究助手"
-              onClick={() => setCompanionOpen(true)}
-              className="fixed bottom-4 right-4 z-20 hidden lg:inline-flex items-center gap-2 rounded-full border border-mr-accent-border bg-white px-3.5 py-2 text-[12px] font-semibold text-mr-accent-fg-soft shadow-md hover:bg-mr-accent-soft transition-colors cursor-pointer"
+              onClick={openCompanionSurface}
+              className="fixed bottom-4 right-4 z-20 inline-flex items-center gap-2 rounded-full border border-mr-accent-border bg-white px-3.5 py-2 text-[12px] font-semibold text-mr-accent-fg-soft shadow-md hover:bg-mr-accent-soft transition-colors cursor-pointer"
             >
               <MessageSquare className="h-4 w-4" aria-hidden="true" />
               <span>研究助手</span>

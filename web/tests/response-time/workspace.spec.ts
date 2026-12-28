@@ -82,7 +82,7 @@ async function visibleSession(page: Page, session: RootSession) {
   const conversation = page.locator(".root-session-conversation");
   await expect(conversation).toBeVisible();
   await expect(conversation).toHaveAttribute("data-session-ref", session.session_ref);
-  await expect(page.getByTestId("current-cycle-overview")).toHaveAttribute("data-question-ref", session.question_ref!);
+  await expect(page.getByTestId("workspace-live-overview")).toHaveAttribute("data-question-ref", session.question_ref!);
   // The clock only exists once the real output HTTP body has been read.
   await expect(conversation.locator(".root-session-live-time .research-execution-clock")).toBeVisible();
   await expect(conversation.locator(".root-session-warning")).toHaveCount(0);
@@ -92,7 +92,7 @@ async function visibleSession(page: Page, session: RootSession) {
 }
 
 async function workspaceReady(page: Page) {
-  const overview = page.locator('[data-testid="workspace-live-overview"]:visible, [data-testid="current-cycle-overview"]:visible');
+  const overview = page.getByTestId("workspace-live-overview");
   await expect(overview).toBeVisible();
   await expect(overview).toHaveAttribute("data-cycle-ref", foreground.cycle_ref);
   await visibleSession(page, plan);
@@ -179,7 +179,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
           const destination = index % 2 === 0 ? idea : plan;
           const stage = destination.stage!.toLowerCase();
           await measure(samples, "stage_switch", index, async () => {
-            await page.locator(`[data-testid="workspace-live-overview"] [data-stage="${stage}"] .spectrum-stage-open, [data-testid="current-cycle-overview"] [data-stage="${stage}"] .spectrum-stage-open`).click();
+            await page.locator(`[data-testid="workspace-live-overview"] [data-stage="${stage}"] .spectrum-stage-open`).click();
             await visibleSession(page, destination);
           });
         }

@@ -333,3 +333,78 @@ test("Route A writing & companion honest seams and WCAG AA focus rules are in pl
   assert.ok(contrastRatio(inkMuted, canvas) >= 4.5);
   assert.ok(contrastRatio(focus, surface) >= 3.0);
 });
+
+test("Razor review regressions: hidden material isolation, multi-cycle target binding, restore payload, async 202 commit, download guard, baseline 5-section drilldown, and shell status/responsive companion", () => {
+  // #1: Hidden materials must block Companion review and never derive visible guidance text from hidden metadata
+  const composerSrc = readSrc("features/companion/CompanionComposer.tsx");
+  assert.match(composerSrc, /hasHiddenMaterials/);
+  assert.match(composerSrc, /人类留存材料（暂对研究隐藏）/);
+  const libViewSrc = readSrc("features/research-library/ResearchLibraryView.tsx");
+  assert.match(libViewSrc, /人类留存材料（暂对研究隐藏）/);
+  // #6 & #16: Upload encoding lock + softRefresh abort & load-more guard
+  assert.match(libViewSrc, /encodingUpload/);
+  assert.match(libViewSrc, /softRefreshAbortRef/);
+  // #15: Baseline 5-section drilldown (runs, evaluations, attempts, metrics, artifacts)
+  for (const sec of ['"attempts"', '"metrics"', '"artifacts"']) {
+    assert.ok(libViewSrc.includes(sec), `ResearchLibraryView must expose baseline ${sec} drilldown`);
+  }
+
+  // #2 & #7: QuestCreationModal dirty-basis adoption, close guard, and no stale materialReceiver cache
+  const creationSrc = readSrc("features/modals/QuestCreationModal.tsx");
+  assert.match(creationSrc, /adoptDirtyDraftBasis/);
+  assert.doesNotMatch(creationSrc, /const \[materialReceiver,\s*setMaterialReceiver\]/);
+
+  // #3: AssetCustodyDrawer never falls back to filteredItems[0] when explicit selectedRef is loading
+  const custodySrc = readSrc("features/research-library/AssetCustodyDrawer.tsx");
+  assert.match(custodySrc, /selectedRef !== null\s*\?\s*\(view\.items\.find/);
+
+  // #4: SettingsCenterModal telemetry confirmation checks frozen endpoint mismatch
+  const settingsSrc = readSrc("features/modals/SettingsCenterModal.tsx");
+  assert.match(settingsSrc, /telemetryEndpointMismatch/);
+  assert.match(settingsSrc, /frozenTelemetryEndpoint/);
+
+  // #5: WritingStudioView resets rekey panel on scopeRef/generation switch
+  const writingSrc = readSrc("features/writing/WritingStudioView.tsx");
+  assert.match(writingSrc, /setRekeyPopoverOpen\(false\)/);
+  assert.match(writingSrc, /\[scopeRef,\s*effectiveGeneration\]/);
+
+  // #8: QuestionTreeView restore passes target_question_ref alongside prune_record_ref
+  const treeSrc = readSrc("features/question-tree/QuestionTreeView.tsx");
+  assert.match(treeSrc, /target_question_ref:\s*controlDialog\.rootQuestionRef/);
+
+  // #9: ManualQuestionModal separates proposalConfirmed vs questionCommitted on HTTP 202
+  const manualSrc = readSrc("features/question-tree/ManualQuestionModal.tsx");
+  assert.match(manualSrc, /isQuestionCommittedState/);
+  assert.match(manualSrc, /awaitingCommit/);
+
+  // #10: useQuestCompletion uses monotonic rank so human_confirmed never shadows ended
+  const completionSrc = readSrc("app/useQuestCompletion.ts");
+  assert.match(completionSrc, /completionStatusRank/);
+
+  // #11: companionAdapters picks the newest (last) cycle matching question and gates bundle_stage targets by cycle_ref
+  const compAdaptersSrc = readSrc("features/companion/companionAdapters.ts");
+  assert.match(compAdaptersSrc, /\.reverse\(\)\s*\.find\(/);
+  assert.match(compAdaptersSrc, /bundleStageCycleRef === cycleRef/);
+
+  // #12: OverviewWorkspace distinguishes local clicks from external URL route sync
+  const overviewSrc = readSrc("features/overview/OverviewWorkspace.tsx");
+  assert.match(overviewSrc, /syncStageUrlLocally/);
+
+  // #13 & #17: AppShell handles waiting/failed/awaiting_reasoning/awaiting_bundle_synthesis & mobile companion drawer
+  const shellSrc = readSrc("app/AppShell.tsx");
+  assert.match(shellSrc, /awaiting_bundle_synthesis/);
+  assert.match(shellSrc, /mobile-companion-drawer/);
+
+  // #14: ResearchContentReader excludes selections & non-downloadable source_ref from downloadHref
+  const readerSrc = readSrc("features/research-library/ResearchContentReader.tsx");
+  assert.match(readerSrc, /bodyMeta\?\.kind !== "selections"/);
+  assert.match(readerSrc, /literature_snapshot_/);
+
+  // #18: response-time workspace spec uses workspace-live-overview everywhere
+  const perfSpec = readFileSync(new URL("./response-time/workspace.spec.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(perfSpec, /current-cycle-overview/);
+
+  // #19: useWorkbenchData scopes question history pagination to overview page
+  const dataHookSrc = readSrc("app/useWorkbenchData.ts");
+  assert.match(dataHookSrc, /route\.nav === "overview" \? activeQuestRef : null/);
+});

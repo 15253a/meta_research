@@ -1125,6 +1125,8 @@ export function QuestionTreeView({
     action: "prune" | "restore";
     node: QuestionTreeItem;
     pruneRecordRef?: string;
+    rootQuestionRef?: string;
+    affectedQuestionRefs?: string[];
   } | null>(null);
   const [controlReason, setControlReason] = React.useState("");
   const [controlBusy, setControlBusy] = React.useState(false);
@@ -1161,6 +1163,21 @@ export function QuestionTreeView({
   );
 
   const openControlDialog = (action: "prune" | "restore", node: QuestionTreeItem) => {
+    const pruneRecord =
+      action === "restore"
+        ? (matchingPruneRecord &&
+            (matchingPruneRecord.root_question_ref === node.question_ref ||
+              matchingPruneRecord.affected_question_refs.includes(node.question_ref))
+            ? matchingPruneRecord
+            : researchControl?.recovery_records.find(
+                (rec) =>
+                  rec.root_question_ref === node.question_ref ||
+                  rec.affected_question_refs.includes(node.question_ref),
+              ) ?? null)
+        : null;
+    if (action === "restore" && !pruneRecord) {
+      return;
+    }
     setControlError(null);
     setControlReason(
       action === "prune"
@@ -1170,7 +1187,15 @@ export function QuestionTreeView({
     setControlDialog({
       action,
       node,
-      pruneRecordRef: action === "restore" ? matchingPruneRecord?.prune_record_ref : undefined,
+      pruneRecordRef: pruneRecord?.prune_record_ref,
+      rootQuestionRef: pruneRecord?.root_question_ref,
+      affectedQuestionRefs:
+        action === "restore"
+          ? pruneRecord?.affected_question_refs &&
+            pruneRecord.affected_question_refs.length > 0
+            ? [...pruneRecord.affected_question_refs]
+            : [pruneRecord?.root_question_ref ?? node.question_ref]
+          : undefined,
     });
   };
 
@@ -1183,6 +1208,13 @@ export function QuestionTreeView({
       controlDialog.node.quest_ref !== foreground.quest_ref
     ) {
       setControlError("当前前台研究控制上下文不可用，请刷新状态后重试。");
+      return;
+    }
+    if (
+      controlDialog.action === "restore" &&
+      (!controlDialog.rootQuestionRef || !controlDialog.pruneRecordRef)
+    ) {
+      setControlError("缺少待恢复剪枝分支的记录信息，请刷新状态后重试。");
       return;
     }
     setControlBusy(true);
@@ -1202,6 +1234,7 @@ export function QuestionTreeView({
               cycle_ref: foreground.cycle_ref,
               question_ref: foreground.question_ref,
               epoch: foreground.epoch,
+              target_question_ref: controlDialog.rootQuestionRef,
               prune_record_ref: controlDialog.pruneRecordRef,
             };
 
@@ -1245,8 +1278,21 @@ export function QuestionTreeView({
     if (!controlDialog) return [];
     return controlDialog.action === "prune"
       ? collectSubtreeRefs(rawItems, controlDialog.node.question_ref)
-      : [controlDialog.node.question_ref];
+      : (controlDialog.affectedQuestionRefs ?? [
+          controlDialog.rootQuestionRef ?? controlDialog.node.question_ref,
+        ]);
   }, [controlDialog, rawItems]);
+
+  const affectedQuestionsForControl = React.useMemo(() => {
+    const byRef = new Map(rawItems.map((item) => [item.question_ref, item]));
+    return affectedRefsForControl.map((ref) => {
+      const matched = byRef.get(ref);
+      return {
+        question_ref: ref,
+        title: matched?.title ?? matched?.objective ?? ref,
+      };
+    });
+  }, [affectedRefsForControl, rawItems]);
 
   // Minimap projection
   const miniW = 152;
@@ -2448,7 +2494,9 @@ export function QuestionTreeView({
                         </>
                       ) : (
                         <>
-                          <li>将该问题节点恢复标记为活跃保留状态</li>
+                          <li>
+                            将该次剪枝涉及的 {affectedQuestionsForControl.length} 个问题节点一并恢复为活跃保留状态
+                          </li>
                           <li>后续研究计划与判断可重新纳入该支线</li>
                         </>
                       )}
@@ -2463,6 +2511,52 @@ export function QuestionTreeView({
                     </ul>
                   </div>
                 </div>
+
+                {controlDialog.action === "restore" ? (
+                  <div
+                    data-testid="qtree-restore-affected-list"
+                    className="rounded-[11px] border border-mr-accent-border/80 bg-mr-accent-soft/45 p-3 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-mr-ink">
+                        本次恢复涉及的剪枝分支范围（共 {affectedQuestionsForControl.length} 题）
+                      </span>
+                      {controlDialog.rootQuestionRef ? (
+                        <span className="font-mono text-[12px] text-mr-ink-muted">
+                          分支根：{controlDialog.rootQuestionRef}
+                        </span>
+                      ) : null}
+                    </div>
+                    <ul className="m-0 p-0 list-none space-y-1.5 max-h-[168px] overflow-y-auto mr-pane-scroll">
+                      {affectedQuestionsForControl.map((entry) => (
+                        <li
+                          key={entry.question_ref}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-mr-divider bg-white px-2.5 py-1.5"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-medium text-mr-ink truncate">
+                              {entry.title}
+                            </span>
+                            {entry.question_ref === controlDialog.rootQuestionRef ? (
+                              <Badge tone="accent" className="py-0 shrink-0">
+                                剪枝根问题
+                              </Badge>
+                            ) : null}
+                            {entry.question_ref === controlDialog.node.question_ref &&
+                            entry.question_ref !== controlDialog.rootQuestionRef ? (
+                              <Badge tone="neutral" className="py-0 shrink-0">
+                                当前选中
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <span className="font-mono text-[12px] text-mr-ink-muted shrink-0">
+                            {entry.question_ref}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
 
                 {controlError ? (
                   <div

@@ -362,26 +362,34 @@ export function extractScopeRefs(
     snapshot?.research_space.current_question?.title ??
     null;
 
-  const activeCycleFromOverview =
-    data.overview?.cycles.find(
-      (cycle) =>
-        (foreground?.cycle_ref && cycle.cycle_ref === foreground.cycle_ref) ||
-        (effectiveQuestionRef && cycle.question_ref === effectiveQuestionRef),
-    ) ?? data.overview?.cycles.at(-1) ?? null;
+  const cycles = data.overview?.cycles ?? [];
+  const latestMatchingCycle = effectiveQuestionRef
+    ? ([...cycles]
+        .reverse()
+        .find((cycle) => cycle.question_ref === effectiveQuestionRef) ?? null)
+    : null;
+  const lastOverviewCycle = !focusedQuestionRef ? (cycles.at(-1) ?? null) : null;
 
   const cycleRef =
     (matchedFocused?.cycle_binding.status === "bound"
-      ? matchedFocused.cycle_binding.cycle_ref
+      ? matchedFocused.cycle_binding.cycle_ref || null
       : null) ??
-    (effectiveQuestionRef && foreground?.question_ref === effectiveQuestionRef
-      ? foreground.cycle_ref
+    (!focusedQuestionRef || foreground?.question_ref === effectiveQuestionRef
+      ? (foreground?.cycle_ref ?? null)
       : null) ??
-    activeCycleFromOverview?.cycle_ref ??
-    foreground?.cycle_ref ??
+    latestMatchingCycle?.cycle_ref ??
+    lastOverviewCycle?.cycle_ref ??
     null;
 
+  const matchedCycle = cycleRef
+    ? (cycles.find((cycle) => cycle.cycle_ref === cycleRef) ?? null)
+    : null;
+
   const cycleOrdinal =
-    activeCycleFromOverview?.ordinal ?? data.overview?.cycle_ordinal ?? null;
+    matchedCycle?.ordinal ??
+    (cycleRef && data.overview?.cycle_ref === cycleRef
+      ? (data.overview?.cycle_ordinal ?? null)
+      : null);
   const cycleLabel = cycleRef
     ? cycleOrdinal != null
       ? `第 ${cycleOrdinal} 轮`
@@ -389,8 +397,8 @@ export function extractScopeRefs(
     : null;
 
   const targetMap = new Map<string, CompanionTargetOption>();
-  if (activeCycleFromOverview?.targets?.length) {
-    for (const target of activeCycleFromOverview.targets) {
+  if (matchedCycle?.targets?.length) {
+    for (const target of matchedCycle.targets) {
       if (!target.target_ref) continue;
       targetMap.set(target.target_ref, {
         ref: target.target_ref,
@@ -399,17 +407,24 @@ export function extractScopeRefs(
       });
     }
   }
-  const bundleTargets: readonly BundleTargetProjection[] =
-    snapshot?.bundle_stage?.target_graph?.targets ?? [];
-  for (const target of bundleTargets) {
-    if (!target.target_ref || targetMap.has(target.target_ref)) continue;
-    targetMap.set(target.target_ref, {
-      ref: target.target_ref,
-      label: target.target_key || target.target_ref,
-      statusLabel: targetStatusShortLabel(
-        target.canonical_status ?? target.status,
-      ),
-    });
+  const bundleStageCycleRef =
+    snapshot?.bundle_stage?.eligibility?.cycle_ref ??
+    snapshot?.bundle_stage?.stage_run_request?.cycle_ref ??
+    foreground?.cycle_ref ??
+    null;
+  if (cycleRef && bundleStageCycleRef === cycleRef) {
+    const bundleTargets: readonly BundleTargetProjection[] =
+      snapshot?.bundle_stage?.target_graph?.targets ?? [];
+    for (const target of bundleTargets) {
+      if (!target.target_ref || targetMap.has(target.target_ref)) continue;
+      targetMap.set(target.target_ref, {
+        ref: target.target_ref,
+        label: target.target_key || target.target_ref,
+        statusLabel: targetStatusShortLabel(
+          target.canonical_status ?? target.status,
+        ),
+      });
+    }
   }
 
   return {

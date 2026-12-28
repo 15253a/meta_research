@@ -2301,7 +2301,9 @@ function ResearchControlAndTelemetryTab({
     currentTelemetryAuth.effective_decision !== "revoked";
 
   const [endpoint, setEndpoint] = React.useState(authorizedEndpoint);
-  const [telemetryBusy, setTelemetryBusy] = React.useState(false);
+  const [telemetryBusy, setTelemetryBusy] = React.useState<
+    "prepare" | "authorize" | null
+  >(null);
   const [telemetryError, setTelemetryError] = React.useState<string | null>(null);
   const [pendingTelemetryCmd, setPendingTelemetryCmd] =
     React.useState<HumanCommand | null>(null);
@@ -2329,13 +2331,65 @@ function ResearchControlAndTelemetryTab({
 
   const activeTelemetryCmd = pendingTelemetryCmd ?? projectedPendingTelemetry;
 
+  const frozenTelemetryEndpoint = React.useMemo(() => {
+    if (!activeTelemetryCmd) return "";
+    if (activeTelemetryCmd.draft.command_kind === "capability_authorization") {
+      const scope = activeTelemetryCmd.draft.payload.scope;
+      if (scope && typeof scope.endpoint === "string" && scope.endpoint.trim()) {
+        return scope.endpoint.trim();
+      }
+    }
+    for (const owner of activeTelemetryCmd.impact_preview?.owner_previews ?? []) {
+      const assertion = owner.target_assertion;
+      if (
+        assertion &&
+        typeof assertion.endpoint === "string" &&
+        assertion.endpoint.trim()
+      ) {
+        return assertion.endpoint.trim();
+      }
+      const assertionScope =
+        assertion && typeof assertion.scope === "object" && assertion.scope !== null
+          ? (assertion.scope as Record<string, unknown>)
+          : null;
+      if (
+        assertionScope &&
+        typeof assertionScope.endpoint === "string" &&
+        assertionScope.endpoint.trim()
+      ) {
+        return assertionScope.endpoint.trim();
+      }
+    }
+    return "";
+  }, [activeTelemetryCmd]);
+
+  const frozenTelemetryAction = React.useMemo<"enable" | "revoke" | null>(() => {
+    if (!activeTelemetryCmd) return null;
+    if (activeTelemetryCmd.draft.command_kind === "capability_authorization") {
+      if (activeTelemetryCmd.draft.payload.decision === "revoked") return "revoke";
+      if (activeTelemetryCmd.draft.payload.decision === "granted") return "enable";
+    }
+    for (const owner of activeTelemetryCmd.impact_preview?.owner_previews ?? []) {
+      const decision = owner.target_assertion?.decision;
+      if (decision === "revoked") return "revoke";
+      if (decision === "granted") return "enable";
+    }
+    return null;
+  }, [activeTelemetryCmd]);
+
+  const telemetryEndpointMismatch = Boolean(
+    activeTelemetryCmd &&
+      !telemetryActive &&
+      (!frozenTelemetryEndpoint || endpoint.trim() !== frozenTelemetryEndpoint),
+  );
+
   const handleStartTelemetryCommand = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetEndpoint = (
       telemetryActive ? authorizedEndpoint : endpoint
     ).trim();
-    if (!targetEndpoint || telemetryBusy) return;
-    setTelemetryBusy(true);
+    if (!targetEndpoint || telemetryBusy !== null) return;
+    setTelemetryBusy("prepare");
     setTelemetryError(null);
     try {
       const created = await createHumanCommand("runtime:telemetry", {
@@ -2359,13 +2413,19 @@ function ResearchControlAndTelemetryTab({
         caught instanceof Error ? caught.message : "建立遥测授权草案失败。",
       );
     } finally {
-      setTelemetryBusy(false);
+      setTelemetryBusy(null);
     }
   };
 
   const handleConfirmAuthorizeTelemetry = async () => {
-    if (!activeTelemetryCmd || telemetryBusy) return;
-    setTelemetryBusy(true);
+    if (
+      !activeTelemetryCmd ||
+      telemetryBusy !== null ||
+      telemetryEndpointMismatch
+    ) {
+      return;
+    }
+    setTelemetryBusy("authorize");
     setTelemetryError(null);
     try {
       let cmd = activeTelemetryCmd;
@@ -2388,7 +2448,7 @@ function ResearchControlAndTelemetryTab({
         caught instanceof Error ? caught.message : "签发遥测授权失败。",
       );
     } finally {
-      setTelemetryBusy(false);
+      setTelemetryBusy(null);
     }
   };
 
@@ -2547,7 +2607,7 @@ function ResearchControlAndTelemetryTab({
               aria-label="OpenTelemetry OTLP HTTP endpoint"
               type="url"
               required
-              disabled={telemetryActive || telemetryBusy}
+              disabled={telemetryActive || telemetryBusy !== null}
               placeholder="http://127.0.0.1:4318/v1/logs"
               value={telemetryActive ? authorizedEndpoint : endpoint}
               onChange={(e) => setEndpoint(e.target.value)}
@@ -2559,10 +2619,10 @@ function ResearchControlAndTelemetryTab({
             variant={telemetryActive ? "outline" : "primary"}
             size="sm"
             disabled={
-              telemetryBusy ||
+              telemetryBusy !== null ||
               !(telemetryActive ? authorizedEndpoint : endpoint).trim()
             }
-            loading={telemetryBusy && !activeTelemetryCmd}
+            loading={telemetryBusy === "prepare"}
             loadingText="正在生成影响预览…"
           >
             {telemetryActive ? "准备撤销遥测导出授权" : "准备开启遥测导出授权"}
@@ -2571,9 +2631,44 @@ function ResearchControlAndTelemetryTab({
 
         {activeTelemetryCmd ? (
           <div className="rounded-[11px] border border-mr-accent-border bg-mr-accent-soft/35 p-3 space-y-2">
-            <div className="font-semibold text-mr-ink">
-              待确认遥测授权草案（r{activeTelemetryCmd.draft_revision}）
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-mr-ink">
+                待确认遥测授权草案（r{activeTelemetryCmd.draft_revision}）
+              </div>
+              {frozenTelemetryAction ? (
+                <Badge
+                  tone={frozenTelemetryAction === "revoke" ? "caution" : "accent"}
+                >
+                  {frozenTelemetryAction === "revoke"
+                    ? "撤销导出授权"
+                    : "开启导出授权"}
+                </Badge>
+              ) : null}
             </div>
+            <div className="rounded-[8px] border border-mr-divider bg-white p-2.5 space-y-1">
+              <div>
+                <strong>签发动作：</strong>
+                {frozenTelemetryAction === "revoke"
+                  ? "撤销遥测导出授权（恢复仅本地留存）"
+                  : frozenTelemetryAction === "enable"
+                    ? "开启遥测导出授权"
+                    : "更新遥测导出授权"}
+              </div>
+              <div className="break-all">
+                <strong>草案绑定地址：</strong>
+                <span className="font-mono text-mr-ink">
+                  {frozenTelemetryEndpoint || "未指定"}
+                </span>
+              </div>
+            </div>
+            {telemetryEndpointMismatch ? (
+              <div
+                role="alert"
+                className="rounded-[8px] border border-mr-caution-border bg-mr-caution-bg/70 px-2.5 py-2 text-mr-caution-fg font-medium"
+              >
+                当前输入的 Endpoint 与草案绑定地址不一致；请先点击「准备开启遥测导出授权」为新地址生成预览，再确认签发。
+              </div>
+            ) : null}
             {activeTelemetryCmd.impact_preview?.owner_previews.map((owner) => (
               <div
                 key={owner.digest}
@@ -2593,7 +2688,8 @@ function ResearchControlAndTelemetryTab({
               <Button
                 variant="primary"
                 size="sm"
-                loading={telemetryBusy}
+                disabled={telemetryBusy !== null || telemetryEndpointMismatch}
+                loading={telemetryBusy === "authorize"}
                 loadingText="正在确认并签发授权…"
                 onClick={() => void handleConfirmAuthorizeTelemetry()}
               >
@@ -2602,7 +2698,7 @@ function ResearchControlAndTelemetryTab({
               <Button
                 variant="outline"
                 size="sm"
-                disabled={telemetryBusy}
+                disabled={telemetryBusy !== null}
                 onClick={() => setPendingTelemetryCmd(null)}
               >
                 暂不确认
