@@ -7,7 +7,7 @@ import type {
 import type {
   OverviewIdeaSkeleton,
   OverviewPlanSkeleton,
-} from "@/ResearchOverview";
+} from "@/researchOverviewApi";
 import type { AuthoritativeBlock } from "@/runtimeAlerts";
 import type { OverviewTargetMetricRow } from "@/targetResearchFacts";
 import type { TimelineSummaryNode } from "@/timelineSummaries";

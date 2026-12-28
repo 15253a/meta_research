@@ -181,3 +181,23 @@ test("mergeDeepFetchLedger merges monotonically and records observedAtMsBySequen
   assert.deepEqual(switched.items.map((e) => e.sequence), [10]);
   assert.deepEqual(switched.observedAtMsBySequence, {});
 });
+
+test("mergeDeepFetchLedger stays reference-stable when evicted or >60 events do not alter the visible window", () => {
+  const events65 = Array.from({ length: 65 }, (_, i) => ({
+    sequence: i + 1,
+    category: "analysis",
+    status: "completed",
+    label: `Event ${i + 1}`,
+  }));
+  const initial = {
+    streamKey: "req:att",
+    items: normalizeDeepFetchEvents(events65),
+    entering: [],
+  };
+  assert.equal(initial.items.length, MAX_DEEPFETCH_DISPLAY_EVENTS);
+  assert.equal(initial.items[0].sequence, 6);
+  // Re-merging full 65 events (including evicted 1..5) must return the exact same ledger object.
+  assert.equal(mergeDeepFetchLedger(initial, "req:att", events65), initial);
+  // Merging an older snapshot (1..3) outside the 6..65 window must also return previous unchanged.
+  assert.equal(mergeDeepFetchLedger(initial, "req:att", events65.slice(0, 3)), initial);
+});

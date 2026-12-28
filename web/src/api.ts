@@ -5,7 +5,7 @@ import type {
   ManualCreationReceiptState,
   ManualQuestionContent,
   ManualQuestionCreationView,
-} from "./ManualCreation";
+} from "./manualCreationTypes";
 
 import {
   resolveAuthoritativeBlockWithRefresh as resolveBlockCore,

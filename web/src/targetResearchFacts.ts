@@ -1,5 +1,5 @@
 import type { BundleTargetCommitProjection, BundleTargetProjection, HumanRequestItem } from "./api";
-import type { RuntimeStatus } from "./StatusHome";
+import type { RuntimeStatus } from "./runtimeStatusApi";
 import type { RootSessions } from "./rootSessionsApi";
 
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

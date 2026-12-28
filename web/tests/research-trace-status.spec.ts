@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import type { PublicSnapshot } from "../src/api.js";
 import type { RootOperation, RootSession, RootSessions } from "../src/rootSessionsApi.js";
-import type { RuntimeStatus } from "../src/StatusHome.js";
+import type { RuntimeStatus } from "../src/runtimeStatusApi.js";
 
 test.setTimeout(120_000);
 const sourceTime = Date.parse("2026-09-09T18:47:15+08:00") / 1_000;

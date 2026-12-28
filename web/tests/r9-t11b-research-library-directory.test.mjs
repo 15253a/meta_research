@@ -4,7 +4,6 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 
-const librarySource = readFileSync(new URL("../src/ResearchLibrary.tsx", import.meta.url), "utf8");
 const apiSource = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
 
 function loadApiHelpers(fetchImpl) {
@@ -28,23 +27,6 @@ function loadApiHelpers(fetchImpl) {
   vm.runInNewContext(transpiled, ctx);
   return ctx.exports.api;
 }
-
-test("Ticket #11b: ResearchLibrary consumes single-layer directory bodyMeta.items and drills down cleanly", () => {
-  assert.match(librarySource, /bodyMeta\?\.kind\s*===\s*"directory"/);
-  assert.match(librarySource, /Array\.isArray\(bodyMeta\.items\)/);
-  assert.match(librarySource, /value\.kind\s*===\s*"directory"\s*\?\s*`\$\{value\.path\}\/`\s*:\s*value\.path/);
-  assert.match(librarySource, /read\(value\.reader\s*\?\?\s*withReaderEntryPath\(selected\.reader,\s*value\.path\),\s*value\.path\)/);
-  // Paginated directory reads append subsequent items when next > 0.
-  assert.match(
-    librarySource,
-    /\(value\.kind\s*===\s*"directory"\s*\|\|\s*value\.kind\s*===\s*"selections"\)\s*&&\s*next\s*>\s*0/,
-  );
-  // No legacy flat entries, hashes, asset_binding, offset_unit, or materialize_limit_bytes.
-  assert.doesNotMatch(
-    librarySource,
-    /bodyMeta\.entries|asset_binding|offset_unit|materialize_limit_bytes|manifest_hash|selected_hash/,
-  );
-});
 
 test("Ticket #11b: fetchResearchContent handles clamped directory limit=25 pagination and subdirectory drill-down", async () => {
   const requests = [];

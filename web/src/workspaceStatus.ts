@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { readStatus, type RuntimeStatus } from "./StatusHome";
+import { readStatus, type RuntimeStatus } from "./runtimeStatusApi";
 import type { PublicSnapshot } from "./api";
-import type { RootConversationContext } from "./RootConversations";
+import type { RootConversationContext } from "./rootConversationTypes";
 
 // Conversation observations can load while the full accepted-result projection
 // is being verified. This state never supplies capabilities to Owner commands.

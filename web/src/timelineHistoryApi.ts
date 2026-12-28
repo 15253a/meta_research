@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchResearchLibrary, type ResearchLibraryItem } from "./api";
-import type { ResearchOverviewData } from "./ResearchOverview";
+import type { ResearchOverviewData } from "./researchOverviewApi";
 
 export type TimelineQuest = { quest_ref: string; goal: string };
 

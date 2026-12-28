@@ -39,7 +39,7 @@ import type {
 import {
   appendWritingAssetsPage,
   mergeWritingAssetsInventory,
-} from "@/WritingRequest";
+} from "@/writingAssetsPagination";
 import { writingMaterialLabel } from "@/writingMaterialLabel";
 import {
   Badge,

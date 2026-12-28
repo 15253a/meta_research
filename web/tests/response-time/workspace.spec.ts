@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { expect, test, type Browser, type Page, type TestInfo } from "@playwright/test";
 import type { PublicSnapshot } from "../../src/api.js";
-import type { RuntimeStatus } from "../../src/StatusHome.js";
+import type { RuntimeStatus } from "../../src/runtimeStatusApi.js";
 import type { RootSession, RootSessions } from "../../src/rootSessionsApi.js";
 import { DeterministicProduct } from "../support/deterministic-product.js";
 import { summarizeLatency } from "../support/response-time-metrics.js";

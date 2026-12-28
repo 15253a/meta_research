@@ -5,7 +5,7 @@ import type {
   OverviewIdeaSkeleton,
   OverviewPlanSkeleton,
   OverviewReasoningSkeleton,
-} from "@/ResearchOverview";
+} from "@/researchOverviewApi";
 import { Badge } from "@/design-system/ui/badge";
 import { cn } from "@/design-system/lib/cn";
 import { BundleDistributionBar } from "./target-outcome";

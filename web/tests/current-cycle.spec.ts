@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import type { RootOperation, RootSession, RootSessions } from "../src/rootSessionsApi.js";
-import type { ResearchOverviewData } from "../src/ResearchOverview.js";
+import type { ResearchOverviewData } from "../src/researchOverviewApi.js";
 
 type JsonRecord = Record<string, any>;
 const QUEST_REF = "quest-143";
