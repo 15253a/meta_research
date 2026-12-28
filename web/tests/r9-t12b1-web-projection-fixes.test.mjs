@@ -1,10 +1,28 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
   appendWritingAssetsPage,
   mergeWritingAssetsInventory,
 } from "../src/writingAssetsPagination.ts";
+
+function collectTsFiles(dir, rootDir) {
+  const results = {};
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      if (entry === "specimen") continue;
+      Object.assign(results, collectTsFiles(full, rootDir));
+    } else if ((entry.endsWith(".ts") || entry.endsWith(".tsx")) && !(dir === rootDir && entry === "api.ts")) {
+      const rel = relative(rootDir, full).replace(/\\/g, "/");
+      results[rel] = readFileSync(full, "utf8");
+    }
+  }
+  return results;
+}
 
 function scanFrontendCopyGates(files) {
   const findings = [];
@@ -181,20 +199,10 @@ test("Frontend general-research copy & protocol-jargon gate passes (with negativ
   });
   assert.equal(dirty.length, 9, `scanner must catch all 9 dirty patterns, caught: ${dirty.join(",")}`);
 
-  // Active frontend entry and protocol modules must pass clean.
-  const targetFiles = [
-    "runtimeAlerts.ts",
-    "runtimeStatusApi.ts",
-    "researchOverviewApi.ts",
-    "writingAssetsPagination.ts",
-    "main.tsx",
-  ];
-  const loaded = Object.fromEntries(
-    targetFiles.map((name) => [
-      name,
-      readFileSync(new URL(`../src/${name}`, import.meta.url), "utf8"),
-    ]),
-  );
+  // Scan ALL production frontend TS/TSX modules under web/src/ (excluding dev-only specimen).
+  const srcRoot = fileURLToPath(new URL("../src", import.meta.url));
+  const loaded = collectTsFiles(srcRoot, srcRoot);
+  assert.ok(Object.keys(loaded).length >= 50, `expected >= 50 production TS/TSX files scanned, got ${Object.keys(loaded).length}`);
   const violations = scanFrontendCopyGates(loaded);
   assert.deepEqual(violations, [], `Frontend copy/jargon/status violations found: ${violations.join(", ")}`);
 });

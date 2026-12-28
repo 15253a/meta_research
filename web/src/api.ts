@@ -6114,6 +6114,8 @@ export function researchContentDownloadUrl(questRef: string, reader: ResearchCon
 }
 export type ResearchLibraryItem = Record<string, unknown> & {
   ref?: string; label?: string; title?: string; name?: string; summary?: string; status?: string;
+  summary_source?: string;
+  source_count?: number; derived_count?: number; reference_count?: number;
   paper_id?: string; section?: string; counts?: Record<string, number>;
   request_ref?: string; response_count?: number;
   reader?: ResearchContentReader | null;
@@ -6122,6 +6124,13 @@ export type ResearchLibraryItem = Record<string, unknown> & {
 };
 export type ResearchLibraryPage = { items: ResearchLibraryItem[]; total?: number; offset?: number; limit?: number; next_offset: number | null; query_revision?: string; total_count?: number; section?: string; counts?: Record<string, number>; source_count?: number; sources?: ResearchLibraryItem[]; request_next_cursor?: string | null; guidance_next_offset?: number | null; guidance_query_revision?: string; creation_basis_reader?: ResearchContentReader | null; work_materials?: WorkMaterialReference[] };
 export type ResearchContentPage = {
+  kind?: string;
+  entry_path?: string | null;
+  items?: unknown[];
+  total?: number;
+  subtree_bytes?: number | null;
+  custody?: string | null;
+  access_path_omitted_reason?: string | null;
   text?: string | null; content?: unknown; next_offset: number | null; status?: string;
   complete?: boolean; media_type?: string; total_bytes?: number; access_path?: string | null; hint?: string;
   [key: string]: unknown;
