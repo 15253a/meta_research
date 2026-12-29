@@ -1,4 +1,4 @@
-"""Selected Writing inputs reuse exact bytes with one topology inspection."""
+"""Selected DeepFetch inputs reuse exact bytes with one topology inspection."""
 import hashlib
 import json
 import os
@@ -8,7 +8,7 @@ from time import perf_counter
 import pytest
 from sqlalchemy import event
 
-from meta_research.companion_writing import WritingRequest, writing_message
+from meta_research.accepted_materials import selected_material_path
 from meta_research.composition import build_production_runtime
 from meta_research.owners.common import OwnerConflict
 from meta_research.owners.research_memory import AssetIntakeRequest
@@ -29,17 +29,19 @@ def selected_directory(tmp_path):
             source_locator=str(source)), idempotency_key="selected-directory")
         assert accepted.status == "accepted", accepted.failure_code
         asset = accepted.asset
-        request = WritingRequest(requirements="Preserve the accepted evidence.", materials=[{
-            "version_ref": asset.version_ref, "content_hash": asset.content_hash, "role": "source"}])
 
         def prepare():
-            return writing_message(request, "Read the selected evidence.", memory,
-                workspace_root=tmp_path / "workspace", input_key="same-writing-request")
+            return selected_material_path(
+                memory,
+                asset,
+                tmp_path / "workspace",
+                "same-deepfetch-request",
+                directory="provided-materials",
+                error_prefix="deepfetch_input",
+            )
 
-        message = prepare()
-        task, _ = json.JSONDecoder().raw_decode(message.split("写作任务（普通助手会话）：\n", 1)[1])
-        destination = Path(task["materials"][0]["path"])
-        yield runtime, prepare, destination, message
+        destination = prepare()
+        yield runtime, prepare, destination, destination
     finally:
         runtime.close()
 
@@ -112,7 +114,7 @@ def test_selected_directory_retry_rejects_changed_paths_and_recovers_without_ove
     extra = destination / "unselected"
     outside = tmp_path / "outside.txt"
     outside.write_bytes(original)
-    code = "writing_input_changed"
+    code = "deepfetch_input_changed"
 
     if change == "same_size_and_mtime":
         selected.write_bytes(b"!" + original[1:])
@@ -135,7 +137,7 @@ def test_selected_directory_retry_rejects_changed_paths_and_recovers_without_ove
         destination.rename(saved)
         if change == "destination_symlink":
             destination.symlink_to(saved, target_is_directory=True)
-            code = "writing_input_path_invalid"
+            code = "deepfetch_input_path_invalid"
         else:
             destination.write_bytes(b"a file replaced the directory")
 
@@ -174,6 +176,6 @@ def test_failed_topology_read_is_not_remembered_as_a_success(selected_directory,
 
     with monkeypatch.context() as scoped:
         scoped.setattr(Path, "rglob", unavailable)
-        with pytest.raises(OwnerConflict, match="^writing_input_changed$"):
+        with pytest.raises(OwnerConflict, match="^deepfetch_input_changed$"):
             prepare()
     assert prepare() == message

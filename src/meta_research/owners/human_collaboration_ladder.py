@@ -647,6 +647,9 @@ class SQLiteHumanCollaborationLadder:
                     side_row,
                     include_active_side=False,
                 )
+        writing_snapshot_summary = self._build_writing_snapshot_summary(
+            connection, session_row
+        )
         return {
             "session_ref": session_ref,
             "scope_ref": str(session_row.scope_ref),
@@ -665,12 +668,393 @@ class SQLiteHumanCollaborationLadder:
             "can_start_new_session": not is_busy,
             "switch_block_reason": "companion_session_busy" if is_busy else None,
             "writing_config": _decode_writing_config(session_row.writing_config_json),
+            "writing_snapshot": writing_snapshot_summary,
             "has_auth_error": has_auth_error,
             "last_error_code": last_error_code,
             "active_side_session": active_side_summary,
             "created_at": float(session_row.created_at),
             "updated_at": float(session_row.updated_at),
         }
+
+    def _load_writing_snapshot_manifest(
+        self, connection, snapshot_ref: str | None
+    ) -> dict[str, object] | None:
+        if not isinstance(snapshot_ref, str) or not snapshot_ref:
+            return None
+        row = connection.execute(
+            text(
+                "SELECT manifest_json FROM hc_writing_snapshots "
+                "WHERE snapshot_ref = :snapshot_ref LIMIT 1"
+            ),
+            {"snapshot_ref": snapshot_ref},
+        ).first()
+        if row is None or not row.manifest_json:
+            return None
+        try:
+            parsed = json.loads(row.manifest_json)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _build_writing_snapshot_summary(
+        self, connection, session_row
+    ) -> dict[str, object] | None:
+        from meta_research.companion_writing import summarize_writing_snapshot
+
+        active_ref = getattr(session_row, "writing_snapshot_ref", None)
+        delivered_ref = getattr(session_row, "writing_snapshot_delivered_ref", None)
+        if session_row.session_kind == "side" and session_row.parent_session_ref:
+            parent_row = connection.execute(
+                text(
+                    "SELECT writing_snapshot_ref FROM hc_companion_sessions "
+                    "WHERE session_ref = :parent_ref LIMIT 1"
+                ),
+                {"parent_ref": session_row.parent_session_ref},
+            ).first()
+            active_ref = None if parent_row is None else parent_row.writing_snapshot_ref
+        manifest = self._load_writing_snapshot_manifest(connection, active_ref)
+        if manifest is None:
+            return None
+        has_pending = bool(
+            isinstance(active_ref, str)
+            and active_ref
+            and delivered_ref != active_ref
+        )
+        return summarize_writing_snapshot(manifest, has_pending_refresh=has_pending)
+
+    def _insert_writing_snapshot_row(
+        self, connection, session_ref: str, prepared_snapshot, now: float
+    ) -> None:
+        connection.execute(
+            text(
+                "INSERT INTO hc_writing_snapshots ("
+                "snapshot_ref, quest_ref, session_ref, observed_at, goal_revision_ref, "
+                "availability, manifest_json, protected_asset_refs_json, protected_paths_json, created_at"
+                ") VALUES ("
+                ":snapshot_ref, :quest_ref, :session_ref, :observed_at, :goal_revision_ref, "
+                ":availability, :manifest_json, :protected_asset_refs_json, :protected_paths_json, :created_at"
+                ")"
+            ),
+            {
+                "snapshot_ref": prepared_snapshot.snapshot_ref,
+                "quest_ref": prepared_snapshot.quest_ref,
+                "session_ref": session_ref,
+                "observed_at": prepared_snapshot.observed_at,
+                "goal_revision_ref": prepared_snapshot.goal_revision_ref,
+                "availability": prepared_snapshot.availability,
+                "manifest_json": canonical_json(prepared_snapshot.manifest),
+                "protected_asset_refs_json": canonical_json(list(prepared_snapshot.protected_asset_refs)),
+                "protected_paths_json": canonical_json(list(prepared_snapshot.protected_paths)),
+                "created_at": now,
+            },
+        )
+
+    def _prune_unreferenced_writing_snapshots(self, connection) -> None:
+        connection.execute(
+            text(
+                "DELETE FROM hc_writing_snapshots "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM hc_companion_sessions s "
+                "  WHERE s.writing_snapshot_ref = hc_writing_snapshots.snapshot_ref "
+                "     OR s.writing_snapshot_delivered_ref = hc_writing_snapshots.snapshot_ref"
+                ")"
+            )
+        )
+
+    def is_asset_locked_in_writing_snapshot(
+        self,
+        *,
+        session_ref: str,
+        quest_ref: str,
+        version_ref: str,
+    ) -> bool:
+        if not session_ref or not quest_ref or not version_ref:
+            return False
+        with self._database.read() as connection:
+            sess = connection.execute(
+                text(
+                    "SELECT session_ref, session_kind, status, parent_session_ref, writing_snapshot_ref "
+                    "FROM hc_companion_sessions WHERE session_ref = :session_ref LIMIT 1"
+                ),
+                {"session_ref": session_ref},
+            ).first()
+            if sess is None or sess.status != "open":
+                return False
+            snap_ref = sess.writing_snapshot_ref
+            if sess.session_kind == "side":
+                if not sess.parent_session_ref:
+                    return False
+                parent = connection.execute(
+                    text(
+                        "SELECT status, writing_snapshot_ref FROM hc_companion_sessions "
+                        "WHERE session_ref = :parent_ref LIMIT 1"
+                    ),
+                    {"parent_ref": sess.parent_session_ref},
+                ).first()
+                if parent is None or parent.status != "open":
+                    return False
+                snap_ref = parent.writing_snapshot_ref
+            if not snap_ref:
+                return False
+            matched = connection.execute(
+                text(
+                    "SELECT 1 FROM hc_writing_snapshots snap "
+                    "WHERE snap.snapshot_ref = :snap_ref AND snap.quest_ref = :quest_ref "
+                    "AND EXISTS ("
+                    "  SELECT 1 FROM json_each(snap.protected_asset_refs_json) j "
+                    "  WHERE j.value = :version_ref"
+                    ") LIMIT 1"
+                ),
+                {
+                    "snap_ref": snap_ref,
+                    "quest_ref": quest_ref,
+                    "version_ref": version_ref,
+                },
+            ).first()
+            return matched is not None
+
+    def refresh_writing_session_snapshot(
+        self,
+        scope_ref: str,
+        session_ref: str,
+        idempotency_key: str,
+        *,
+        prepare_refresh,
+    ) -> dict[str, object]:
+        """Atomically recapture a single writing session's T0 snapshot without disturbing sibling sessions."""
+        from meta_research.companion_writing import (
+            diff_writing_snapshots,
+            summarize_writing_snapshot,
+        )
+
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        if not scope_ref.startswith("quest:"):
+            raise OwnerConflict("writing_quest_required")
+        quest_ref = scope_ref.removeprefix("quest:")
+        session_ref = _text(session_ref, "companion_session_invalid", 64)
+        _idempotency_key(idempotency_key)
+        command_hash = canonical_hash(
+            {
+                "command": "refresh_writing_session_snapshot",
+                "scope_ref": scope_ref,
+                "session_ref": session_ref,
+            }
+        )
+
+        with self._database.read() as connection:
+            replay_snap_ref = _collaboration_command(
+                connection,
+                idempotency_key,
+                "companion_writing_snapshot_refresh",
+                command_hash,
+            )
+            if replay_snap_ref is not None:
+                sess_row = connection.execute(
+                    text(
+                        "SELECT * FROM hc_companion_sessions "
+                        "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                    ),
+                    {"session_ref": session_ref, "scope_ref": scope_ref},
+                ).first()
+                if sess_row is None:
+                    raise OwnerConflict("companion_session_not_found")
+                summary = self._build_session_summary(connection, sess_row)
+                replayed_manifest = self._load_writing_snapshot_manifest(connection, replay_snap_ref)
+                snap_summary = (
+                    summarize_writing_snapshot(
+                        replayed_manifest,
+                        has_pending_refresh=(sess_row.writing_snapshot_delivered_ref != replay_snap_ref),
+                    )
+                    if replayed_manifest is not None
+                    else (summary.get("writing_snapshot") or {"snapshot_ref": replay_snap_ref})
+                )
+                return {
+                    "session": summary,
+                    "snapshot": snap_summary,
+                    "previous_snapshot_ref": None,
+                    "delta": None,
+                    "refreshed": True,
+                    "replayed": True,
+                }
+            sess_row = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions "
+                    "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                ),
+                {"session_ref": session_ref, "scope_ref": scope_ref},
+            ).first()
+            if sess_row is None:
+                raise OwnerConflict("companion_session_not_found")
+            if sess_row.session_kind != "writing":
+                raise OwnerConflict("writing_snapshot_requires_writing_session")
+            if sess_row.status != "open":
+                raise OwnerConflict("companion_session_closed")
+            if not sess_row.writing_snapshot_ref:
+                raise OwnerConflict("writing_snapshot_not_initialized")
+            pending = int(
+                connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM hc_companion_turns "
+                        "WHERE session_ref = :session_ref "
+                        "AND assistant_status IN ('queued', 'processing')"
+                    ),
+                    {"session_ref": session_ref},
+                ).scalar_one()
+            )
+            if pending:
+                raise OwnerConflict("companion_session_busy")
+            expected_snapshot_ref = str(sess_row.writing_snapshot_ref)
+            prev_manifest_preview = self._load_writing_snapshot_manifest(
+                connection, expected_snapshot_ref
+            )
+            existing_cfg = _decode_writing_config(sess_row.writing_config_json) or {}
+
+        existing_materials = (
+            list(existing_cfg.get("materials"))
+            if isinstance(existing_cfg.get("materials"), list)
+            else []
+        )
+        question_ref = (
+            str(prev_manifest_preview["question_ref"])
+            if isinstance(prev_manifest_preview, dict)
+            and isinstance(prev_manifest_preview.get("question_ref"), str)
+            and prev_manifest_preview["question_ref"]
+            else None
+        )
+        prepared_snapshot = prepare_refresh(quest_ref, existing_materials, question_ref)
+
+        with self._database.fenced_write() as connection:
+            replay_snap_ref = _collaboration_command(
+                connection,
+                idempotency_key,
+                "companion_writing_snapshot_refresh",
+                command_hash,
+            )
+            if replay_snap_ref is not None:
+                sess_row = connection.execute(
+                    text(
+                        "SELECT * FROM hc_companion_sessions "
+                        "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                    ),
+                    {"session_ref": session_ref, "scope_ref": scope_ref},
+                ).one()
+                summary = self._build_session_summary(connection, sess_row)
+                replayed_manifest = self._load_writing_snapshot_manifest(connection, replay_snap_ref)
+                snap_summary = (
+                    summarize_writing_snapshot(
+                        replayed_manifest,
+                        has_pending_refresh=(sess_row.writing_snapshot_delivered_ref != replay_snap_ref),
+                    )
+                    if replayed_manifest is not None
+                    else (summary.get("writing_snapshot") or {"snapshot_ref": replay_snap_ref})
+                )
+                return {
+                    "session": summary,
+                    "snapshot": snap_summary,
+                    "previous_snapshot_ref": None,
+                    "delta": None,
+                    "refreshed": True,
+                    "replayed": True,
+                }
+            sess_row = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions "
+                    "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                ),
+                {"session_ref": session_ref, "scope_ref": scope_ref},
+            ).first()
+            if sess_row is None:
+                raise OwnerConflict("companion_session_not_found")
+            if sess_row.session_kind != "writing":
+                raise OwnerConflict("writing_snapshot_requires_writing_session")
+            if sess_row.status != "open":
+                raise OwnerConflict("companion_session_closed")
+            if not sess_row.writing_snapshot_ref:
+                raise OwnerConflict("writing_snapshot_not_initialized")
+            pending = int(
+                connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM hc_companion_turns "
+                        "WHERE session_ref = :session_ref "
+                        "AND assistant_status IN ('queued', 'processing')"
+                    ),
+                    {"session_ref": session_ref},
+                ).scalar_one()
+            )
+            if pending:
+                raise OwnerConflict("companion_session_busy")
+            prev_ref = str(sess_row.writing_snapshot_ref)
+            if prev_ref != expected_snapshot_ref:
+                raise OwnerConflict("writing_snapshot_stale")
+            prev_manifest = self._load_writing_snapshot_manifest(connection, prev_ref)
+            delta = diff_writing_snapshots(
+                prev_manifest,
+                prepared_snapshot.manifest,
+                removed_locked_materials=prepared_snapshot.removed_locked_materials,
+            )
+            now = time.time()
+            self._insert_writing_snapshot_row(connection, session_ref, prepared_snapshot, now)
+            updated_cfg = dict(_decode_writing_config(sess_row.writing_config_json) or {})
+            updated_cfg["basis_observed_at"] = prepared_snapshot.observed_at
+            updated_cfg["snapshot_ref"] = prepared_snapshot.snapshot_ref
+            if prepared_snapshot.removed_locked_materials:
+                updated_cfg["materials"] = [
+                    {"version_ref": m["version_ref"], "role": m["role"]}
+                    for m in (prepared_snapshot.manifest.get("locked_materials") or ())
+                    if isinstance(m, dict) and m.get("version_ref")
+                ]
+            connection.execute(
+                text(
+                    "UPDATE hc_companion_sessions "
+                    "SET writing_snapshot_ref = :snap_ref, "
+                    "writing_config_json = :cfg, updated_at = :now "
+                    "WHERE session_ref = :session_ref"
+                ),
+                {
+                    "snap_ref": prepared_snapshot.snapshot_ref,
+                    "cfg": canonical_json(updated_cfg),
+                    "now": now,
+                    "session_ref": session_ref,
+                },
+            )
+            _record_collaboration_command(
+                connection,
+                idempotency_key,
+                "companion_writing_snapshot_refresh",
+                command_hash,
+                prepared_snapshot.snapshot_ref,
+            )
+            connection.execute(
+                text(
+                    "UPDATE human_collaboration_state SET revision = revision + 1 "
+                    "WHERE singleton = 'owner'"
+                )
+            )
+            self._feed.record(
+                connection,
+                "human_collaboration.companion_writing_snapshot_refreshed",
+                {
+                    "scope_ref": scope_ref,
+                    "session_ref": session_ref,
+                    "snapshot_ref": prepared_snapshot.snapshot_ref,
+                    "previous_snapshot_ref": prev_ref,
+                    "observed_at": prepared_snapshot.observed_at,
+                },
+            )
+            self._prune_unreferenced_writing_snapshots(connection)
+            updated_row = connection.execute(
+                text("SELECT * FROM hc_companion_sessions WHERE session_ref = :session_ref"),
+                {"session_ref": session_ref},
+            ).one()
+            summary = self._build_session_summary(connection, updated_row)
+            return {
+                "session": summary,
+                "snapshot": summary["writing_snapshot"],
+                "previous_snapshot_ref": prev_ref,
+                "delta": delta,
+                "refreshed": True,
+                "replayed": False,
+            }
 
     def create_companion_session(
         self,
@@ -815,29 +1199,52 @@ class SQLiteHumanCollaborationLadder:
                     connection.execute(
                         text(
                             "UPDATE hc_companion_sessions "
-                            "SET status = 'closed', native_session_ref = NULL, updated_at = :now "
+                            "SET status = 'closed', native_session_ref = NULL, "
+                            "writing_snapshot_ref = NULL, writing_snapshot_delivered_ref = NULL, "
+                            "updated_at = :now "
                             "WHERE session_ref = :side_ref"
                         ),
                         {"side_ref": active_side.session_ref, "now": now},
                     )
                 next_primary = 0
                 next_native = None
-            connection.execute(
-                text(
-                    "UPDATE hc_companion_sessions "
-                    "SET title = :title, status = :status, is_primary = :is_primary, "
-                    "native_session_ref = :native_session_ref, updated_at = :now "
-                    "WHERE session_ref = :session_ref"
-                ),
-                {
-                    "title": next_title,
-                    "status": next_status,
-                    "is_primary": next_primary,
-                    "native_session_ref": next_native,
-                    "now": now,
-                    "session_ref": session_ref,
-                },
-            )
+            if next_status == "closed":
+                connection.execute(
+                    text(
+                        "UPDATE hc_companion_sessions "
+                        "SET title = :title, status = :status, is_primary = :is_primary, "
+                        "native_session_ref = :native_session_ref, "
+                        "writing_snapshot_ref = NULL, writing_snapshot_delivered_ref = NULL, "
+                        "updated_at = :now "
+                        "WHERE session_ref = :session_ref"
+                    ),
+                    {
+                        "title": next_title,
+                        "status": next_status,
+                        "is_primary": next_primary,
+                        "native_session_ref": next_native,
+                        "now": now,
+                        "session_ref": session_ref,
+                    },
+                )
+                self._prune_unreferenced_writing_snapshots(connection)
+            else:
+                connection.execute(
+                    text(
+                        "UPDATE hc_companion_sessions "
+                        "SET title = :title, status = :status, is_primary = :is_primary, "
+                        "native_session_ref = :native_session_ref, updated_at = :now "
+                        "WHERE session_ref = :session_ref"
+                    ),
+                    {
+                        "title": next_title,
+                        "status": next_status,
+                        "is_primary": next_primary,
+                        "native_session_ref": next_native,
+                        "now": now,
+                        "session_ref": session_ref,
+                    },
+                )
             connection.execute(
                 text(
                     "UPDATE human_collaboration_state SET revision = revision + 1 "
@@ -1232,11 +1639,14 @@ class SQLiteHumanCollaborationLadder:
             connection.execute(
                 text(
                     "UPDATE hc_companion_sessions "
-                    "SET status = 'closed', native_session_ref = NULL, updated_at = :now "
+                    "SET status = 'closed', native_session_ref = NULL, "
+                    "writing_snapshot_ref = NULL, writing_snapshot_delivered_ref = NULL, "
+                    "updated_at = :now "
                     "WHERE session_ref = :side_ref"
                 ),
                 {"side_ref": side_ref, "now": now},
             )
+            self._prune_unreferenced_writing_snapshots(connection)
             connection.execute(
                 text(
                     "UPDATE human_collaboration_state SET revision = revision + 1, "
@@ -1341,6 +1751,49 @@ class SQLiteHumanCollaborationLadder:
                             doc_type, side_ref
                         ),
                     }
+                cloned_snapshot_ref: str | None = None
+                if getattr(parent, "writing_snapshot_ref", None):
+                    parent_snap_row = connection.execute(
+                        text(
+                            "SELECT * FROM hc_writing_snapshots "
+                            "WHERE snapshot_ref = :snap_ref LIMIT 1"
+                        ),
+                        {"snap_ref": parent.writing_snapshot_ref},
+                    ).first()
+                    if parent_snap_row is not None:
+                        cloned_snapshot_ref = new_ref("wsnap")
+                        try:
+                            cloned_manifest = json.loads(parent_snap_row.manifest_json)
+                        except (TypeError, ValueError):
+                            cloned_manifest = {}
+                        if isinstance(cloned_manifest, dict):
+                            cloned_manifest["snapshot_ref"] = cloned_snapshot_ref
+                        connection.execute(
+                            text(
+                                "INSERT INTO hc_writing_snapshots ("
+                                "snapshot_ref, quest_ref, session_ref, observed_at, goal_revision_ref, "
+                                "availability, manifest_json, protected_asset_refs_json, protected_paths_json, created_at"
+                                ") VALUES ("
+                                ":snapshot_ref, :quest_ref, :session_ref, :observed_at, :goal_revision_ref, "
+                                ":availability, :manifest_json, :protected_asset_refs_json, :protected_paths_json, :created_at"
+                                ")"
+                            ),
+                            {
+                                "snapshot_ref": cloned_snapshot_ref,
+                                "quest_ref": parent_snap_row.quest_ref,
+                                "session_ref": side_ref,
+                                "observed_at": parent_snap_row.observed_at,
+                                "goal_revision_ref": parent_snap_row.goal_revision_ref,
+                                "availability": parent_snap_row.availability,
+                                "manifest_json": canonical_json(cloned_manifest),
+                                "protected_asset_refs_json": parent_snap_row.protected_asset_refs_json,
+                                "protected_paths_json": parent_snap_row.protected_paths_json,
+                                "created_at": now,
+                            },
+                        )
+                        if inherited_config is not None:
+                            inherited_config["snapshot_ref"] = cloned_snapshot_ref
+                            inherited_config["basis_observed_at"] = str(parent_snap_row.observed_at)
                 promoted_title = clean_title or f"{parent.title or '写作'} · 独立分支"
                 connection.execute(
                     text(
@@ -1360,6 +1813,8 @@ class SQLiteHumanCollaborationLadder:
                         "SET session_kind = 'writing', parent_session_ref = NULL, "
                         "forked_from_session_ref = :parent_ref, title = :title, "
                         "writing_config_json = :writing_config_json, "
+                        "writing_snapshot_ref = :writing_snapshot_ref, "
+                        "writing_snapshot_delivered_ref = :writing_snapshot_ref, "
                         "native_session_generation = :generation, "
                         "native_session_ref = NULL, updated_at = :now "
                         "WHERE session_ref = :side_ref AND status = 'open'"
@@ -1372,11 +1827,13 @@ class SQLiteHumanCollaborationLadder:
                             if inherited_config is None
                             else canonical_json(inherited_config)
                         ),
+                        "writing_snapshot_ref": cloned_snapshot_ref,
                         "generation": next_generation,
                         "now": now,
                         "side_ref": side_ref,
                     },
                 )
+                self._prune_unreferenced_writing_snapshots(connection)
                 _record_collaboration_command(
                     connection,
                     idempotency_key,
@@ -1512,10 +1969,12 @@ class SQLiteHumanCollaborationLadder:
                     text(
                         "UPDATE hc_companion_sessions SET native_session_ref=NULL, "
                         "native_session_generation=:generation, writing_config_json=NULL, "
+                        "writing_snapshot_ref=NULL, writing_snapshot_delivered_ref=NULL, "
                         "updated_at=:now WHERE session_ref=:session_ref"
                     ),
                     {"session_ref": target_ref, "generation": generation, "now": now},
                 )
+                self._prune_unreferenced_writing_snapshots(connection)
             else:
                 connection.execute(
                     text(
@@ -1648,6 +2107,7 @@ class SQLiteHumanCollaborationLadder:
         display_message = message if writing_request is not None else None
         planned_writing_session_ref: str | None = None
         prepared_writing_config: dict[str, object] | None = None
+        prepared_writing_snapshot = None
         if writing_request is not None:
             _reject_secret_content(writing_request)
             if prepare_writing is None:
@@ -1660,7 +2120,10 @@ class SQLiteHumanCollaborationLadder:
             except TypeError:
                 prepared = prepare_writing()  # type: ignore[call-arg]
             if isinstance(prepared, tuple):
-                message, prepared_writing_config = prepared
+                if len(prepared) == 3:
+                    message, prepared_writing_config, prepared_writing_snapshot = prepared
+                else:
+                    message, prepared_writing_config = prepared
             else:
                 message = prepared
             _text(message, "companion_message_required", 256 * 1024)
@@ -1755,6 +2218,24 @@ class SQLiteHumanCollaborationLadder:
                     target_session_ref, created_session = (
                         self._ensure_companion_session_row(connection, scope_ref)
                     )
+                if prepared_writing_snapshot is not None:
+                    self._insert_writing_snapshot_row(
+                        connection, target_session_ref, prepared_writing_snapshot, now
+                    )
+                    connection.execute(
+                        text(
+                            "UPDATE hc_companion_sessions "
+                            "SET writing_snapshot_ref = :snap_ref, "
+                            "writing_snapshot_delivered_ref = :snap_ref, updated_at = :now "
+                            "WHERE session_ref = :session_ref"
+                        ),
+                        {
+                            "snap_ref": prepared_writing_snapshot.snapshot_ref,
+                            "now": now,
+                            "session_ref": target_session_ref,
+                        },
+                    )
+                    self._prune_unreferenced_writing_snapshots(connection)
                 native = connection.execute(
                     text(
                         "SELECT native_session_generation, native_session_ref, session_kind "
@@ -1850,13 +2331,16 @@ class SQLiteHumanCollaborationLadder:
         with self._database.read() as connection:
             parent = connection.execute(
                 text(
-                    "SELECT session_ref, title, native_session_ref, writing_config_json "
+                    "SELECT session_ref, title, native_session_ref, writing_config_json, writing_snapshot_ref "
                     "FROM hc_companion_sessions WHERE session_ref = :parent_ref"
                 ),
                 {"parent_ref": parent_session_ref},
             ).first()
             if parent is None:
                 return {"mode": "summary_context", "parent_session_ref": parent_session_ref}
+            parent_snapshot_manifest = self._load_writing_snapshot_manifest(
+                connection, getattr(parent, "writing_snapshot_ref", None)
+            )
             recent_rows = connection.execute(
                 text(
                     "SELECT ordinal, message, display_message, assistant_status, assistant_content "
@@ -1890,6 +2374,8 @@ class SQLiteHumanCollaborationLadder:
             "recent_turns": recent_turns,
             "read_only": True,
         }
+        if parent_snapshot_manifest is not None:
+            seed_context["writing_snapshot"] = parent_snapshot_manifest
         init_result = self._side_thread_initializer.initialize(
             parent_session_ref=parent_session_ref,
             parent_native_session_ref=parent.native_session_ref,
@@ -2205,6 +2691,57 @@ class SQLiteHumanCollaborationLadder:
                     and side_init_payload["native_session_ref"]
                 ):
                     native_ref = cast(str, side_init_payload["native_session_ref"])
+            turn_delivered_snapshot_ref: str | None = None
+            writing_snapshot_update: dict[str, object] | None = None
+            active_snapshot_manifest_for_replacement: dict[str, object] | None = None
+            if str(getattr(row, "session_kind", "assistant")) in {"writing", "side"}:
+                from meta_research.companion_writing import diff_writing_snapshots
+
+                with self._database.read() as connection:
+                    self_snap_row = connection.execute(
+                        text(
+                            "SELECT writing_snapshot_ref, writing_snapshot_delivered_ref "
+                            "FROM hc_companion_sessions WHERE session_ref = :session_ref LIMIT 1"
+                        ),
+                        {"session_ref": row.session_ref},
+                    ).first()
+                    delivered_snap_ref = (
+                        None if self_snap_row is None else self_snap_row.writing_snapshot_delivered_ref
+                    )
+                    if is_side and getattr(row, "parent_session_ref", None):
+                        owner_snap_row = connection.execute(
+                            text(
+                                "SELECT writing_snapshot_ref FROM hc_companion_sessions "
+                                "WHERE session_ref = :parent_ref LIMIT 1"
+                            ),
+                            {"parent_ref": row.parent_session_ref},
+                        ).first()
+                        active_snap_ref = (
+                            None if owner_snap_row is None else owner_snap_row.writing_snapshot_ref
+                        )
+                    else:
+                        active_snap_ref = (
+                            None if self_snap_row is None else self_snap_row.writing_snapshot_ref
+                        )
+                    if isinstance(active_snap_ref, str) and active_snap_ref:
+                        turn_delivered_snapshot_ref = active_snap_ref
+                        if delivered_snap_ref != active_snap_ref:
+                            active_manifest = self._load_writing_snapshot_manifest(
+                                connection, active_snap_ref
+                            )
+                            delivered_manifest = self._load_writing_snapshot_manifest(
+                                connection, delivered_snap_ref
+                            )
+                            if active_manifest is not None:
+                                if not is_initial_turn:
+                                    writing_snapshot_update = diff_writing_snapshots(
+                                        delivered_manifest, active_manifest
+                                    )
+                                elif not is_side and delivered_manifest is not None:
+                                    active_snapshot_manifest_for_replacement = active_manifest
+                                    writing_snapshot_update = diff_writing_snapshots(
+                                        delivered_manifest, active_manifest
+                                    )
             draft: dict[str, object] = {
                 "interaction_kind": "conversation",
                 "scope_ref": row.scope_ref,
@@ -2213,6 +2750,10 @@ class SQLiteHumanCollaborationLadder:
                 "native_session_generation": int(row.native_session_generation),
                 "selected_guidance": _turn_guidance_options(row) or {"strength": 3, "work_materials": None},
             }
+            if writing_snapshot_update is not None:
+                draft["writing_snapshot_update"] = writing_snapshot_update
+            if active_snapshot_manifest_for_replacement is not None:
+                draft["writing_snapshot"] = active_snapshot_manifest_for_replacement
             if (
                 not is_side
                 and is_initial_turn
@@ -2490,6 +3031,19 @@ class SQLiteHumanCollaborationLadder:
                 )
                 if not updated.rowcount:
                     return False
+                if turn_delivered_snapshot_ref is not None:
+                    connection.execute(
+                        text(
+                            "UPDATE hc_companion_sessions "
+                            "SET writing_snapshot_delivered_ref = :snap_ref "
+                            "WHERE session_ref = :session_ref"
+                        ),
+                        {
+                            "snap_ref": turn_delivered_snapshot_ref,
+                            "session_ref": row.session_ref,
+                        },
+                    )
+                    self._prune_unreferenced_writing_snapshots(connection)
                 self._finish_companion_turn(
                     connection,
                     row.interaction_ref,

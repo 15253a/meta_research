@@ -197,55 +197,60 @@ def test_selected_binary_materials_are_readable_exact_versions_and_replay_preser
             "writing_request": {"requirements": "Keep the negative result.", "materials": [
                 {"version_ref": asset.version_ref, "content_hash": asset.content_hash, "role": role}
                 for asset, role in zip(originals, ("draft", "presentation_template", "source"))]}}
-        newer = []
-        export = memory.export_asset
 
-        def export_while_current_changes(version_ref, destination):
-            if not newer:
-                doc.add_paragraph("A concurrent version that was not selected.")
-                doc.save(draft_path)
-                newer.append(accept(draft_path, "concurrent-draft", asset_ref=originals[0].asset_ref,
-                    change={"kind": "supplement", "predecessor_version_ref": originals[0].version_ref,
-                        "expected_revision": 1, "explanation": "Adds a new, unselected revision."}))
-            return export(version_ref, destination)
+        # Writing launch must NOT pre-copy assets to writing-inputs/ via export_asset.
+        def forbid_export(*_args, **_kwargs):
+            raise AssertionError("Writing launch must not pre-copy materials via export_asset")
 
-        monkeypatch.setattr(memory, "export_asset", export_while_current_changes)
+        monkeypatch.setattr(memory, "export_asset", forbid_export)
         key = "selected-binary-writing"
         selected_headers = {**headers, "Idempotency-Key": key}
         response = client.post("/api/v1/companion/messages", json=body, headers=selected_headers)
         assert response.status_code == 202, response.text
+
+        # Concurrent newer asset revision does not drift the locked T0 snapshot versions.
+        doc.add_paragraph("A concurrent version that was not selected.")
+        doc.save(draft_path)
+        newer = accept(draft_path, "concurrent-draft", asset_ref=originals[0].asset_ref,
+            change={"kind": "supplement", "predecessor_version_ref": originals[0].version_ref,
+                "expected_revision": 1, "explanation": "Adds a new, unselected revision."})
+        assert memory.query_current_asset(originals[0].asset_ref).version_ref == newer.version_ref
+
         assert human.process_drafting_once()
         request = provider.intent_requests[-1]
         task, _ = json.JSONDecoder().raw_decode(request.message.split("写作任务（普通助手会话）：\n", 1)[1])
         session = human.query_companion(scope)
         workspace = runtime.root_workspaces.bind_companion_session(scope, session["session_ref"]).directory
-        assert memory.query_current_asset(originals[0].asset_ref).version_ref == newer[0].version_ref
-        paths = [Path(item["path"]) for item in task["materials"]]
-        for item, asset, path, expected in zip(task["materials"], originals, paths, original_bytes):
-            assert path.is_relative_to(workspace)
-            assert path.read_bytes() == expected
+        assert not (workspace / "writing-inputs").exists()
+        for item, asset, expected in zip(task["materials"], originals, original_bytes):
+            assert "path" not in item
             assert item["version_ref"] == asset.version_ref
             assert "content_hash" not in item
             assert "manifest_hash" not in item
             assert "source_receipt" not in item
-        assert [p.text for p in Document(paths[0]).paragraphs] == ["Selected draft with the negative result."]
-        assert Presentation(paths[1]).slides[0].shapes.title.text == "Selected slide template"
-        assert paths[2].read_text() == "condition,value\ncontrol,2\n"
+            assert item["reader"] == {
+                "operation_id": "research_memory.content.read",
+                "arguments": {"source_ref": asset.version_ref, "version_ref": asset.version_ref},
+            }
+            page = memory.read_asset_content_page(asset.version_ref)
+            if page.get("access_path"):
+                assert Path(page["access_path"]).read_bytes() == expected
+            else:
+                assert page["text"].encode("utf-8") == expected
+        docx_view = Path(memory.read_asset_content_page(originals[0].version_ref)["access_path"])
+        pptx_view = Path(memory.read_asset_content_page(originals[1].version_ref)["access_path"])
+        assert [p.text for p in Document(docx_view).paragraphs] == ["Selected draft with the negative result."]
+        assert Presentation(pptx_view).slides[0].shapes.title.text == "Selected slide template"
 
-        # Preparation may retry after export but before queue persistence.
+        # Preparation replay is deterministic without copying, and HTTP replay returns the original turn.
         writing_session_ref = response.json()["session_ref"]
         retry = writing_message(WritingRequest.model_validate(body["writing_request"]), body["message"],
             memory, workspace_root=workspace, input_key=key, session_ref=writing_session_ref)
         retry_task, _ = json.JSONDecoder().raw_decode(retry.split("写作任务（普通助手会话）：\n", 1)[1])
-        assert [item["path"] for item in retry_task["materials"]] == [str(path) for path in paths]
-        paths[0].write_bytes(b"An edited copy must never be overwritten.")
-        with pytest.raises(OwnerConflict, match="writing_input_changed"):
-            writing_message(WritingRequest.model_validate(body["writing_request"]), body["message"],
-                memory, workspace_root=workspace, input_key=key, session_ref=writing_session_ref)
+        assert [item["version_ref"] for item in retry_task["materials"]] == [asset.version_ref for asset in originals]
         replay = client.post("/api/v1/companion/messages", json=body, headers=selected_headers)
         assert replay.status_code == 202, replay.text
         assert replay.json()["interaction_ref"] == response.json()["interaction_ref"]
-        assert paths[0].read_bytes() == b"An edited copy must never be overwritten."
         assert human.query_companion(scope)["native_session_generation"] == session["native_session_generation"]
     finally:
         client.close()
