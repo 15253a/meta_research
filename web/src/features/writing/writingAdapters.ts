@@ -1,13 +1,32 @@
 import {
   ProductError,
+  clearWritingSideSession,
+  createCompanionSession,
+  fetchCompanionSessionMessages,
+  fetchCompanionSessions,
+  fetchWritingSideSession,
+  forkWritingSideSession,
   sendCompanionMessage,
+  sendWritingSideMessage,
   startNewCompanionSession,
+  updateCompanionSession,
   type CompanionFile,
   type CompanionMessage,
+  type CompanionSessionMessagesResponse,
+  type CompanionSessionSummary,
   type CompanionSessionSwitch,
+  type CompanionSideClearResponse,
+  type CompanionSideSessionResponse,
   type CompanionWritingMaterial,
   type CompanionWritingRequest,
 } from "@/api";
+export {
+  appendBackfillToMainInput,
+  mergeSessionMessagesMap,
+  parseWritingSlashCommand,
+  resolveDefaultSelectedSessionRef,
+  type WritingSlashCommand,
+} from "@/companionMultiSessionState";
 
 /* ── Shared Constants (strictly aligned with companion_writing.py) ───── */
 
@@ -138,40 +157,76 @@ export interface WritingSessionCapabilityAdapter {
   readonly supportsHistoricalReadOnlyReplay: boolean;
   readonly discloseBoundaryLabel: string;
   readonly discloseBoundaryDetail: string;
-  startNewSession(scopeRef: string): Promise<CompanionSessionSwitch>;
+  startNewSession(scopeRef: string, sessionRef?: string | null): Promise<CompanionSessionSwitch>;
+  createWritingSession?: (params: {
+    scopeRef: string;
+    title?: string | null;
+  }) => Promise<CompanionSessionSummary>;
+  renameSession?: (params: {
+    scopeRef: string;
+    sessionRef: string;
+    title: string;
+  }) => Promise<CompanionSessionSummary>;
+  archiveSession?: (params: {
+    scopeRef: string;
+    sessionRef: string;
+  }) => Promise<CompanionSessionSummary>;
+  fetchSessions?: (
+    scopeRef: string,
+    signal?: AbortSignal,
+  ) => Promise<CompanionSessionSummary[]>;
+  fetchSessionMessages?: (params: {
+    scopeRef: string;
+    sessionRef: string;
+    limit?: number;
+    beforeOrdinal?: number | null;
+    signal?: AbortSignal;
+  }) => Promise<CompanionSessionMessagesResponse>;
   sendWritingLaunch(params: {
     scopeRef: string;
+    sessionRef?: string | null;
     requirements: string;
     writingRequest: CompanionWritingRequest;
   }): Promise<Record<string, unknown>>;
   sendFollowUpTurn(params: {
     scopeRef: string;
+    sessionRef?: string | null;
     message: string;
   }): Promise<Record<string, unknown>>;
 }
 
 /**
- * Future seam for ephemeral `/side` read-only side conversation (backlog ticket 1b).
- * Under Route A this stays explicitly unsupported so the UI never fakes side replies.
+ * Seam for ephemeral `/side` read-only side conversation (#12c-1).
  */
 export interface WritingSideChannelSeam {
   readonly supported: boolean;
   readonly backlogTicketRef: string;
   readonly unavailableReason: string;
+  fetchSideSession?: (params: {
+    scopeRef: string;
+    parentSessionRef: string;
+    limit?: number;
+    signal?: AbortSignal;
+  }) => Promise<CompanionSideSessionResponse>;
   sendSidePrompt?: (params: {
     scopeRef: string;
     parentSessionRef: string;
     prompt: string;
-  }) => Promise<{ reply: string }>;
+  }) => Promise<Record<string, unknown>>;
+  clearSideThread?: (params: {
+    scopeRef: string;
+    parentSessionRef: string;
+  }) => Promise<CompanionSideClearResponse>;
   promoteToSession?: (params: {
     scopeRef: string;
-    sideSessionRef: string;
-  }) => Promise<{ session_ref: string }>;
+    parentSessionRef: string;
+    title?: string | null;
+  }) => Promise<CompanionSessionSummary>;
 }
 
 /**
- * Future seam for lightweight T0 snapshot manifest + manual refresh (backlog ticket 2).
- * Under Route A selected materials are materialized into `writing-inputs/` on launch.
+ * Future seam for lightweight T0 snapshot manifest + manual refresh (#12c-2).
+ * In #12c-1 selected materials remain materialized into `writing-inputs/` on launch.
  */
 export interface WritingSnapshotSeam {
   readonly mode: "writing_inputs_materialization" | "t0_lightweight_manifest";
@@ -183,6 +238,41 @@ export interface WritingSnapshotSeam {
     sessionRef: string;
   }) => Promise<{ snapshot_ref: string; observed_at: string }>;
 }
+
+export const MULTI_SESSION_WRITING_ADAPTER: WritingSessionCapabilityAdapter = {
+  mode: "multi_session_parallel",
+  supportsConcurrentSessions: true,
+  supportsExplicitSessionRef: true,
+  supportsHistoricalReadOnlyReplay: true,
+  discloseBoundaryLabel: "多会话并行模式",
+  discloseBoundaryDetail:
+    "同一项目下可同时并行运行多个独立写作会话、右侧研究助手会话与 /side 临时只读旁支；跨会话互不阻塞，单会话内严格按序执行并各自隔离底层原生会话与外部写作模型绑定。",
+  startNewSession(scopeRef: string, sessionRef?: string | null) {
+    return startNewCompanionSession(scopeRef, sessionRef);
+  },
+  createWritingSession({ scopeRef, title }) {
+    return createCompanionSession(scopeRef, "writing", title);
+  },
+  renameSession({ scopeRef, sessionRef, title }) {
+    return updateCompanionSession(sessionRef, scopeRef, { title });
+  },
+  archiveSession({ scopeRef, sessionRef }) {
+    return updateCompanionSession(sessionRef, scopeRef, { status: "closed" });
+  },
+  async fetchSessions(scopeRef: string, signal?: AbortSignal) {
+    const res = await fetchCompanionSessions(scopeRef, "writing", false, signal);
+    return res.sessions;
+  },
+  fetchSessionMessages({ scopeRef, sessionRef, limit = 100, beforeOrdinal, signal }) {
+    return fetchCompanionSessionMessages(sessionRef, scopeRef, limit, beforeOrdinal, signal);
+  },
+  sendWritingLaunch({ scopeRef, sessionRef, requirements, writingRequest }) {
+    return sendCompanionMessage(requirements, scopeRef, null, writingRequest, sessionRef ?? null);
+  },
+  sendFollowUpTurn({ scopeRef, sessionRef, message }) {
+    return sendCompanionMessage(message, scopeRef, null, undefined, sessionRef ?? null);
+  },
+};
 
 export const SINGLE_SESSION_ROUTE_A_ADAPTER: WritingSessionCapabilityAdapter = {
   mode: "single_active_session",
@@ -203,6 +293,24 @@ export const SINGLE_SESSION_ROUTE_A_ADAPTER: WritingSessionCapabilityAdapter = {
   },
 };
 
+export const REAL_SIDE_CHANNEL_SEAM: WritingSideChannelSeam = {
+  supported: true,
+  backlogTicketRef: "#12c-1",
+  unavailableReason: "",
+  fetchSideSession({ scopeRef, parentSessionRef, limit = 100, signal }) {
+    return fetchWritingSideSession(parentSessionRef, scopeRef, limit, undefined, signal);
+  },
+  sendSidePrompt({ scopeRef, parentSessionRef, prompt }) {
+    return sendWritingSideMessage(parentSessionRef, scopeRef, prompt);
+  },
+  clearSideThread({ scopeRef, parentSessionRef }) {
+    return clearWritingSideSession(parentSessionRef, scopeRef);
+  },
+  promoteToSession({ scopeRef, parentSessionRef, title }) {
+    return forkWritingSideSession(parentSessionRef, scopeRef, title);
+  },
+};
+
 export const ROUTE_A_SIDE_CHANNEL_SEAM: WritingSideChannelSeam = {
   supported: false,
   backlogTicketRef: "backlog-writing-sessions-and-light-snapshot#1b",
@@ -213,9 +321,9 @@ export const ROUTE_A_SIDE_CHANNEL_SEAM: WritingSideChannelSeam = {
 export const ROUTE_A_SNAPSHOT_SEAM: WritingSnapshotSeam = {
   mode: "writing_inputs_materialization",
   supportsManualRefresh: false,
-  backlogTicketRef: "backlog-writing-sessions-and-light-snapshot#2",
+  backlogTicketRef: "#12c-2",
   discloseBoundaryNote:
-    "当前发起写作时，手选资产版本将挂载至工作空间只读目录 writing-inputs/，并以开始写作时刻作为研究基准；T0 轻快照清单与单会话手动刷新接缝将在后续后端工单接入。",
+    "当前发起写作时，手选资产版本按会话隔离挂载至工作空间只读目录 writing-inputs/，并以开始写作时刻作为研究基准；T0 轻快照清单与单会话手动刷新将在后续工单（#12c-2）接入。",
 };
 
 /* ── Safe Scoped sessionStorage Helpers (Strictly ZERO Plaintext Keys) ─ */

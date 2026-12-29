@@ -689,6 +689,8 @@ class HumanCollaborationInterface(Protocol):
 
     def reconcile_once(self) -> bool: ...
 
+    def process_companion_once(self) -> bool: ...
+
     def process_drafting_once(self) -> bool: ...
 
     def query_next_deepfetch_request(
@@ -1876,6 +1878,7 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             runtime_protection=runtime_protection,
             agent_runtime=agent_runtime,
             rg_overview_builder=self._build_companion_rg_overview,
+            deliverables_lister=self._list_companion_deliverables,
         )
         self._snapshot = SQLiteOwnerSnapshot(database, _SNAPSHOT)
         self._preview_refresh_lock = threading.Lock()
@@ -2445,18 +2448,165 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 query_revision=revision,
             )
 
+    def _list_companion_deliverables(
+        self, scope_ref: str, session_ref: str
+    ) -> list[str]:
+        if getattr(self, "_root_workspaces", None) is None:
+            return []
+        try:
+            page = self._root_workspaces.list_companion_files(
+                scope_ref, session_ref, offset=0, limit=50
+            )
+        except Exception:
+            return []
+        paths = [
+            str(item["path"])
+            for item in page.get("files", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("path"), str)
+            and not str(item["path"]).startswith(("writing-inputs/", "companion-history/", "inbox/"))
+        ]
+        return paths[:30]
+
+    def create_companion_session(
+        self,
+        scope_ref: str,
+        idempotency_key: str,
+        *,
+        session_kind: str = "assistant",
+        title: str | None = None,
+    ) -> dict[str, object]:
+        session = self._collaboration_ladder.create_companion_session(
+            scope_ref,
+            idempotency_key,
+            session_kind=session_kind,
+            title=title,
+        )
+        if self._root_workspaces is not None:
+            location = self._root_workspaces.bind_companion_session(
+                scope_ref, str(session["session_ref"])
+            ).location
+            session.update(
+                workspace_ref=location.workspace_ref,
+                workspace_path=str(location.directory),
+            )
+        return session
+
+    def update_companion_session(
+        self,
+        scope_ref: str,
+        session_ref: str,
+        *,
+        title: str | None = None,
+        update_title: bool = False,
+        status: str | None = None,
+    ) -> dict[str, object]:
+        return self._collaboration_ladder.update_companion_session(
+            scope_ref,
+            session_ref,
+            title=title,
+            update_title=update_title,
+            status=status,
+        )
+
+    def list_companion_sessions(
+        self,
+        scope_ref: str,
+        *,
+        kind: str = "all",
+        include_closed: bool = False,
+    ) -> list[dict[str, object]]:
+        return self._collaboration_ladder.list_companion_sessions(
+            scope_ref, kind=kind, include_closed=include_closed
+        )
+
+    def query_companion_session(self, session_ref: str) -> dict[str, object] | None:
+        return self._collaboration_ladder.query_companion_session(session_ref)
+
+    def query_companion_session_messages(
+        self,
+        scope_ref: str,
+        session_ref: str,
+        *,
+        limit: int = 100,
+        before_ordinal: int | None = None,
+    ) -> dict[str, object]:
+        return self._collaboration_ladder.query_companion_session_messages(
+            scope_ref,
+            session_ref,
+            limit=limit,
+            before_ordinal=before_ordinal,
+        )
+
+    def query_side_session(
+        self,
+        scope_ref: str,
+        parent_session_ref: str,
+        *,
+        limit: int = 100,
+        before_ordinal: int | None = None,
+    ) -> dict[str, object]:
+        return self._collaboration_ladder.query_side_session(
+            scope_ref,
+            parent_session_ref,
+            limit=limit,
+            before_ordinal=before_ordinal,
+        )
+
+    def send_side_message(
+        self,
+        scope_ref: str,
+        parent_session_ref: str,
+        message: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        return self._collaboration_ladder.send_side_message(
+            scope_ref,
+            parent_session_ref,
+            message,
+            idempotency_key,
+        )
+
+    def clear_side_session(
+        self, scope_ref: str, parent_session_ref: str
+    ) -> dict[str, object]:
+        return self._collaboration_ladder.clear_side_session(
+            scope_ref, parent_session_ref
+        )
+
+    def fork_side_session(
+        self,
+        scope_ref: str,
+        parent_session_ref: str,
+        idempotency_key: str,
+        *,
+        title: str | None = None,
+    ) -> dict[str, object]:
+        return self._collaboration_ladder.fork_side_session(
+            scope_ref,
+            parent_session_ref,
+            idempotency_key,
+            title=title,
+        )
+
     def send_companion_message(
         self,
         scope_ref: str,
         message: str,
         idempotency_key: str,
         *,
+        session_ref: str | None = None,
         view_context: dict[str, object] | None = None,
         guidance_options: dict[str, object] | None = None,
         writing_request: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        def prepare_writing():
-            from meta_research.companion_writing import WritingRequest, writing_message
+        def prepare_writing(target_session_ref: str) -> tuple[str, dict[str, object]]:
+            from meta_research.companion_writing import (
+                WritingRequest,
+                default_writing_output_directory,
+                sanitize_writing_config,
+                writing_message,
+            )
             from meta_research.research_overview import ResearchOverviewReader
             if not scope_ref.startswith("quest:"):
                 raise OwnerConflict("writing_quest_required")
@@ -2468,12 +2618,35 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
             if self._root_workspaces is None:
                 raise OwnerConflict("writing_workspace_unavailable")
             self._collaboration_ladder.ensure_companion_session(scope_ref)
-            session = self._collaboration_ladder.query_companion(scope_ref)
-            workspace = self._root_workspaces.bind_companion_session(scope_ref, session["session_ref"])
-            return writing_message(task, message, self._research_memory, science=science,
-                workspace_root=workspace.directory, input_key=idempotency_key)
+            primary = self._collaboration_ladder.query_companion(scope_ref)
+            workspace = self._root_workspaces.bind_companion_session(scope_ref, str(primary["session_ref"]))
+            default_out = default_writing_output_directory(task.document_type, target_session_ref)
+            resolved_out = task.output_directory or default_out
+            rendered = writing_message(
+                task,
+                message,
+                self._research_memory,
+                science=science,
+                workspace_root=workspace.directory,
+                input_key=idempotency_key,
+                session_ref=target_session_ref,
+                default_output_directory=default_out,
+            )
+            basis_observed_at = (
+                science.get("basis_observed_at")
+                if isinstance(science, dict) and isinstance(science.get("basis_observed_at"), (int, float))
+                else None
+            )
+            config = sanitize_writing_config(
+                task,
+                output_directory=resolved_out,
+                basis_observed_at=float(basis_observed_at) if basis_observed_at is not None else None,
+            )
+            return rendered, config
         return self._collaboration_ladder.send_companion_message(
-            scope_ref, message, idempotency_key, view_context=view_context,
+            scope_ref, message, idempotency_key,
+            session_ref=session_ref,
+            view_context=view_context,
             guidance_options=guidance_options, writing_request=writing_request,
             prepare_writing=prepare_writing if writing_request is not None else None,
         )
@@ -2481,19 +2654,39 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
     def query_companion_writing_model(self, interaction_ref: str) -> dict[str, object] | None:
         return self._collaboration_ladder.query_companion_writing_model(interaction_ref)
 
-    def has_companion_writing_credential_binding(self, scope_ref: str, api_key_ref: str, endpoint: str, model: str) -> bool:
-        return self._collaboration_ladder.has_companion_writing_credential_binding(scope_ref, api_key_ref, endpoint, model)
+    def has_companion_writing_credential_binding(
+        self,
+        scope_ref: str,
+        api_key_ref: str,
+        endpoint: str,
+        model: str,
+        *,
+        session_ref: str | None = None,
+    ) -> bool:
+        return self._collaboration_ladder.has_companion_writing_credential_binding(
+            scope_ref, api_key_ref, endpoint, model, session_ref=session_ref
+        )
 
-    def query_companion(self, scope_ref: str) -> dict[str, object]:
-        session = self._collaboration_ladder.query_companion(scope_ref)
+    def query_companion(
+        self, scope_ref: str, *, session_ref: str | None = None
+    ) -> dict[str, object]:
+        session = self._collaboration_ladder.query_companion(scope_ref, session_ref=session_ref)
         if self._root_workspaces is not None and session["session_ref"] is not None:
             location = self._root_workspaces.bind_companion_session(scope_ref, session["session_ref"]).location
             session.update(workspace_ref=location.workspace_ref, workspace_path=str(location.directory))
         return session
 
-    def start_new_companion_session(self, scope_ref: str, idempotency_key: str) -> dict[str, object]:
-        switched = self._collaboration_ladder.start_new_companion_session(scope_ref, idempotency_key)
-        self._export_companion_histories(scope_ref)
+    def start_new_companion_session(
+        self,
+        scope_ref: str,
+        idempotency_key: str,
+        *,
+        session_ref: str | None = None,
+    ) -> dict[str, object]:
+        switched = self._collaboration_ladder.start_new_companion_session(
+            scope_ref, idempotency_key, session_ref=session_ref
+        )
+        self._export_companion_histories(scope_ref, session_ref=str(switched["session_ref"]))
         return switched
 
     def query_companion_work_context(self, session_ref: str) -> dict[str, object] | None:
@@ -2696,12 +2889,18 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         history = self._export_companion_histories(scope_ref)
         return context if not history else {**context, "prior_conversations": history}
 
-    def _export_companion_histories(self, scope_ref: str) -> list[dict[str, object]]:
+    def _export_companion_histories(
+        self, scope_ref: str, *, session_ref: str | None = None
+    ) -> list[dict[str, object]]:
         # The database switch is authoritative. A lost export is reconstructed
         # on /new retry or the next context load, without another switch.
         if getattr(self, "_root_workspaces", None) is None:
             return []
-        session = self._collaboration_ladder.query_companion(scope_ref)
+        session = self._collaboration_ladder.query_companion(
+            scope_ref, session_ref=session_ref
+        )
+        if session["session_ref"] is None:
+            return []
         history = []
         for native in session["native_sessions"]:
             generation = native["generation"]
@@ -7021,6 +7220,10 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                     },
                 )
         return self.query_quest_creation(initialization_id)
+
+    def process_companion_once(self) -> bool:
+        """Claim and execute one ready Companion/Writing/side turn (concurrency-safe)."""
+        return self._collaboration_ladder.process_drafting_once()
 
     def process_drafting_once(self) -> bool:
         with self._drafting_schedule_lock:

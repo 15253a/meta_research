@@ -2,25 +2,51 @@ import * as React from "react";
 import {
   ArrowDown,
   BellDot,
+  Check,
+  ChevronDown,
   FolderOpen,
   History,
   PanelRightClose,
+  Pencil,
   Plus,
   Sparkles,
   X,
 } from "lucide-react";
 import {
   ProductError,
+  createCompanionSession,
+  fetchCompanionSessionMessages,
+  fetchCompanionSessions,
   startNewCompanionSession,
+  updateCompanionSession,
+  type CompanionMessage,
+  type CompanionSessionSummary,
   type CompanionSessionSwitch,
   type HumanCapabilityAuthorization,
   type HumanRequestItem,
 } from "@/api";
 import type { CompanionWorkspaceProps } from "@/app/types";
+import {
+  mergeSessionMessagesMap,
+  resolveDefaultSelectedSessionRef,
+} from "@/companionMultiSessionState";
 import { useSmoothFollowScroll } from "@/useSmoothFollowScroll";
-import { Badge, Button, ProgressBar } from "@/design-system/ui";
+import {
+  Badge,
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  Input,
+  ProgressBar,
+} from "@/design-system/ui";
+import { cn } from "@/design-system/lib/cn";
 import { HUMAN_REQUEST_KIND_META, MetaTrace } from "@/design-system/mr";
 import {
+  adaptMultiSessionSeam,
   adaptSingleActiveSessionSeam,
   buildQuestionViewContext,
   extractScopeRefs,
@@ -112,6 +138,22 @@ export function CompanionPane({
   } | null>(null);
   const switchingRef = React.useRef(false);
 
+  // Real multi-session assistant list + per-session isolated message cache
+  const [assistantSessions, setAssistantSessions] = React.useState<
+    CompanionSessionSummary[]
+  >([]);
+  const [selectedSessionRef, setSelectedSessionRef] = React.useState<string | null>(
+    null,
+  );
+  const [messagesBySession, setMessagesBySession] = React.useState<
+    Record<string, CompanionMessage[]>
+  >({});
+  const fetchSeqBySessionRef = React.useRef<Record<string, number>>({});
+  const messagesAbortRef = React.useRef<AbortController | null>(null);
+  const [renaming, setRenaming] = React.useState(false);
+  const [renameDraft, setRenameDraft] = React.useState("");
+  const [savingRename, setSavingRename] = React.useState(false);
+
   const [optimisticMessages, setOptimisticMessages] = React.useState<
     OptimisticCompanionMessage[]
   >([]);
@@ -120,44 +162,198 @@ export function CompanionPane({
   const [operationHistoryOpen, setOperationHistoryOpen] = React.useState(false);
   const scrollContainerRef = React.useRef<HTMLDivElement | null>(null);
 
+  // Hydrate assistant session list from snapshot projection when present
+  const projectedAssistantSessions = React.useMemo(
+    () =>
+      (companion?.sessions ?? []).filter(
+        (item) => item.session_kind === "assistant" && item.status === "open",
+      ),
+    [companion?.sessions],
+  );
+
+  const effectiveSessions = React.useMemo(() => {
+    if (assistantSessions.length > 0) return assistantSessions;
+    return projectedAssistantSessions;
+  }, [assistantSessions, projectedAssistantSessions]);
+
+  const activeSessionRef = React.useMemo(() => {
+    if (effectiveSessions.length > 0) {
+      return resolveDefaultSelectedSessionRef(effectiveSessions, selectedSessionRef);
+    }
+    return selectedSessionRef ?? companion?.session_ref ?? null;
+  }, [effectiveSessions, selectedSessionRef, companion?.session_ref]);
+
+  const activeSessionSummary = React.useMemo(
+    () =>
+      effectiveSessions.find((item) => item.session_ref === activeSessionRef) ??
+      null,
+    [effectiveSessions, activeSessionRef],
+  );
+
+  const loadAssistantSessions = React.useCallback(
+    async (targetScope: string, signal?: AbortSignal) => {
+      try {
+        const res = await fetchCompanionSessions(targetScope, "assistant", false, signal);
+        if (signal?.aborted) return;
+        if (Array.isArray(res?.sessions)) {
+          setAssistantSessions(res.sessions);
+        }
+      } catch {
+        // Fallback smoothly to snapshot.human_collaboration.companion.sessions on older mocks/errors
+      }
+    },
+    [],
+  );
+
+  const loadSessionMessages = React.useCallback(
+    async (targetScope: string, targetSessionRef: string) => {
+      messagesAbortRef.current?.abort();
+      const controller = new AbortController();
+      messagesAbortRef.current = controller;
+      const nextSeq = (fetchSeqBySessionRef.current[targetSessionRef] ?? 0) + 1;
+      fetchSeqBySessionRef.current[targetSessionRef] = nextSeq;
+      try {
+        const res = await fetchCompanionSessionMessages(
+          targetSessionRef,
+          targetScope,
+          100,
+          undefined,
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        if (Array.isArray(res?.messages)) {
+          setMessagesBySession((prev) =>
+            mergeSessionMessagesMap(
+              prev,
+              targetSessionRef,
+              res.messages,
+              nextSeq,
+              fetchSeqBySessionRef.current,
+            ),
+          );
+        }
+        if (res?.session && typeof res.session.session_ref === "string") {
+          setAssistantSessions((prev) => {
+            if (prev.length === 0) return prev;
+            const idx = prev.findIndex((item) => item.session_ref === res.session.session_ref);
+            if (idx === -1) return prev;
+            const next = [...prev];
+            next[idx] = res.session;
+            return next;
+          });
+        }
+      } catch {
+        // Keep existing cached / projected messages intact on transient fetch failure
+      }
+    },
+    [],
+  );
+
+  React.useEffect(() => {
+    if (!ready || !scopeRef) {
+      setAssistantSessions([]);
+      setSelectedSessionRef(null);
+      return;
+    }
+    const controller = new AbortController();
+    void loadAssistantSessions(scopeRef, controller.signal);
+    return () => controller.abort();
+  }, [ready, scopeRef, data.refreshRevision, loadAssistantSessions]);
+
+  React.useEffect(() => {
+    if (!ready || !scopeRef || !activeSessionRef) return;
+    void loadSessionMessages(scopeRef, activeSessionRef);
+    return () => {
+      messagesAbortRef.current?.abort();
+    };
+  }, [ready, scopeRef, activeSessionRef, data.refreshRevision, loadSessionMessages]);
+
+  const handleSelectSession = React.useCallback(
+    async (sessionRef: string) => {
+      setSelectedSessionRef(sessionRef);
+      setRenaming(false);
+      setSwitchError(null);
+      if (scopeRef) {
+        await loadSessionMessages(scopeRef, sessionRef);
+      }
+    },
+    [scopeRef, loadSessionMessages],
+  );
+
   const optimisticGeneration =
     switchedSession &&
     scopeRef &&
-    switchedSession.scope_ref === scopeRef
+    switchedSession.scope_ref === scopeRef &&
+    switchedSession.session_ref === activeSessionRef
       ? switchedSession.native_session_generation
       : null;
 
   const sessionSeam = React.useMemo(
-    () => adaptSingleActiveSessionSeam(companion, optimisticGeneration),
-    [companion, optimisticGeneration],
+    () =>
+      effectiveSessions.length > 0
+        ? adaptMultiSessionSeam(
+            companion,
+            effectiveSessions,
+            activeSessionRef,
+            handleSelectSession,
+          )
+        : adaptSingleActiveSessionSeam(companion, optimisticGeneration),
+    [
+      companion,
+      effectiveSessions,
+      activeSessionRef,
+      handleSelectSession,
+      optimisticGeneration,
+    ],
   );
 
-  const sessionBusy = !sessionSeam.canStartNewSession && canSend;
+  const currentSessionBusy = Boolean(
+    activeSessionSummary
+      ? activeSessionSummary.is_busy
+      : !sessionSeam.canStartNewSession && canSend,
+  );
+  const otherBusyCount = React.useMemo(
+    () =>
+      effectiveSessions.filter(
+        (item) => item.session_ref !== activeSessionRef && item.is_busy,
+      ).length,
+    [effectiveSessions, activeSessionRef],
+  );
 
   const handleRefresh = React.useCallback(() => {
     void data.reloadSnapshot();
-  }, [data.reloadSnapshot]);
-
-  const handleStartNewSession = React.useCallback(async () => {
-    if (!scopeRef || switchingRef.current) return;
-    if (!sessionSeam.canStartNewSession) {
-      throw new ProductError("companion_session_busy");
+    if (scopeRef) {
+      void loadAssistantSessions(scopeRef);
+      if (activeSessionRef) {
+        void loadSessionMessages(scopeRef, activeSessionRef);
+      }
     }
+  }, [data.reloadSnapshot, scopeRef, activeSessionRef, loadAssistantSessions, loadSessionMessages]);
+
+  // Create a brand-new independent parallel assistant session (never blocked by busy siblings!)
+  const handleCreateAssistantSession = React.useCallback(async () => {
+    if (!scopeRef || switchingRef.current) return;
     switchingRef.current = true;
     setSwitchingSession(true);
     setSwitchError(null);
+    setRenaming(false);
     try {
-      const switched = await startNewCompanionSession(scopeRef);
-      setSwitchedSession(switched);
+      const created = await createCompanionSession(scopeRef, "assistant");
+      setAssistantSessions((prev) => [
+        created,
+        ...prev.filter((item) => item.session_ref !== created.session_ref),
+      ]);
+      setSelectedSessionRef(created.session_ref);
+      setMessagesBySession((prev) => ({ ...prev, [created.session_ref]: [] }));
       onToast?.(
-        `已开启新对话（会话 ${switched.native_session_generation}），工作空间与历史记录保持保留。`,
+        `已新建独立研究助手会话「${created.title || "研究助手"}」，与其他会话并行互不阻塞。`,
         "committed",
       );
-      handleRefresh();
+      void data.reloadSnapshot();
     } catch (caught) {
       const humanized = humanizeCompanionError(
         caught,
-        "开启新对话未能完成，当前对话与工作空间未受影响。",
+        "新建研究助手会话未能完成，已有会话与工作空间未受影响。",
       );
       setSwitchError(humanized);
       throw caught;
@@ -165,46 +361,124 @@ export function CompanionPane({
       switchingRef.current = false;
       setSwitchingSession(false);
     }
-  }, [scopeRef, sessionSeam.canStartNewSession, onToast, handleRefresh]);
+  }, [scopeRef, onToast, data.reloadSnapshot]);
+
+  // `/new` slash command rotates native generation on the currently selected session only
+  const handleRotateCurrentSession = React.useCallback(async () => {
+    if (!scopeRef || switchingRef.current) return;
+    if (currentSessionBusy) {
+      throw new ProductError("companion_session_busy");
+    }
+    switchingRef.current = true;
+    setSwitchingSession(true);
+    setSwitchError(null);
+    try {
+      const switched = await startNewCompanionSession(scopeRef, activeSessionRef);
+      setSwitchedSession(switched);
+      onToast?.(
+        `当前会话已切入新上下文（代次 ${switched.native_session_generation}），工作空间与历史记录保持保留。`,
+        "committed",
+      );
+      handleRefresh();
+    } catch (caught) {
+      const humanized = humanizeCompanionError(
+        caught,
+        "切换会话上下文未能完成，当前对话与工作空间未受影响。",
+      );
+      setSwitchError(humanized);
+      throw caught;
+    } finally {
+      switchingRef.current = false;
+      setSwitchingSession(false);
+    }
+  }, [scopeRef, activeSessionRef, currentSessionBusy, onToast, handleRefresh]);
+
+  const handleSaveRename = React.useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (!scopeRef || !activeSessionRef || savingRename) return;
+      const trimmed = renameDraft.trim();
+      if (!trimmed) return;
+      setSavingRename(true);
+      setSwitchError(null);
+      try {
+        const updated = await updateCompanionSession(activeSessionRef, scopeRef, {
+          title: trimmed,
+        });
+        setAssistantSessions((prev) =>
+          prev.map((item) =>
+            item.session_ref === updated.session_ref ? updated : item,
+          ),
+        );
+        setRenaming(false);
+        onToast?.(`已重命名会话为「${updated.title ?? trimmed}」。`, "committed");
+        void data.reloadSnapshot();
+      } catch (caught) {
+        setSwitchError(humanizeCompanionError(caught, "重命名未能保存，请稍后重试。"));
+      } finally {
+        setSavingRename(false);
+      }
+    },
+    [scopeRef, activeSessionRef, renameDraft, savingRename, onToast, data.reloadSnapshot],
+  );
 
   // Reset per-scope collapsed states when switching active quest scope
   React.useEffect(() => {
     setGuidanceHistoryOpen(false);
     setOperationHistoryOpen(false);
     setSwitchError(null);
+    setRenaming(false);
+    setSelectedSessionRef(null);
+    setMessagesBySession({});
   }, [scopeRef]);
 
-  // Real projected messages for current scope (excluding human_request modal threads)
+  // Real projected messages for current selected session (excluding human_request modal threads)
   const messages = React.useMemo(() => {
-    if (!scopeRef || !companion?.messages) return [];
-    return companion.messages.filter(
-      (item) =>
-        item.scope_ref === scopeRef &&
-        item.view_context?.kind !== "human_request",
-    );
-  }, [companion?.messages, scopeRef]);
+    if (!scopeRef) return [];
+    const cached = activeSessionRef ? messagesBySession[activeSessionRef] : undefined;
+    if (Array.isArray(cached)) {
+      return cached.filter(
+        (item) => item.view_context?.kind !== "human_request",
+      );
+    }
+    if (!companion?.messages) return [];
+    return companion.messages.filter((item) => {
+      if (item.scope_ref !== scopeRef) return false;
+      if (item.view_context?.kind === "human_request") return false;
+      if (item.session_kind === "writing" || item.session_kind === "side") {
+        return false;
+      }
+      if (activeSessionRef && item.session_ref) {
+        return item.session_ref === activeSessionRef;
+      }
+      return true;
+    });
+  }, [scopeRef, activeSessionRef, messagesBySession, companion?.messages]);
 
   // Clear optimistic entries once both user message and assistant reply appear in projection
   const optimisticProjectionKey = optimisticMessages
-    .map((m) => `${m.localRef}:${m.interactionRef ?? "pending"}`)
+    .map((m) => `${m.localRef}:${m.sessionRef ?? ""}:${m.interactionRef ?? "pending"}`)
     .join("|");
   React.useEffect(() => {
     setOptimisticMessages((current) => {
       const remaining = current.filter(
-        (item) => !optimisticTurnIsProjected(item, messages),
+        (item) =>
+          item.sessionRef !== activeSessionRef ||
+          !optimisticTurnIsProjected(item, messages),
       );
       return remaining.length === current.length ? current : remaining;
     });
-  }, [messages, optimisticProjectionKey]);
+  }, [messages, activeSessionRef, optimisticProjectionKey]);
 
   const visibleOptimisticMessages = React.useMemo(
     () =>
       optimisticMessages.filter(
         (item) =>
           item.scopeRef === scopeRef &&
+          item.sessionRef === activeSessionRef &&
           !optimisticMessageIsProjected(item, messages),
       ),
-    [optimisticMessages, scopeRef, messages],
+    [optimisticMessages, scopeRef, activeSessionRef, messages],
   );
 
   const unprojectedReplies = React.useMemo(
@@ -212,9 +486,10 @@ export function CompanionPane({
       optimisticMessages.filter(
         (item) =>
           item.scopeRef === scopeRef &&
+          item.sessionRef === activeSessionRef &&
           !optimisticReplyIsProjected(item, messages),
       ),
-    [optimisticMessages, scopeRef, messages],
+    [optimisticMessages, scopeRef, activeSessionRef, messages],
   );
 
   const handleOptimisticSend = React.useCallback(
@@ -223,6 +498,7 @@ export function CompanionPane({
       executor: () => Promise<Record<string, unknown>>,
     ) => {
       if (!scopeRef) return;
+      const targetSessionRef = activeSessionRef;
       const localRef = optimisticSeqRef.current + 1;
       optimisticSeqRef.current = localRef;
       const matchingCount = messages.filter(
@@ -235,6 +511,7 @@ export function CompanionPane({
       const optimisticEntry: OptimisticCompanionMessage = {
         localRef,
         scopeRef,
+        sessionRef: targetSessionRef,
         content,
         interactionRef: null,
         matchingProjectedMessagesAtSend: matchingCount,
@@ -248,13 +525,25 @@ export function CompanionPane({
           typeof queued.interaction_ref === "string"
             ? queued.interaction_ref
             : null;
+        const resolvedSessionRef =
+          typeof queued.session_ref === "string"
+            ? queued.session_ref
+            : targetSessionRef;
         setOptimisticMessages((prev) =>
           prev.map((item) =>
             item.localRef === localRef
-              ? { ...item, interactionRef, status: "queued" }
+              ? {
+                  ...item,
+                  sessionRef: resolvedSessionRef,
+                  interactionRef,
+                  status: "queued",
+                }
               : item,
           ),
         );
+        if (resolvedSessionRef && resolvedSessionRef !== activeSessionRef) {
+          setSelectedSessionRef(resolvedSessionRef);
+        }
         handleRefresh();
       } catch (caught) {
         setOptimisticMessages((prev) =>
@@ -263,7 +552,7 @@ export function CompanionPane({
         throw caught;
       }
     },
-    [scopeRef, messages, handleRefresh],
+    [scopeRef, activeSessionRef, messages, handleRefresh],
   );
 
   // Scoped projections: proposals, commands, constraints, authorizations, open human requests
@@ -401,7 +690,7 @@ export function CompanionPane({
     .map((m) => m.message_ref ?? "")
     .join(":")}`;
 
-  const draftKey = `${scopeRef ?? "none"}:${focusedQuestionRef ?? "quest"}`;
+  const draftKey = `${scopeRef ?? "none"}:${activeSessionRef ?? "primary"}:${focusedQuestionRef ?? "quest"}`;
 
   const lastStreamKey =
     unprojectedReplies.at(-1)?.localRef ??
@@ -412,7 +701,7 @@ export function CompanionPane({
 
   const { handleScroll, hasUnseen, jumpToLatest } = useSmoothFollowScroll({
     logRef: scrollContainerRef,
-    streamKey: scopeRef ?? "none",
+    streamKey: `${scopeRef ?? "none"}:${activeSessionRef ?? "primary"}`,
     itemCount:
       messages.length +
       visibleOptimisticMessages.length +
@@ -466,18 +755,16 @@ export function CompanionPane({
               variant="outline"
               size="sm"
               data-testid="companion-new-session-btn"
-              disabled={!sessionSeam.canStartNewSession || switchingSession}
+              disabled={!canSend || switchingSession}
               loading={switchingSession}
-              loadingText="切换中…"
+              loadingText="新建中…"
               title={
                 !canSend
                   ? "当前无可用研究会话"
-                  : sessionBusy
-                    ? "还有消息在执行或排队，请等待结束后再开启新对话"
-                    : "开启新的原生会话（保留同一工作空间与旧对话回看）"
+                  : "新建独立研究助手会话（与其他会话及写作并行，互不阻塞）"
               }
               onClick={() => {
-                void handleStartNewSession().catch(() => undefined);
+                void handleCreateAssistantSession().catch(() => undefined);
               }}
               className="h-7 px-2 text-[12px]"
             >
@@ -514,79 +801,190 @@ export function CompanionPane({
           </div>
         </div>
 
-        {/* Honest Single-Session State Indicator (with CompanionSessionListSeam generation history) */}
+        {/* Multi-Session Switcher + Inline Rename (#12c-1) */}
         {ready ? (
-          <details
-            data-testid="companion-session-state"
-            className="rounded-[10px] border border-[#E5E6F4] bg-white/80 px-2.5 py-1.5 text-[12px]"
-          >
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-mr-ink-secondary hover:text-mr-accent-fg-soft">
-              <span className="font-mono font-medium mr-tabular truncate">
-                {switchingSession
-                  ? "正在准备新会话…"
-                  : `会话 ${sessionSeam.currentGeneration} · ${sessionSeam.currentNativeSessionRef ? "已启动" : "等待首条消息启动"}`}
-              </span>
-              {sessionBusy ? (
-                <Badge tone="caution">处理中</Badge>
-              ) : (
-                <span className="text-[12px] text-mr-ink-muted shrink-0">
-                  会话详情
-                </span>
-              )}
-            </summary>
-
-            <div className="mt-2 space-y-1.5 border-t border-mr-divider pt-2 text-[12px] text-mr-ink-secondary">
-              <p className="m-0 leading-[1.45]">
-                同一研究工作空间持续保留；点击「+ 新建对话」或输入{" "}
-                <code className="font-mono">/new</code>{" "}
-                开启新原生会话，旧对话仍可在对话流中回看。
-              </p>
-
-              {sessionBusy ? (
-                <p
-                  role="status"
-                  className="m-0 rounded-[8px] bg-mr-caution-bg px-2 py-1 text-mr-caution-fg"
+          <div className="space-y-1.5">
+            {renaming && activeSessionRef ? (
+              <form
+                onSubmit={(e) => void handleSaveRename(e)}
+                className="flex items-center gap-1.5"
+              >
+                <label className="flex-1 min-w-0">
+                  <span className="sr-only">重命名助手会话</span>
+                  <Input
+                    data-testid="companion-rename-input"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    placeholder="输入会话标题"
+                    maxLength={160}
+                    autoFocus
+                    className="h-7 text-[12px]"
+                  />
+                </label>
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="brand"
+                  loading={savingRename}
+                  className="h-7 px-2 text-[12px]"
                 >
-                  还有消息在执行或排队，请等待结束后再开启新对话。
-                </p>
-              ) : null}
-
-              {sessionSeam.workspacePath || sessionSeam.workspaceRef ? (
-                <div>
-                  <span className="text-mr-ink-muted">工作空间：</span>
-                  <code className="break-all font-mono text-[12px] text-mr-ink">
-                    {sessionSeam.workspacePath ?? sessionSeam.workspaceRef}
-                  </code>
-                </div>
-              ) : null}
-
-              {sessionSeam.currentNativeSessionRef ? (
-                <div>
-                  <span className="text-mr-ink-muted">当前原生会话：</span>
-                  <code className="break-all font-mono text-[12px] text-mr-ink">
-                    {sessionSeam.currentNativeSessionRef}
-                  </code>
-                </div>
-              ) : null}
-
-              {sessionSeam.entries.length > 0 ? (
-                <div className="space-y-1 pt-0.5">
-                  <div className="text-mr-ink-muted">
-                    会话代次记录（当前为单活会话模式，历史仅作回看参考）：
-                  </div>
-                  <ul className="m-0 pl-4 space-y-0.5 font-mono text-[12px] text-mr-ink">
+                  保存
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setRenaming(false)}
+                  className="h-7 px-2 text-[12px]"
+                >
+                  取消
+                </Button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid="companion-session-switcher"
+                      className="flex flex-1 min-w-0 h-7 items-center justify-between gap-2 rounded-[9px] border border-[#E5E6F4] bg-white/90 px-2.5 text-[12px] font-medium text-mr-ink hover:border-mr-accent-border hover:bg-mr-accent-soft/30 transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "inline-block h-2 w-2 rounded-full shrink-0",
+                            anyStreaming || currentSessionBusy
+                              ? cn("bg-[#159987]", !stillMotion && "animate-pulse")
+                              : "bg-[#4B44C4]/70",
+                          )}
+                        />
+                        <span className="truncate">
+                          {activeSessionSummary?.title?.trim() ||
+                            (activeSessionSummary?.is_primary
+                              ? "主研究助手"
+                              : `会话 ${sessionSeam.currentGeneration}`)}
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-1 shrink-0">
+                        {otherBusyCount > 0 ? (
+                          <Badge tone="running" className="text-[12px]">
+                            +{otherBusyCount} 并行
+                          </Badge>
+                        ) : null}
+                        <ChevronDown className="h-3.5 w-3.5 text-mr-ink-muted" aria-hidden="true" />
+                      </span>
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-[290px]">
+                    <DropdownMenuLabel className="flex items-center justify-between gap-2">
+                      <span>研究助手会话（并行互不阻塞）</span>
+                      <Badge tone="neutral">{sessionSeam.entries.length}</Badge>
+                    </DropdownMenuLabel>
+                    <DropdownMenuSeparator />
                     {sessionSeam.entries.map((entry) => (
-                      <li key={entry.sessionId}>
-                        会话 {entry.generation}
-                        {entry.isCurrent ? "（当前）" : ""} ·{" "}
-                        <code>{entry.nativeSessionRef ?? "尚未启动"}</code>
-                      </li>
+                      <DropdownMenuItem
+                        key={entry.sessionId}
+                        data-testid={`companion-session-item-${entry.sessionRef ?? entry.generation}`}
+                        onSelect={() => {
+                          if (entry.sessionRef) {
+                            void handleSelectSession(entry.sessionRef);
+                          }
+                        }}
+                        className={cn(
+                          "flex items-center justify-between gap-2 py-1.5",
+                          entry.isCurrent && "bg-mr-accent-soft/75",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "inline-block h-2 w-2 rounded-full shrink-0",
+                                entry.isBusy ? "bg-[#159987]" : "bg-[#4B44C4]/50",
+                              )}
+                            />
+                            <span className="truncate text-[13px] font-medium text-mr-ink">
+                              {entry.title}
+                            </span>
+                          </div>
+                          <div className="text-[12px] text-mr-ink-muted">
+                            {entry.isBusy ? "处理中" : "空闲"}
+                            {entry.messageCount ? ` · ${entry.messageCount} 条` : ""}
+                          </div>
+                        </div>
+                        {entry.isCurrent ? (
+                          <Check className="h-3.5 w-3.5 text-mr-accent-fg-soft shrink-0" aria-hidden="true" />
+                        ) : null}
+                      </DropdownMenuItem>
                     ))}
-                  </ul>
-                </div>
-              ) : null}
-            </div>
-          </details>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      data-testid="companion-dropdown-new-session-btn"
+                      onSelect={() => void handleCreateAssistantSession().catch(() => undefined)}
+                      className="gap-2 font-semibold text-mr-accent-fg-soft"
+                    >
+                      <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>新建研究助手会话</span>
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+
+                {activeSessionRef && activeSessionSummary ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid="companion-rename-btn"
+                    aria-label="重命名当前助手会话"
+                    title="重命名当前助手会话"
+                    onClick={() => {
+                      setRenameDraft(activeSessionSummary.title ?? "");
+                      setRenaming(true);
+                    }}
+                    className="h-7 w-7 p-0 shrink-0"
+                  >
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                ) : null}
+              </div>
+            )}
+
+            <details
+              data-testid="companion-session-state"
+              className="rounded-[10px] border border-[#E5E6F4] bg-white/80 px-2.5 py-1 text-[12px]"
+            >
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-mr-ink-muted hover:text-mr-accent-fg-soft">
+                <span className="truncate">
+                  共用工作空间 · 多会话并行
+                </span>
+                <span className="shrink-0">会话详情</span>
+              </summary>
+              <div className="mt-1.5 space-y-1 border-t border-mr-divider pt-1.5 text-[12px] text-mr-ink-secondary">
+                <p className="m-0 leading-[1.45]">
+                  不同研究助手与写作会话真正并行、互不阻塞；输入{" "}
+                  <code className="font-mono">/new</code> 可在当前会话内切入新上下文。
+                </p>
+                {sessionSeam.workspacePath || sessionSeam.workspaceRef ? (
+                  <div>
+                    <span className="text-mr-ink-muted">工作空间：</span>
+                    <code className="break-all font-mono text-[12px] text-mr-ink">
+                      {sessionSeam.workspacePath ?? sessionSeam.workspaceRef}
+                    </code>
+                  </div>
+                ) : null}
+                {sessionSeam.currentNativeSessionRef ? (
+                  <div>
+                    <span className="text-mr-ink-muted">当前原生会话：</span>
+                    <code className="break-all font-mono text-[12px] text-mr-ink">
+                      {sessionSeam.currentNativeSessionRef}
+                    </code>
+                  </div>
+                ) : null}
+              </div>
+            </details>
+          </div>
         ) : null}
 
         {switchError ? (
@@ -917,13 +1315,14 @@ export function CompanionPane({
         canSend={canSend}
         ready={ready}
         scopeRef={scopeRef}
+        sessionRef={activeSessionRef}
         draftKey={draftKey}
         workspacePath={sessionSeam.workspacePath}
         scopeRefs={scopeRefs}
         questionViewContext={questionViewContext}
         sessionSwitching={switchingSession}
-        sessionBusy={sessionBusy}
-        onStartNewSession={handleStartNewSession}
+        sessionBusy={currentSessionBusy}
+        onStartNewSession={handleRotateCurrentSession}
         onOptimisticSend={handleOptimisticSend}
         onChanged={handleRefresh}
         onToast={onToast}

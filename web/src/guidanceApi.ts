@@ -13,9 +13,18 @@ export type ReviewedGuidance = {
   work_materials: WorkMaterialSubmission | null;
 };
 
-export function sendGuidanceConversation(message: string, scopeRef: string, viewContext: CompanionViewContext | null, strength: GuidanceStrength, workMaterials: WorkMaterialSubmission | null) {
+export function sendGuidanceConversation(
+  message: string,
+  scopeRef: string,
+  viewContext: CompanionViewContext | null,
+  strength: GuidanceStrength,
+  workMaterials: WorkMaterialSubmission | null,
+  sessionRef?: string | null,
+) {
   return writeJson<Record<string, unknown>>("/api/v1/companion/messages", "POST", {
-    scope_ref: scopeRef, message,
+    scope_ref: scopeRef,
+    ...(sessionRef ? { session_ref: sessionRef } : {}),
+    message,
     ...(viewContext ? { view_context: viewContext } : {}),
     guidance_options: { strength, work_materials: workMaterials },
   });
