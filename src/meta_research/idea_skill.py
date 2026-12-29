@@ -1337,11 +1337,15 @@ class CodexIdeaSkillAdapter:
     _provider_transport_limits = DEFAULT_PROVIDER_TRANSPORT_LIMITS
 
     def _sandbox_arguments(
-        self, sandbox_read_root: Path | None, *, working_directory: Path | None = None
+        self,
+        sandbox_read_root: Path | None,
+        *,
+        working_directory: Path | None = None,
+        sandbox_mode_override: str | None = None,
     ) -> tuple[str, ...]:
         if sandbox_read_root is not None:
             raise IdeaSkillUnavailable("codex_sandbox_read_root_unsupported")
-        return ("--sandbox", self._sandbox_mode)
+        return ("--sandbox", sandbox_mode_override or self._sandbox_mode)
 
     def _is_reconciliation_operation_name(self, operation_name: str) -> bool:
         return operation_name in self._reconciliation_operation_names
@@ -2619,6 +2623,7 @@ class CodexIdeaSkillAdapter:
         execution_access_mode: str | None = None,
         execution_write_root: Path | None = None,
         has_quest: bool = True,
+        sandbox_mode_override: str | None = None,
     ) -> tuple[dict[str, object], str | None, str]:
         if operation_input is None and job_ref is not None:
             path = (self._workspace / "provider-operations"
@@ -2652,6 +2657,7 @@ class CodexIdeaSkillAdapter:
                 run_ref=run_ref,
                 guidance_binding=guidance_binding,
                 operation_input=operation_input,
+                sandbox_mode_override=sandbox_mode_override,
             )
         if None in (run_ref, attempt_ref, fence_ref, runtime_binding_hash):
             raise IdeaSkillUnavailable("semantic_mcp_scope_invalid")
@@ -2687,6 +2693,7 @@ class CodexIdeaSkillAdapter:
                 run_ref=run_ref,
                 guidance_binding=guidance_binding,
                 operation_input=operation_input,
+                sandbox_mode_override=sandbox_mode_override,
             )
         except IdeaSkillUnavailable as error:
             if error.code != "codex_operation_reconciliation_pending":
@@ -2720,6 +2727,7 @@ class CodexIdeaSkillAdapter:
         workspace_binding: WorkspaceBinding | None = None,
         execution_access_mode: str | None = None,
         execution_write_root: Path | None = None,
+        sandbox_mode_override: str | None = None,
     ) -> tuple[dict[str, object], str | None, str]:
         """Use a server-derived external Root scope when one is present."""
 
@@ -2734,6 +2742,7 @@ class CodexIdeaSkillAdapter:
                 job_ref=job_ref,
                 sandbox_read_root=sandbox_read_root,
                 workspace_binding=workspace_binding,
+                sandbox_mode_override=sandbox_mode_override,
             )
         required_fields = {
             "quest_ref",
@@ -2777,6 +2786,7 @@ class CodexIdeaSkillAdapter:
             ),
             sandbox_read_root=sandbox_read_root,
             has_quest=root_runtime_scope.get("quest_ref") is not None,
+            sandbox_mode_override=sandbox_mode_override,
         )
 
     def _prior_native_inputs(self, native_session_ref, *, run_ref=None, root_session_ref=None,
@@ -2907,6 +2917,7 @@ class CodexIdeaSkillAdapter:
         execution_write_root: Path | None = None,
         extra_runtime_conditions: str | None = None,
         include_external_mcp: bool = True,
+        sandbox_mode_override: str | None = None,
     ) -> tuple[dict[str, object], str | None, str]:
         entry_path: RootCapabilityEntryPath = (
             "resume" if native_session_ref is not None else "initial"
@@ -2932,12 +2943,19 @@ class CodexIdeaSkillAdapter:
                 )
             else:
                 material_hint = ""
-            prompt += (
-                "\n\nYour working directory is " + str(workspace_binding.directory)
-                + ". Use native tools for your work files and inbox. "
-                + material_hint
-                + "File presence does not admit a formal asset."
-            )
+            if sandbox_mode_override == "read-only":
+                prompt += (
+                    "\n\nYour working directory is " + str(workspace_binding.directory)
+                    + " (read-only). Inspect files read-only; do not modify or create files. "
+                    + material_hint
+                )
+            else:
+                prompt += (
+                    "\n\nYour working directory is " + str(workspace_binding.directory)
+                    + ". Use native tools for your work files and inbox. "
+                    + material_hint
+                    + "File presence does not admit a formal asset."
+                )
         raw_schema = schema
         if native_session_ref is None and isinstance(raw_schema.get("oneOf"), list):
             prompt = (
@@ -3021,6 +3039,7 @@ class CodexIdeaSkillAdapter:
                     provider_execution_binding=provider_execution_binding,
                     operation_input=operation_input,
                     extra_runtime_conditions=extra_runtime_conditions,
+                    sandbox_mode_override=sandbox_mode_override,
                 )
             else:
                 prompt = compose_runtime_prompt(
@@ -3060,6 +3079,7 @@ class CodexIdeaSkillAdapter:
                         workspace_binding=workspace_binding,
                         external_mcp_access=external_mcp_access,
                         invocation_runner=invocation_runner,
+                        sandbox_mode_override=sandbox_mode_override,
                     )
                     result = (*invoked, pre_turn_diagnostics)
             if self._root_operation_diagnostic_recorder is not None:
@@ -3117,6 +3137,7 @@ class CodexIdeaSkillAdapter:
         execution_access_mode: str | None = None,
         execution_write_root: Path | None = None,
         extra_runtime_conditions: str | None = None,
+        sandbox_mode_override: str | None = None,
     ) -> tuple[dict[str, object], str | None, str, dict[str, object]]:
         runner = self._runner if invocation_runner is None else invocation_runner
         directory.mkdir(parents=True, exist_ok=True)
@@ -3199,6 +3220,7 @@ class CodexIdeaSkillAdapter:
             **({} if provider_execution_binding is None else {"provider_execution_binding": provider_execution_binding}),
             **({} if execution_access_mode is None else {"execution_access_mode": execution_access_mode}),
             **({} if execution_write_root is None else {"execution_write_root": str(execution_write_root)}),
+            **({} if sandbox_mode_override is None else {"sandbox_mode_override": sandbox_mode_override}),
             **({} if external_mcp_access is None else {"external_mcp": external_mcp_access.binding()}),
             **({} if guidance_binding is None else {"guidance_binding": guidance_binding.as_dict()}),
             **({} if operation_input is None else {"operation_input_hash": canonical_hash(operation_input)}),
@@ -3308,6 +3330,7 @@ class CodexIdeaSkillAdapter:
                 workspace_binding=workspace_binding,
                 external_mcp_access=external_mcp_access,
                 invocation_runner=invocation_runner,
+                sandbox_mode_override=sandbox_mode_override,
             )
         except IdeaSkillUnavailable as error:
             if error.code in _SEALED_TRANSPORT_CONTRACT_FAILURES:
@@ -3359,6 +3382,7 @@ class CodexIdeaSkillAdapter:
         invocation_runner: object | None = None,
         execution_access_mode: str | None = None,
         execution_write_root: Path | None = None,
+        sandbox_mode_override: str | None = None,
     ) -> tuple[dict[str, object], str | None, str]:
         runner = self._runner if invocation_runner is None else invocation_runner
         working_directory = workspace_binding.directory if workspace_binding else self._agent_workspace.resolve()
@@ -3422,7 +3446,11 @@ class CodexIdeaSkillAdapter:
                 for feature in _DISABLED_CODEX_FEATURES
                 for value in ("--disable", feature)
             ),
-            *self._sandbox_arguments(sandbox_read_root, working_directory=working_directory),
+            *self._sandbox_arguments(
+                sandbox_read_root,
+                working_directory=working_directory,
+                sandbox_mode_override=sandbox_mode_override,
+            ),
             "--model",
             model_ref,
             "--cd",

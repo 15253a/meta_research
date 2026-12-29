@@ -10,13 +10,18 @@ from meta_research.semantic_mcp import SemanticCallContext
 
 
 def selected_material_path(memory, asset, workspace_root: Path, input_key: str, *,
-                           directory: str, error_prefix: str) -> Path:
+                           directory: str, error_prefix: str,
+                           session_ref: str | None = None) -> Path:
     """Reuse an exact exported input, refusing aliases and edited copies."""
     root = workspace_root.resolve()
     description = memory.describe_asset_export(asset.version_ref)
     req_slug = deterministic_short_ref("req", {"request": input_key})
     ver_slug = deterministic_short_ref("ver", {"version_ref": asset.version_ref})
-    destination = root / directory / req_slug / ver_slug / description.file_name
+    if session_ref:
+        sess_slug = deterministic_short_ref("sess", {"session_ref": session_ref})
+        destination = root / directory / sess_slug / req_slug / ver_slug / description.file_name
+    else:
+        destination = root / directory / req_slug / ver_slug / description.file_name
     if not destination.resolve().is_relative_to(root):
         raise OwnerConflict(error_prefix + "_path_invalid")
     if any(path.is_symlink() for path in (destination, *destination.parents) if path != root):
@@ -24,7 +29,13 @@ def selected_material_path(memory, asset, workspace_root: Path, input_key: str, 
     try:
         return memory.export_asset(asset.version_ref, destination).path
     except OwnerConflict as error:
-        if error.code != "asset_export_destination_exists":
+        if error.code == "asset_export_destination_exists":
+            pass
+        elif error.code == "asset_export_destination_unavailable" and destination.exists():
+            # Concurrent idempotent directory export may race on POSIX os.rename;
+            # fall through to exact content verification before reusing.
+            pass
+        else:
             raise
     # A lost enqueue may retry after export. Never replace an edited copy.
     try:

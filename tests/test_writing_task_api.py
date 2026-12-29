@@ -321,6 +321,7 @@ def test_http_task_selection_private_credential_and_actual_mcp_survive_restart_a
                 headers={**headers, "Idempotency-Key": "bound-writing"})
             assert response.status_code == 202, response.text
             original = response.json()["interaction_ref"]
+            writing_session_ref = response.json()["session_ref"]
             human = runtime.owners.human_collaboration
             assert selected.items() <= human.query_companion_writing_model(original).items()
             replay = client.post("/api/v1/companion/messages", json=body,
@@ -340,7 +341,10 @@ def test_http_task_selection_private_credential_and_actual_mcp_survive_restart_a
             assert repaired.status_code == 201, repaired.text
             assert repaired.json() == private.json()
             assert "rotated-private-key" not in repaired.text
-            followup = human.send_companion_message(scope, "Revise only the final sentence.", "bound-followup")
+            followup = human.send_companion_message(
+                scope, "Revise only the final sentence.", "bound-followup",
+                session_ref=writing_session_ref,
+            )
             assert selected.items() <= human.query_companion_writing_model(followup["interaction_ref"]).items()
             assert human.process_drafting_once()
             assert len(calls) == 2
@@ -355,7 +359,10 @@ def test_http_task_selection_private_credential_and_actual_mcp_survive_restart_a
         try:
             human = runtime.owners.human_collaboration
             assert selected.items() <= human.query_companion_writing_model(original).items()
-            continued = human.send_companion_message(scope, "Continue with the same selected model.", "after-restart")
+            continued = human.send_companion_message(
+                scope, "Continue with the same selected model.", "after-restart",
+                session_ref=writing_session_ref,
+            )
             assert selected.items() <= human.query_companion_writing_model(continued["interaction_ref"]).items()
             assert human.process_drafting_once()
             assert len(calls) == 3
@@ -363,8 +370,11 @@ def test_http_task_selection_private_credential_and_actual_mcp_survive_restart_a
             assert recovered.intent_requests[-1].native_session_ref == "task-writing-native"
             assert recovered.observations[-1]["content"] == "A bounded result, not a finished file."
             assert recovered.observations[-1]["model"] == selected
-            human.start_new_companion_session(scope, "fresh-conversation")
-            fresh = human.send_companion_message(scope, "Explain the existing files.", "fresh-message")
+            human.start_new_companion_session(scope, "fresh-conversation", session_ref=writing_session_ref)
+            fresh = human.send_companion_message(
+                scope, "Explain the existing files.", "fresh-message",
+                session_ref=writing_session_ref,
+            )
             assert human.query_companion_writing_model(fresh["interaction_ref"]) is None
             assert human.process_drafting_once()
             assert len(calls) == 3

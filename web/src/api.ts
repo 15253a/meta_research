@@ -2230,6 +2230,9 @@ export type CompanionViewContext =
 export type CompanionMessage = {
   message_ref?: string;
   scope_ref?: string | null;
+  session_ref?: string | null;
+  session_kind?: "assistant" | "writing" | "side";
+  ordinal?: number;
   role: "user" | "assistant" | "system";
   content?: string;
   display_message?: string | null;
@@ -2241,6 +2244,66 @@ export type CompanionMessage = {
   view_context?: CompanionViewContext | null;
   native_session_generation?: number;
   native_session_ref?: string | null;
+};
+
+export type CompanionSessionWritingConfig = {
+  document_type?: CompanionWritingRequest["document_type"];
+  include_presentation?: boolean;
+  task_scope?: CompanionWritingRequest["task_scope"];
+  output_directory?: string | null;
+  model?: CompanionWritingRequest["model"];
+  materials?: Array<{ version_ref: string; role: CompanionWritingMaterial["role"] }>;
+  basis_observed_at?: number | null;
+};
+
+export type CompanionSessionSummary = {
+  session_ref: string;
+  scope_ref: string;
+  session_kind: "assistant" | "writing" | "side";
+  title: string | null;
+  status: "open" | "closed";
+  is_primary: boolean;
+  parent_session_ref: string | null;
+  forked_from_session_ref: string | null;
+  native_session_generation: number;
+  native_session_ref: string | null;
+  is_busy: boolean;
+  active_turn_count: number;
+  turn_count: number;
+  message_count: number;
+  can_start_new_session: boolean;
+  switch_block_reason: string | null;
+  writing_config: CompanionSessionWritingConfig | null;
+  has_auth_error: boolean;
+  last_error_code: string | null;
+  active_side_session: CompanionSessionSummary | null;
+  created_at: number;
+  updated_at: number;
+  workspace_ref?: string | null;
+  workspace_path?: string | null;
+};
+
+export type CompanionSessionMessagesResponse = {
+  session: CompanionSessionSummary;
+  turns: Array<Record<string, unknown>>;
+  messages: CompanionMessage[];
+  has_more: boolean;
+  next_before_ordinal: number | null;
+};
+
+export type CompanionSideSessionResponse = {
+  parent_session_ref: string;
+  side_session: CompanionSessionSummary | null;
+  turns: Array<Record<string, unknown>>;
+  messages: CompanionMessage[];
+  has_more: boolean;
+  next_before_ordinal: number | null;
+};
+
+export type CompanionSideClearResponse = {
+  parent_session_ref: string;
+  cleared: boolean;
+  cleared_session_ref: string | null;
 };
 
 export type CompanionSessionSwitch = {
@@ -2649,6 +2712,8 @@ export type HumanCollaborationProjection = {
     status: "ready" | "unavailable";
     scope_ref?: string | null;
     session_ref: string | null;
+    session_kind?: "assistant" | "writing" | "side";
+    title?: string | null;
     native_session_generation?: number;
     native_session_ref?: string | null;
     can_start_new_session?: boolean;
@@ -2656,6 +2721,7 @@ export type HumanCollaborationProjection = {
     workspace_ref?: string | null;
     workspace_path?: string | null;
     native_sessions?: Array<{ generation: number; native_session_ref: string | null; created_at: number }>;
+    sessions?: CompanionSessionSummary[];
     messages: CompanionMessage[];
     soft_constraints: CompanionSoftConstraint[];
     agent_proposals: CompanionAgentProposal[];
@@ -3246,9 +3312,11 @@ export function sendCompanionMessage(
   scopeRef?: string | null,
   viewContext?: CompanionViewContext | null,
   writingRequest?: CompanionWritingRequest,
+  sessionRef?: string | null,
 ): Promise<Record<string, unknown>> {
   return writeJson("/api/v1/companion/messages", "POST", {
     ...(scopeRef ? { scope_ref: scopeRef } : {}),
+    ...(sessionRef ? { session_ref: sessionRef } : {}),
     message,
     ...(viewContext ? { view_context: viewContext } : {}),
     ...(writingRequest ? { writing_request: writingRequest } : {}),
@@ -3256,7 +3324,12 @@ export function sendCompanionMessage(
 }
 
 export async function provisionCompanionContentCredential(input: {
-  scope_ref: string; endpoint: string; model: string; api_key: string; api_key_ref?: string;
+  scope_ref: string;
+  endpoint: string;
+  model: string;
+  api_key: string;
+  api_key_ref?: string;
+  session_ref?: string;
 }): Promise<{ api_key_ref: string }> {
   const csrfToken = readCookie("meta_research_csrf");
   if (!csrfToken) throw new ProductError("csrf_token_unavailable");
@@ -3292,8 +3365,133 @@ export function fetchCompanionFiles(scopeRef: string, offset = 0, signal?: Abort
   return readJson(`/api/v1/companion/files?${parameters}`, signal);
 }
 
-export function startNewCompanionSession(scopeRef: string): Promise<CompanionSessionSwitch> {
-  return writeJson("/api/v1/companion/sessions/new", "POST", { scope_ref: scopeRef });
+export function startNewCompanionSession(
+  scopeRef: string,
+  sessionRef?: string | null,
+): Promise<CompanionSessionSwitch> {
+  return writeJson("/api/v1/companion/sessions/new", "POST", {
+    scope_ref: scopeRef,
+    ...(sessionRef ? { session_ref: sessionRef } : {}),
+  });
+}
+
+export function fetchCompanionSessions(
+  scopeRef: string,
+  kind: "all" | "assistant" | "writing" = "all",
+  includeClosed = false,
+  signal?: AbortSignal,
+): Promise<{ scope_ref: string; sessions: CompanionSessionSummary[] }> {
+  const parameters = new URLSearchParams({
+    scope_ref: scopeRef,
+    kind,
+    include_closed: includeClosed ? "true" : "false",
+  });
+  return readJson(`/api/v1/companion/sessions?${parameters}`, signal);
+}
+
+export function createCompanionSession(
+  scopeRef: string,
+  sessionKind: "assistant" | "writing" = "assistant",
+  title?: string | null,
+): Promise<CompanionSessionSummary> {
+  return writeJson("/api/v1/companion/sessions", "POST", {
+    scope_ref: scopeRef,
+    session_kind: sessionKind,
+    ...(title && title.trim() ? { title: title.trim() } : {}),
+  });
+}
+
+export function updateCompanionSession(
+  sessionRef: string,
+  scopeRef: string,
+  patch: { title?: string | null; status?: "open" | "closed" },
+): Promise<CompanionSessionSummary> {
+  return writeJson(
+    `/api/v1/companion/sessions/${encodeURIComponent(sessionRef)}`,
+    "PATCH",
+    {
+      scope_ref: scopeRef,
+      ...patch,
+    },
+  );
+}
+
+export function fetchCompanionSessionMessages(
+  sessionRef: string,
+  scopeRef: string,
+  limit = 100,
+  beforeOrdinal?: number | null,
+  signal?: AbortSignal,
+): Promise<CompanionSessionMessagesResponse> {
+  const parameters = new URLSearchParams({
+    scope_ref: scopeRef,
+    limit: String(limit),
+  });
+  if (beforeOrdinal != null) {
+    parameters.set("before_ordinal", String(beforeOrdinal));
+  }
+  return readJson(
+    `/api/v1/companion/sessions/${encodeURIComponent(sessionRef)}/messages?${parameters}`,
+    signal,
+  );
+}
+
+export function fetchWritingSideSession(
+  parentSessionRef: string,
+  scopeRef: string,
+  limit = 100,
+  beforeOrdinal?: number | null,
+  signal?: AbortSignal,
+): Promise<CompanionSideSessionResponse> {
+  const parameters = new URLSearchParams({
+    scope_ref: scopeRef,
+    limit: String(limit),
+  });
+  if (beforeOrdinal != null) {
+    parameters.set("before_ordinal", String(beforeOrdinal));
+  }
+  return readJson(
+    `/api/v1/companion/sessions/${encodeURIComponent(parentSessionRef)}/side?${parameters}`,
+    signal,
+  );
+}
+
+export function sendWritingSideMessage(
+  parentSessionRef: string,
+  scopeRef: string,
+  message: string,
+): Promise<Record<string, unknown>> {
+  return writeJson(
+    `/api/v1/companion/sessions/${encodeURIComponent(parentSessionRef)}/side/messages`,
+    "POST",
+    { scope_ref: scopeRef, message },
+  );
+}
+
+export function clearWritingSideSession(
+  parentSessionRef: string,
+  scopeRef: string,
+): Promise<CompanionSideClearResponse> {
+  const parameters = new URLSearchParams({ scope_ref: scopeRef });
+  return writeJson(
+    `/api/v1/companion/sessions/${encodeURIComponent(parentSessionRef)}/side?${parameters}`,
+    "DELETE",
+  );
+}
+
+export function forkWritingSideSession(
+  parentSessionRef: string,
+  scopeRef: string,
+  title?: string | null,
+): Promise<CompanionSessionSummary> {
+  return writeJson(
+    `/api/v1/companion/sessions/${encodeURIComponent(parentSessionRef)}/side/fork`,
+    "POST",
+    {
+      scope_ref: scopeRef,
+      ...(title && title.trim() ? { title: title.trim() } : {}),
+    },
+  );
 }
 
 export async function readHumanRequestHandoff(
@@ -4198,15 +4396,26 @@ async function readJson<T>(path: string, signal?: AbortSignal): Promise<T> {
     signal,
   });
   if (!response.ok) {
-    throw new ProductError(`request_failed:${response.status}`);
+    let code = `request_failed:${response.status}`;
+    let details: Record<string, unknown> | undefined;
+    try {
+      const payload = (await response.json()) as {
+        detail?: { code?: string; details?: Record<string, unknown> };
+      };
+      code = payload.detail?.code ?? code;
+      details = payload.detail?.details;
+    } catch {
+      // Keep HTTP status fallback when daemon cannot return JSON.
+    }
+    throw new ProductError(code, details, response.status);
   }
   return await _safeJson<T>(response);
 }
 
 export async function writeJson<T>(
   path: string,
-  method: "POST" | "PUT" | "PATCH",
-  body: object,
+  method: "POST" | "PUT" | "PATCH" | "DELETE",
+  body?: object,
   options?: {
     signal?: AbortSignal;
     retainPending: (payload: T) => boolean;
@@ -4217,7 +4426,7 @@ export async function writeJson<T>(
 ): Promise<T> {
   const csrfToken = readCookie("meta_research_csrf");
   if (!csrfToken) throw new ProductError("csrf_token_unavailable");
-  const bodyJson = JSON.stringify(body);
+  const bodyJson = body === undefined ? "" : JSON.stringify(body);
   const pendingWrite = await reserveIdempotencyKey(
     method,
     path,
@@ -4225,16 +4434,19 @@ export async function writeJson<T>(
     options?.idempotencyScope,
   );
   options?.onReserved?.(pendingWrite);
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Idempotency-Key": pendingWrite.key,
+    "X-CSRF-Token": csrfToken,
+  };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   const response = await _safeFetch(path, {
     method,
     credentials: "same-origin",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "Idempotency-Key": pendingWrite.key,
-      "X-CSRF-Token": csrfToken,
-    },
-    body: bodyJson,
+    headers,
+    ...(body !== undefined ? { body: bodyJson } : {}),
     signal: options?.signal,
   });
   if (!response.ok) {
@@ -5914,6 +6126,10 @@ export function followProjection(
     "human_collaboration.manual_question_recovery_pending",
     "human_collaboration.manual_question_creation_completed",
     "human_collaboration.manual_question_creation_cancelled",
+    "human_collaboration.companion_session_created",
+    "human_collaboration.companion_session_updated",
+    "human_collaboration.companion_side_cleared",
+    "human_collaboration.companion_side_forked",
     "human_collaboration.companion_message_queued",
     "human_collaboration.companion_reply_recorded",
     "human_collaboration.companion_reply_failed",

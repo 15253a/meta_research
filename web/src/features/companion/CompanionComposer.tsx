@@ -50,6 +50,7 @@ export type CompanionComposerProps = {
   canSend: boolean;
   ready: boolean;
   scopeRef: string | null;
+  sessionRef?: string | null;
   draftKey: string;
   workspacePath?: string | null;
   scopeRefs: CompanionScopeRefs;
@@ -72,6 +73,7 @@ export function CompanionComposer({
   canSend,
   ready,
   scopeRef,
+  sessionRef,
   draftKey,
   workspacePath,
   scopeRefs,
@@ -263,7 +265,7 @@ export function CompanionComposer({
     updateDraft({ text: "" });
     try {
       await onOptimisticSend(message, () =>
-        sendCompanionMessage(message, scopeRef, questionViewContext),
+        sendCompanionMessage(message, scopeRef, questionViewContext, undefined, sessionRef ?? null),
       );
     } catch (caught) {
       // Restore draft faithfully on any failure (including 409 companion_session_busy)
@@ -339,6 +341,7 @@ export function CompanionComposer({
           questionViewContext,
           snapshotDraft.strength,
           workMaterials,
+          sessionRef ?? null,
         ),
       );
       onToast?.("已发送给研究助手起草确认卡，生成后请在上方核对并确认。", "neutral");

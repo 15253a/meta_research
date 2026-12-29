@@ -3,6 +3,7 @@ import type {
   CompanionAgentProposal,
   CompanionMessage,
   CompanionQuestionViewContext,
+  CompanionSessionSummary,
   CompanionSoftConstraint,
   GoalGuidanceAlignment,
   GuidanceStrength,
@@ -22,10 +23,17 @@ export type CompanionProjection = HumanCollaborationProjection["companion"];
 
 export type CompanionSessionEntry = {
   sessionId: string;
+  sessionRef: string | null;
+  title: string;
   generation: number;
   nativeSessionRef: string | null;
   createdAt: number | null;
+  updatedAt?: number | null;
   isCurrent: boolean;
+  isPrimary?: boolean;
+  isBusy: boolean;
+  activeTurnCount: number;
+  messageCount?: number;
   status: "active" | "awaiting_first_message" | "historical_readonly";
 };
 
@@ -77,6 +85,7 @@ export type CompanionComposerDraftState = {
 export type OptimisticCompanionMessage = {
   localRef: number;
   scopeRef: string;
+  sessionRef: string | null;
   content: string;
   interactionRef: string | null;
   matchingProjectedMessagesAtSend: number;
@@ -194,12 +203,16 @@ export function adaptSingleActiveSessionSeam(
     const isCurrent = item.generation === currentGeneration;
     byGeneration.set(item.generation, {
       sessionId: `${companion?.session_ref ?? "companion"}:gen:${item.generation}`,
+      sessionRef: companion?.session_ref ?? null,
+      title: `会话 ${item.generation}`,
       generation: item.generation,
       nativeSessionRef: isCurrent
         ? (currentNativeSessionRef ?? item.native_session_ref)
         : item.native_session_ref,
       createdAt: item.created_at ?? null,
       isCurrent,
+      isBusy: isCurrent && isCompanionBusy(companion),
+      activeTurnCount: isCurrent && isCompanionBusy(companion) ? 1 : 0,
       status: isCurrent
         ? (currentNativeSessionRef ?? item.native_session_ref)
           ? "active"
@@ -211,10 +224,14 @@ export function adaptSingleActiveSessionSeam(
   if (!byGeneration.has(currentGeneration)) {
     byGeneration.set(currentGeneration, {
       sessionId: `${companion?.session_ref ?? "companion"}:gen:${currentGeneration}`,
+      sessionRef: companion?.session_ref ?? null,
+      title: `会话 ${currentGeneration}`,
       generation: currentGeneration,
       nativeSessionRef: currentNativeSessionRef,
       createdAt: null,
       isCurrent: true,
+      isBusy: isCompanionBusy(companion),
+      activeTurnCount: isCompanionBusy(companion) ? 1 : 0,
       status: currentNativeSessionRef ? "active" : "awaiting_first_message",
     });
   }
@@ -242,6 +259,62 @@ export function adaptSingleActiveSessionSeam(
       (busy ? "companion_session_busy" : null),
     entries,
     selectSession: null,
+  };
+}
+
+/**
+ * Multi-session adapter (#12c-1): lists independent assistant sessions under
+ * the current Quest/scope, exposes per-session running status, and allows
+ * creating/switching sessions without ever blocking on busy siblings.
+ */
+export function adaptMultiSessionSeam(
+  companion: CompanionProjection | undefined,
+  sessions: readonly CompanionSessionSummary[],
+  selectedSessionRef: string | null,
+  selectSession: (sessionRef: string) => Promise<void>,
+): CompanionSessionListSeam {
+  const assistantSessions = sessions.filter(
+    (item) => item.session_kind === "assistant" && item.status === "open",
+  );
+  const active =
+    assistantSessions.find((item) => item.session_ref === selectedSessionRef) ??
+    assistantSessions.find((item) => item.is_primary) ??
+    assistantSessions[0] ??
+    null;
+
+  const entries: CompanionSessionEntry[] = assistantSessions.map((item, idx) => {
+    const isCurrent = active !== null && item.session_ref === active.session_ref;
+    return {
+      sessionId: item.session_ref,
+      sessionRef: item.session_ref,
+      title: item.title?.trim() || (item.is_primary ? "主研究助手" : `助手会话 ${idx + 1}`),
+      generation: item.native_session_generation,
+      nativeSessionRef: item.native_session_ref,
+      createdAt: item.created_at,
+      updatedAt: item.updated_at,
+      isCurrent,
+      isPrimary: item.is_primary,
+      isBusy: item.is_busy,
+      activeTurnCount: item.active_turn_count,
+      messageCount: item.message_count,
+      status: item.native_session_ref ? "active" : "awaiting_first_message",
+    };
+  });
+
+  return {
+    supportsSwitchingHistoricalSessions: true,
+    scopeRef: companion?.scope_ref ?? active?.scope_ref ?? null,
+    activeSessionRef: active?.session_ref ?? companion?.session_ref ?? null,
+    workspaceRef: companion?.workspace_ref ?? active?.workspace_ref ?? null,
+    workspacePath: companion?.workspace_path ?? active?.workspace_path ?? null,
+    currentGeneration: active?.native_session_generation ?? companion?.native_session_generation ?? 1,
+    currentNativeSessionRef: active?.native_session_ref ?? companion?.native_session_ref ?? null,
+    // Creating a brand-new independent session is NEVER blocked by sibling turns.
+    canStartNewSession:
+      companion?.status === "ready" && Boolean(companion?.scope_ref),
+    switchBlockReason: null,
+    entries,
+    selectSession,
   };
 }
 

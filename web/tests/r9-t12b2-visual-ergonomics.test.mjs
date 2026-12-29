@@ -363,10 +363,10 @@ test("Razor review regressions: hidden material isolation, multi-cycle target bi
   assert.match(settingsSrc, /telemetryEndpointMismatch/);
   assert.match(settingsSrc, /frozenTelemetryEndpoint/);
 
-  // #5: WritingStudioView resets rekey panel on scopeRef/generation switch
+  // #5: WritingStudioView resets rekey panel on scopeRef/session/generation switch
   const writingSrc = readSrc("features/writing/WritingStudioView.tsx");
   assert.match(writingSrc, /setRekeyPopoverOpen\(false\)/);
-  assert.match(writingSrc, /\[scopeRef,\s*effectiveGeneration\]/);
+  assert.match(writingSrc, /\[scopeRef,\s*effectiveSelectedSessionRef,\s*effectiveGeneration\]/);
 
   // #8: QuestionTreeView restore passes target_question_ref alongside prune_record_ref
   const treeSrc = readSrc("features/question-tree/QuestionTreeView.tsx");

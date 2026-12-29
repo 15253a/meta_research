@@ -163,6 +163,9 @@ class IntentTurnRequest:
     literature_snapshot: dict[str, object] | None = None
     rg_overview: dict[str, object] | None = None
     is_initial_generation_turn: bool | None = None
+    read_only: bool = False
+    side_init: dict[str, object] | None = None
+    output_directory: str | None = None
 
 
 @dataclass(frozen=True)

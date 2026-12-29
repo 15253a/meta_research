@@ -198,6 +198,20 @@ class ReconciliationHealth:
     next_retry_at: float | None = None
     _wake_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
     _wake_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False, compare=False)
+    _children: list["ReconciliationHealth"] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
+
+    def effective_health(self) -> "ReconciliationHealth":
+        if self.parked or self.status != "ready":
+            return self
+        for child in self._children:
+            if child.parked:
+                return child
+        for child in self._children:
+            if child.status != "ready":
+                return child
+        return self
 
     def wake(self, *, clear_parked: bool = False, clear_backoff: bool = False) -> bool:
         was_parked = self.parked
@@ -226,6 +240,9 @@ class ReconciliationHealth:
                     loop.call_soon_threadsafe(event.set)
             else:
                 event.set()
+        for child in list(self._children):
+            if child.wake(clear_parked=clear_parked, clear_backoff=clear_backoff):
+                cleared = True
         return cleared
 
 
@@ -1023,6 +1040,7 @@ class CompanionMessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scope_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    session_ref: str | None = Field(default=None, min_length=1, max_length=64)
     message: str = Field(min_length=1, max_length=INTENT_MESSAGE_MAX_LENGTH)
     guidance_options: CompanionGuidanceOptionsRequest | None = None
     writing_request: WritingRequest | None = None
@@ -1034,6 +1052,33 @@ class CompanionMessageRequest(BaseModel):
 class CompanionNewSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scope_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    session_ref: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class CompanionSessionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    session_kind: Literal["assistant", "writing"] = "assistant"
+    title: str | None = Field(default=None, max_length=160)
+
+
+class CompanionSessionUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    title: str | None = Field(default=None, max_length=160)
+    status: Literal["open", "closed"] | None = None
+
+
+class CompanionSideMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=INTENT_MESSAGE_MAX_LENGTH)
+
+
+class CompanionSideForkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope_ref: str | None = Field(default=None, min_length=1, max_length=128)
+    title: str | None = Field(default=None, max_length=160)
 
 
 class HumanReplyUploadRequest(BaseModel):
@@ -1494,7 +1539,7 @@ def create_app(
         if cutover_pending:
             return {"name": name, "status": "unavailable", "reason": {"code": "provider_cutover_in_progress"}}
         task = worker_tasks.get(name)
-        health = worker_health[name]
+        health = worker_health[name].effective_health()
         running = task is not None and not task.done()
         if running and health.status == "ready":
             return {"name": name, "status": "ready"}
@@ -1677,8 +1722,15 @@ def create_app(
             content_type = (
                 request.headers.get("content-type", "").split(";", 1)[0].strip()
             )
-            if content_type != "application/json":
-                return _error(415, "json_required")
+            has_body = (
+                request.headers.get("transfer-encoding") is not None
+                or (
+                    request.headers.get("content-length") not in {None, "", "0"}
+                )
+            )
+            if not (request.method == "DELETE" and not has_body and not content_type):
+                if content_type != "application/json":
+                    return _error(415, "json_required")
             if request.headers.get("origin") != base_url:
                 return _error(403, "origin_invalid")
         csrf_protected_route = unsafe_api_route or path == "/auth/logout"
@@ -1935,7 +1987,7 @@ def create_app(
 
         def readiness_entry(name: str) -> dict[str, object]:
             check = worker_check(name)
-            health_state = worker_health[name]
+            health_state = worker_health[name].effective_health()
             entry: dict[str, object] = {
                 "status": check["status"],
                 "last_error": health_state.last_error,
@@ -2248,20 +2300,145 @@ def create_app(
             value = await request.json()
             if (not isinstance(value, dict)
                     or not {"scope_ref", "endpoint", "model", "api_key"} <= set(value)
-                    or set(value) - {"scope_ref", "endpoint", "model", "api_key", "api_key_ref"}
+                    or set(value) - {"scope_ref", "endpoint", "model", "api_key", "api_key_ref", "session_ref"}
                     or any(not isinstance(item, str) for item in value.values())):
                 return _error(422, "content_model_credential_invalid")
             scope = require_current_collaboration_scope(value["scope_ref"], conflict_code="companion_scope_stale")
             if not scope.startswith("quest:"):
                 return _error(422, "writing_quest_required")
+            session_ref_val = value.get("session_ref")
+            if session_ref_val is not None and "api_key_ref" in value:
+                if not runtime.owners.human_collaboration.has_companion_writing_credential_binding(
+                    scope, value["api_key_ref"], value["endpoint"], value["model"],
+                    session_ref=session_ref_val,
+                ):
+                    return _error(422, "content_model_credential_invalid")
             reference = WritingCredentials(runtime.data_root.root).save(
                 quest_ref=scope.removeprefix("quest:"), endpoint=value["endpoint"],
                 model=value["model"], api_key=value["api_key"], api_key_ref=value.get("api_key_ref"),
                 restore_bound_reference=("api_key_ref" in value and runtime.owners.human_collaboration.has_companion_writing_credential_binding(
-                    scope, value["api_key_ref"], value["endpoint"], value["model"])))
+                    scope, value["api_key_ref"], value["endpoint"], value["model"],
+                    session_ref=session_ref_val)))
             return {"api_key_ref": reference}
         except (ValueError, TypeError, OSError):
             return _error(422, "content_model_credential_invalid")
+
+    @app.get("/api/v1/companion/sessions")
+    def list_companion_sessions(
+        scope_ref: str | None = None,
+        kind: Literal["all", "assistant", "writing"] = "all",
+        include_closed: bool = False,
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            scope_ref, conflict_code="companion_scope_stale"
+        )
+        sessions = runtime.owners.human_collaboration.list_companion_sessions(
+            scope, kind=kind, include_closed=include_closed
+        )
+        return {"scope_ref": scope, "sessions": sessions}
+
+    @app.post("/api/v1/companion/sessions", status_code=201)
+    def create_companion_session(
+        request: Request, body: CompanionSessionCreateRequest
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            body.scope_ref, conflict_code="companion_scope_stale"
+        )
+        return runtime.owners.human_collaboration.create_companion_session(
+            scope,
+            _idempotency_key(request),
+            session_kind=body.session_kind,
+            title=body.title,
+        )
+
+    @app.patch("/api/v1/companion/sessions/{session_ref}")
+    def update_companion_session(
+        session_ref: str, body: CompanionSessionUpdateRequest
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            body.scope_ref, conflict_code="companion_scope_stale"
+        )
+        fields_set = body.model_fields_set
+        return runtime.owners.human_collaboration.update_companion_session(
+            scope,
+            session_ref,
+            title=body.title,
+            update_title="title" in fields_set,
+            status=body.status,
+        )
+
+    @app.get("/api/v1/companion/sessions/{session_ref}/messages")
+    def companion_session_messages(
+        session_ref: str,
+        scope_ref: str | None = None,
+        limit: int = 100,
+        before_ordinal: int | None = None,
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            scope_ref, conflict_code="companion_scope_stale"
+        )
+        return runtime.owners.human_collaboration.query_companion_session_messages(
+            scope,
+            session_ref,
+            limit=limit,
+            before_ordinal=before_ordinal,
+        )
+
+    @app.get("/api/v1/companion/sessions/{session_ref}/side")
+    def get_companion_side_session(
+        session_ref: str,
+        scope_ref: str | None = None,
+        limit: int = 100,
+        before_ordinal: int | None = None,
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            scope_ref, conflict_code="companion_scope_stale"
+        )
+        return runtime.owners.human_collaboration.query_side_session(
+            scope,
+            session_ref,
+            limit=limit,
+            before_ordinal=before_ordinal,
+        )
+
+    @app.post("/api/v1/companion/sessions/{session_ref}/side/messages", status_code=202)
+    def send_companion_side_message(
+        session_ref: str, request: Request, body: CompanionSideMessageRequest
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            body.scope_ref, conflict_code="companion_scope_stale"
+        )
+        return runtime.owners.human_collaboration.send_side_message(
+            scope,
+            session_ref,
+            body.message,
+            _idempotency_key(request),
+        )
+
+    @app.delete("/api/v1/companion/sessions/{session_ref}/side")
+    def clear_companion_side_session(
+        session_ref: str, scope_ref: str | None = None
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            scope_ref, conflict_code="companion_scope_stale"
+        )
+        return runtime.owners.human_collaboration.clear_side_session(
+            scope, session_ref
+        )
+
+    @app.post("/api/v1/companion/sessions/{session_ref}/side/fork")
+    def fork_companion_side_session(
+        session_ref: str, request: Request, body: CompanionSideForkRequest
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            body.scope_ref, conflict_code="companion_scope_stale"
+        )
+        return runtime.owners.human_collaboration.fork_side_session(
+            scope,
+            session_ref,
+            _idempotency_key(request),
+            title=body.title,
+        )
 
     @app.post("/api/v1/companion/messages", status_code=202)
     def send_companion_message(
@@ -2275,6 +2452,7 @@ def create_app(
             scope_ref,
             message.message,
             _idempotency_key(request),
+            session_ref=message.session_ref,
             view_context=(
                 None
                 if message.view_context is None
@@ -2320,7 +2498,9 @@ def create_app(
     @app.post("/api/v1/companion/sessions/new")
     def start_new_companion_session(request: Request, message: CompanionNewSessionRequest) -> dict[str, object]:
         scope_ref = require_current_collaboration_scope(message.scope_ref, conflict_code="companion_scope_stale")
-        return runtime.owners.human_collaboration.start_new_companion_session(scope_ref, _idempotency_key(request))
+        return runtime.owners.human_collaboration.start_new_companion_session(
+            scope_ref, _idempotency_key(request), session_ref=message.session_ref
+        )
 
     async def conversation_stream(
         request: Request, query: Callable[[], dict[str, object]]
@@ -5135,19 +5315,56 @@ async def _reconcile_quest_initializations(
     )
 
 
+def _companion_max_concurrency() -> int:
+    raw = os.environ.get("META_RESEARCH_COMPANION_MAX_CONCURRENCY", "4")
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 4
+    return max(1, min(parsed, 8))
+
+
 async def _process_quest_drafting(
     runtime: ProductionRuntime,
     health: ReconciliationHealth,
     on_health_change: Callable[[], None] | None = None,
 ) -> None:
-    await _process_background_operation(
-        runtime.owners.human_collaboration.process_drafting_once,
-        health=health,
-        worker_label='quest drafting',
-        timeout_code='quest_drafting_operation_timeout',
-        timeout_seconds=PROVIDER_WORKER_WATCHDOG_SECONDS,
-        on_health_change=on_health_change,
+    max_concurrency = _companion_max_concurrency()
+    tasks = [
+        _process_background_operation(
+            runtime.owners.human_collaboration.process_drafting_once,
+            health=health,
+            worker_label='quest drafting',
+            timeout_code='quest_drafting_operation_timeout',
+            timeout_seconds=PROVIDER_WORKER_WATCHDOG_SECONDS,
+            on_health_change=on_health_change,
+        )
+    ]
+    process_companion = getattr(
+        runtime.owners.human_collaboration, "process_companion_once", None
     )
+    child_healths: list[ReconciliationHealth] = []
+    if callable(process_companion):
+        for slot in range(1, max_concurrency):
+            child_health = ReconciliationHealth()
+            child_healths.append(child_health)
+            health._children.append(child_health)
+            tasks.append(
+                _process_background_operation(
+                    process_companion,
+                    health=child_health,
+                    worker_label=f'companion session worker {slot + 1}',
+                    timeout_code='companion_turn_operation_timeout',
+                    timeout_seconds=PROVIDER_WORKER_WATCHDOG_SECONDS,
+                    on_health_change=on_health_change,
+                )
+            )
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for child_health in child_healths:
+            if child_health in health._children:
+                health._children.remove(child_health)
 
 
 async def _process_first_question_deepfetch(

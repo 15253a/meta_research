@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import subprocess
 import threading
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal, Protocol
 
 from meta_research.chat_progress import (
     CHAT_REPLY_PROGRESS_INSTRUCTION,
@@ -104,6 +105,62 @@ _CREATION_UNKNOWN_OUTCOME_CODES = frozenset({
 })
 
 
+@dataclass(frozen=True)
+class SideThreadInitResult:
+    """Engine-agnostic initialization payload for a read-only /side thread.
+
+    Phase 1 uses ``mode="summary_context"`` with deterministic bounded context
+    from the parent writing session. Future engines with native thread-fork
+    support can plug in ``mode="native_fork"`` behind ``SideThreadInitializer``
+    without changing HC ledgers or HTTP contracts.
+    """
+
+    mode: Literal["summary_context", "native_fork"]
+    native_session_ref: str | None
+    seed_context: dict[str, object]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "mode": self.mode,
+            "native_session_ref": self.native_session_ref,
+            **self.seed_context,
+        }
+
+
+class SideThreadInitializer(Protocol):
+    def initialize(
+        self,
+        *,
+        parent_session_ref: str,
+        parent_native_session_ref: str | None,
+        seed_context: dict[str, object],
+    ) -> SideThreadInitResult: ...
+
+
+class SummaryContextSideThreadInitializer:
+    """Default engine-agnostic /side initializer (summary context, fresh thread)."""
+
+    def initialize(
+        self,
+        *,
+        parent_session_ref: str,
+        parent_native_session_ref: str | None,
+        seed_context: dict[str, object],
+    ) -> SideThreadInitResult:
+        del parent_native_session_ref
+        return SideThreadInitResult(
+            mode="summary_context",
+            native_session_ref=None,
+            seed_context={
+                "parent_session_ref": parent_session_ref,
+                **seed_context,
+            },
+        )
+
+
+DEFAULT_SIDE_THREAD_INITIALIZER: SideThreadInitializer = SummaryContextSideThreadInitializer()
+
+
 class CodexCompanionAdapter(
     CodexIdeaSkillAdapter, ProposalDrafter, IntentDraftingProvider
 ):
@@ -118,6 +175,7 @@ class CodexCompanionAdapter(
     _root_agent_kind = "companion"
     _reconciliation_operation_names = (
         "companion-turn",
+        "companion-turn-replacement",
         "companion-turn-repair",
         "proposal-fork",
         "initialization-understanding",
@@ -660,7 +718,7 @@ class CodexCompanionAdapter(
             return "companion_proposal_fork_result_invalid"
         if operation_name == "initialization-understanding":
             return "companion_initialization_understanding_invalid"
-        if operation_name in {"companion-turn", "companion-turn-repair"}:
+        if operation_name in {"companion-turn", "companion-turn-replacement", "companion-turn-repair"}:
             return "companion_turn_result_invalid"
         raise IdeaSkillUnavailable("codex_operation_spool_invalid")
 
@@ -690,7 +748,7 @@ class CodexCompanionAdapter(
             / "provider-operations"
             / canonical_hash({"job_ref": job_ref})
         )
-        for op_name in ("companion-turn-repair", "companion-turn"):
+        for op_name in ("companion-turn-repair", "companion-turn-replacement", "companion-turn"):
             directory = job_root / op_name
             try:
                 with (directory / "invocation.json").open("rb") as stream:
@@ -1014,7 +1072,7 @@ class CodexCompanionAdapter(
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             payload = self._companion_context_signatures(draft)
-            tmp = path.with_suffix(".tmp")
+            tmp = path.with_name(f"{path.name}.{secrets.token_hex(6)}.tmp")
             tmp.write_text(_canonical_json(payload), encoding="utf-8")
             tmp.replace(path)
         except OSError:
@@ -1145,6 +1203,8 @@ class CodexCompanionAdapter(
             request.creation_context_kind != "manual_question_creation"
             and request.draft.get("interaction_kind") == "conversation"
         )
+        is_side_readonly = bool(companion and getattr(request, "read_only", False))
+        sandbox_override = "read-only" if is_side_readonly else None
         is_manual_proposal = (
             request.creation_context_kind == "manual_question_creation"
             and bool(request.draft.get("generate_proposal"))
@@ -1180,6 +1240,14 @@ class CodexCompanionAdapter(
                 f"context_generation={request.context_generation}\n"
                 f"quest_initialization_id={request.initialization_id}\n"
             )
+        elif is_side_readonly:
+            role_instruction = (
+                "你是主写作会话派生的临时只读旁支助手（/side）。你严格处于只读模式："
+                "严禁修改、覆盖或新建磁盘上的任何正式成稿、交付目录（deliverables/）或共享工作区文件；"
+                "也不要向主会话提交指导提案。请仅结合主写作上下文摘要、当前成稿路径与只读研究工具，"
+                "快速查证问题、核对论据或给出可直接参考的试写片段，供人类审阅后自主决定是否回填主输入框或转为独立正式写作会话。"
+            )
+            context_identity = f"scope_ref={request.initialization_id}\n"
         elif companion:
             role_instruction = (
                 "你是当前研究范围内独立的 Companion 根智能体。依据人的要求和已有授权，"
@@ -1212,8 +1280,14 @@ class CodexCompanionAdapter(
                 request.initialization_id, request.native_session_ref
             )
             delta = self._build_companion_followup_delta(request, baseline)
+            followup_prefix = (
+                "继续当前只读旁支（/side）会话，严格保持只读、不修改共享工作区与交付目录中的任何文件。"
+                if is_side_readonly
+                else "继续当前 Companion 会话。"
+            )
             prompt = (
-                "继续当前 Companion 会话。对话说明默认面向不熟悉领域的用户，直接连贯回答当前问题；"
+                followup_prefix
+                + "对话说明默认面向不熟悉领域的用户，直接连贯回答当前问题；"
                 "必要术语简短解释，技术追问再展开。保留关键限制、准确来源和待确认全文，"
                 "缺资料时说明不知道的部分。"
                 + CHAT_REPLY_PROGRESS_INSTRUCTION
@@ -1250,6 +1324,9 @@ class CodexCompanionAdapter(
         reply_guidance_keys: tuple[str, ...] | None = None
         if companion:
             if is_initial_turn:
+                side_init = getattr(request, "side_init", None)
+                if is_side_readonly and isinstance(side_init, dict) and side_init:
+                    prompt += "\n\nside_parent_context=" + _canonical_json(side_init)
                 first_turn_overview = self._resolve_first_turn_rg_overview(request)
                 if first_turn_overview is not None:
                     prompt += "\n\nrg_overview=" + _canonical_json(first_turn_overview)
@@ -1274,7 +1351,7 @@ class CodexCompanionAdapter(
             prompt += "\n\nCreation guidance paths: " + _canonical_json(shown_paths)
             if request.native_session_ref is None:
                 prompt += "\n" + instructions["instructions"]
-        reply_schema = _reply_schema(include_agent_proposal=companion)
+        reply_schema = _reply_schema(include_agent_proposal=(companion and not is_side_readonly))
         if is_manual_proposal:
             reply_schema["properties"]["proposal"] = _proposal_schema()
             reply_schema["required"].append("proposal")
@@ -1435,6 +1512,7 @@ class CodexCompanionAdapter(
                         root_runtime_scope=getattr(
                             request, "root_runtime_scope", None
                         ),
+                        sandbox_mode_override=sandbox_override,
                     )
                 )
         except IdeaSkillUnavailable as error:
@@ -1455,13 +1533,18 @@ class CodexCompanionAdapter(
                 error.code, native_session_ref=error.native_session_ref
             ) from error
         reply = raw.get("reply")
-        expected_keys = {"reply", "agent_proposal"} if companion else {"reply"}
+        expected_keys = (
+            {"reply", "agent_proposal"}
+            if (companion and not is_side_readonly)
+            else {"reply"}
+        )
         if is_manual_proposal:
             expected_keys.add("proposal")
         if request.inputs is not None and request.literature_snapshot is not None:
             expected_keys.add("revision")
         if (
             companion
+            and not is_side_readonly
             and set(raw) == expected_keys
             and isinstance(reply, str)
             and len(reply.strip()) > INTENT_REPLY_MAX_LENGTH
@@ -1471,6 +1554,7 @@ class CodexCompanionAdapter(
             repair_prompt = self._build_reply_overflow_repair_prompt(
                 actual_length=len(reply.strip()),
                 reply_schema=reply_schema,
+                output_directory=getattr(request, "output_directory", None) or "deliverables",
             )
             if request.job_ref is not None:
                 repair_prompt = preserve_existing_reply_prompt(
@@ -1500,6 +1584,7 @@ class CodexCompanionAdapter(
                         root_runtime_scope=getattr(
                             request, "root_runtime_scope", None
                         ),
+                        sandbox_mode_override=sandbox_override,
                     )
                 )
             except IdeaSkillUnavailable as error:
@@ -1536,7 +1621,7 @@ class CodexCompanionAdapter(
         try:
             agent_proposal = (
                 _validated_agent_proposal(raw.get("agent_proposal"))
-                if companion
+                if (companion and not is_side_readonly)
                 else None
             )
         except (TypeError, ValueError) as error:
@@ -1560,4 +1645,10 @@ class CodexCompanionAdapter(
         )
 
 
-__all__ = ["CodexCompanionAdapter"]
+__all__ = [
+    "CodexCompanionAdapter",
+    "DEFAULT_SIDE_THREAD_INITIALIZER",
+    "SideThreadInitResult",
+    "SideThreadInitializer",
+    "SummaryContextSideThreadInitializer",
+]

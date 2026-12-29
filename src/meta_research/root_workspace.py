@@ -413,7 +413,7 @@ class RootWorkspaces:
             or facts["scope_ref"] != scope_ref or require_open and facts["status"] != "open"):
             raise SemanticMcpError("workspace_companion_scope_invalid")
         identity = {"companion_session_ref": root_session_ref}
-        workspace_ref = deterministic_short_ref("companion_ws", identity)
+        workspace_ref = deterministic_short_ref("companion_ws", {"scope_ref": scope_ref})
         directory = self._bases["companion"] / workspace_ref
         initialization_id = None
         if facts["quest_ref"] is not None:
@@ -853,7 +853,12 @@ def _companion_file_paths(directory: Path):
             scanned += 1
             if scanned > _MAX_SCAN_FILES:
                 raise SemanticMcpError("workspace_scan_limit_exceeded", {"maximum_entries": _MAX_SCAN_FILES})
-            if entry.name.startswith(".delivery-") or entry.name in {".delivery.json", ".creation-context"}:
+            if (
+                entry.name.startswith(".delivery-")
+                or entry.name.startswith(".asset-export-")
+                or entry.name.startswith(".conversation-")
+                or entry.name in {".delivery.json", ".creation-context"}
+            ):
                 continue
             path = relative + entry.name
             if entry.is_dir(follow_symlinks=False):

@@ -1077,7 +1077,8 @@ class NativeSessionCleanup:
             ids = set(self.page("companion", connection, """
                 SELECT n.native_session_ref FROM hc_companion_native_sessions n
                  JOIN hc_companion_sessions s USING (session_ref)
-                WHERE n.generation < s.native_session_generation AND n.native_session_ref IS NOT NULL
+                WHERE (n.generation < s.native_session_generation OR s.status = 'closed')
+                  AND n.native_session_ref IS NOT NULL
                 UNION
                 SELECT n.native_session_ref FROM hc_intent_native_sessions n
                  JOIN hc_intent_drafting_sessions s USING (session_ref)
@@ -1125,7 +1126,8 @@ class NativeSessionCleanup:
                         SELECT operation_ref,root_run_ref FROM ar_execution_responsibilities
                          WHERE owner_scope='human_collaboration' AND effect_kind='drafting_claim' AND status!='finished'
                     )
-                    SELECT native_session_ref FROM hc_companion_sessions WHERE native_session_ref IN :runs
+                    SELECT native_session_ref FROM hc_companion_sessions
+                     WHERE status = 'open' AND native_session_ref IN :runs
                     UNION SELECT n.native_session_ref FROM hc_companion_native_sessions n
                       JOIN hc_companion_turns t ON t.session_ref=n.session_ref AND t.native_session_generation=n.generation
                      WHERE n.native_session_ref IN :runs AND t.assistant_status IN ('queued','processing')

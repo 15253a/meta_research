@@ -78,13 +78,55 @@ class WritingRequest(BaseModel):
         return self
 
 
-def _selected_material_path(memory, asset, workspace_root: Path, input_key: str) -> Path:
-    return selected_material_path(memory, asset, workspace_root, input_key,
-        directory="writing-inputs", error_prefix="writing_input")
+def _selected_material_path(
+    memory, asset, workspace_root: Path, input_key: str, *, session_ref: str | None = None
+) -> Path:
+    return selected_material_path(
+        memory,
+        asset,
+        workspace_root,
+        input_key,
+        directory="writing-inputs",
+        error_prefix="writing_input",
+        session_ref=session_ref,
+    )
+
+
+def default_writing_output_directory(document_type: str, session_ref: str | None = None) -> str:
+    if not session_ref:
+        return "deliverables"
+    suffix = session_ref.rsplit("_", 1)[-1][:12]
+    safe_type = document_type if document_type in {"report", "paper", "presentation"} else "writing"
+    return f"deliverables/{safe_type}-{suffix}"
+
+
+def sanitize_writing_config(
+    request: WritingRequest,
+    *,
+    output_directory: str,
+    basis_observed_at: float | None = None,
+) -> dict[str, object]:
+    """Return non-secret, zero-64-hex session-level Writing metadata for UI & recovery."""
+    config: dict[str, object] = {
+        "document_type": request.document_type,
+        "include_presentation": bool(request.include_presentation),
+        "task_scope": request.task_scope,
+        "output_directory": output_directory,
+        "model": request.model.model_dump(exclude_none=True),
+        "materials": [
+            {"version_ref": item.version_ref, "role": item.role}
+            for item in request.materials
+        ],
+    }
+    if basis_observed_at is not None:
+        config["basis_observed_at"] = float(basis_observed_at)
+    return config
 
 
 def writing_message(request: WritingRequest, message: str, memory, *, science=None,
-                    workspace_root: Path | None = None, input_key: str | None = None) -> str:
+                    workspace_root: Path | None = None, input_key: str | None = None,
+                    session_ref: str | None = None,
+                    default_output_directory: str = "deliverables") -> str:
     # This is the same authenticated user's accepted-asset read boundary used
     # by the asset browser. Page selection does not narrow their asset access.
     materials = []
@@ -99,8 +141,13 @@ def writing_message(request: WritingRequest, message: str, memory, *, science=No
             manifest_hash=asset.manifest_hash, receipt=asset.receipt)
         if workspace_root is None:
             raise OwnerConflict("writing_workspace_unavailable")
-        path = _selected_material_path(memory, asset, workspace_root,
-            input_key or canonical_hash({"task": request.model_dump(), "message": message}))
+        path = _selected_material_path(
+            memory,
+            asset,
+            workspace_root,
+            input_key or canonical_hash({"task": request.model_dump(), "message": message}),
+            session_ref=session_ref,
+        )
         materials.append({
             "version_ref": asset.version_ref,
             "role": selected.role,
@@ -112,7 +159,7 @@ def writing_message(request: WritingRequest, message: str, memory, *, science=No
     task["model"] = request.model.model_dump(exclude_none=True)
     task["materials"] = materials
     task["scientific_context"] = science
-    task["output_directory"] = request.output_directory or "deliverables"
+    task["output_directory"] = request.output_directory or default_output_directory
     return (message + "\n\n写作任务（普通助手会话）：\n"
         + json.dumps(task, ensure_ascii=False, sort_keys=True)
         + "\n使用共用 writing-report/SKILL.md 与 references/context-and-handoff.md。"

@@ -19,6 +19,8 @@ import {
   Loader2,
   MessageSquare,
   MessageSquarePlus,
+  PanelRight,
+  Pencil,
   Plus,
   Presentation,
   RefreshCw,
@@ -36,6 +38,7 @@ import {
   provisionCompanionContentCredential,
   type CompanionFile,
   type CompanionMessage,
+  type CompanionSessionSummary,
   type CompanionWritingMaterial,
   type CompanionWritingRequest,
   type ResearchAssetItem,
@@ -75,6 +78,11 @@ import { formatByteSize, MetaTrace, TechnicalDetailsFold } from "@/design-system
 import { cn } from "@/design-system/lib/cn";
 import { WritingFilePreviewPane } from "./WritingFilePreviewPane";
 import {
+  WritingSideThreadPane,
+  type OptimisticSideTurn,
+} from "./WritingSideThreadPane";
+import {
+  appendBackfillToMainInput,
   clearScopedWritingDraft,
   companionMessageBody,
   describeWritingModelShort,
@@ -88,13 +96,16 @@ import {
   isSecondaryWorkspacePath,
   loadScopedSavedCredentials,
   loadScopedWritingDraft,
+  mergeSessionMessagesMap,
+  MULTI_SESSION_WRITING_ADAPTER,
   parseWritingLaunchTurnMeta,
+  parseWritingSlashCommand,
+  REAL_SIDE_CHANNEL_SEAM,
   resolveActiveSessionWritingMeta,
-  ROUTE_A_SIDE_CHANNEL_SEAM,
+  resolveDefaultSelectedSessionRef,
   ROUTE_A_SNAPSHOT_SEAM,
   sanitizeDisplayTextNoHex64,
   saveScopedWritingDraft,
-  SINGLE_SESSION_ROUTE_A_ADAPTER,
   upsertScopedSavedCredential,
   validateRelativeOutputDirectory,
   validateTaskEndpointUrl,
@@ -120,6 +131,7 @@ export type WritingStudioViewProps = WritingWorkspaceProps & {
 type OptimisticTurn = {
   localId: string;
   scopeRef: string;
+  sessionRef: string | null;
   generation: number;
   interactionRef: string | null;
   userText: string;
@@ -356,8 +368,8 @@ export function WritingStudioView({
   data,
   stillMotion,
   onToast,
-  adapter = SINGLE_SESSION_ROUTE_A_ADAPTER,
-  sideChannelSeam = ROUTE_A_SIDE_CHANNEL_SEAM,
+  adapter = MULTI_SESSION_WRITING_ADAPTER,
+  sideChannelSeam = REAL_SIDE_CHANNEL_SEAM,
   snapshotSeam = ROUTE_A_SNAPSHOT_SEAM,
 }: WritingStudioViewProps) {
   const companion = data.snapshot?.human_collaboration?.companion;
@@ -371,44 +383,314 @@ export function WritingStudioView({
   const isQuestScope = Boolean(scopeRef && scopeRef.startsWith("quest:"));
   const workspacePath = companion?.workspace_path ?? null;
 
-  // Track active generation (including optimistic bump right after startNewCompanionSession)
+  // ── Real Multi-Session Writing State (#12c-1) ──
+  const [fetchedWritingSessions, setFetchedWritingSessions] = React.useState<
+    CompanionSessionSummary[]
+  >([]);
+  const [selectedSessionRef, setSelectedSessionRef] = React.useState<string | null>(
+    null,
+  );
+  const [messagesBySession, setMessagesBySession] = React.useState<
+    Record<string, CompanionMessage[]>
+  >({});
+  const sessionFetchSeqRef = React.useRef<Record<string, number>>({});
+  const sessionMessagesAbortRef = React.useRef<AbortController | null>(null);
+  const [renamingSession, setRenamingSession] = React.useState(false);
+  const [renameDraft, setRenameDraft] = React.useState("");
+  const [savingRename, setSavingRename] = React.useState(false);
+
+  // ── Real `/side` Read-Only Side Thread State (#12c-1) ──
+  const [sideOpen, setSideOpen] = React.useState(false);
+  const [isDesktopViewport, setIsDesktopViewport] = React.useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1024px)").matches
+      : true,
+  );
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const sync = () => setIsDesktopViewport(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+  const [sideSessionByParent, setSideSessionByParent] = React.useState<
+    Record<string, CompanionSessionSummary | null>
+  >({});
+  const [sideMessagesByParent, setSideMessagesByParent] = React.useState<
+    Record<string, CompanionMessage[]>
+  >({});
+  const [optimisticSideTurns, setOptimisticSideTurns] = React.useState<
+    OptimisticSideTurn[]
+  >([]);
+  const [sideInputByParent, setSideInputByParent] = React.useState<
+    Record<string, string>
+  >({});
+  const [sideSendingByParent, setSideSendingByParent] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [sideClearingByParent, setSideClearingByParent] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [sideForkingByParent, setSideForkingByParent] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [sideErrorByParent, setSideErrorByParent] = React.useState<
+    Record<string, string | null>
+  >({});
+  const sideFetchSeqRef = React.useRef<Record<string, number>>({});
+  const sideAbortRef = React.useRef<AbortController | null>(null);
+
+  const projectedWritingSessions = React.useMemo(
+    () =>
+      (companion?.sessions ?? []).filter(
+        (item) => item.session_kind === "writing" && item.status === "open",
+      ),
+    [companion?.sessions],
+  );
+
+  const writingSessions = React.useMemo(() => {
+    if (fetchedWritingSessions.length > 0) return fetchedWritingSessions;
+    return projectedWritingSessions;
+  }, [fetchedWritingSessions, projectedWritingSessions]);
+
+  const effectiveSelectedSessionRef = React.useMemo(() => {
+    if (writingSessions.length > 0) {
+      return resolveDefaultSelectedSessionRef(writingSessions, selectedSessionRef);
+    }
+    return selectedSessionRef;
+  }, [writingSessions, selectedSessionRef]);
+
+  const selectedSessionRefLive = React.useRef<string | null>(
+    effectiveSelectedSessionRef,
+  );
+  selectedSessionRefLive.current = effectiveSelectedSessionRef;
+  const activeDraftKey = effectiveSelectedSessionRef ?? "__new__";
+
+  const sideInput = effectiveSelectedSessionRef
+    ? (sideInputByParent[effectiveSelectedSessionRef] ?? "")
+    : "";
+  const sideSending = Boolean(
+    effectiveSelectedSessionRef && sideSendingByParent[effectiveSelectedSessionRef],
+  );
+  const sideClearing = Boolean(
+    effectiveSelectedSessionRef && sideClearingByParent[effectiveSelectedSessionRef],
+  );
+  const sideForking = Boolean(
+    effectiveSelectedSessionRef && sideForkingByParent[effectiveSelectedSessionRef],
+  );
+  const sideError = effectiveSelectedSessionRef
+    ? (sideErrorByParent[effectiveSelectedSessionRef] ?? null)
+    : null;
+
+  const selectedSessionSummary = React.useMemo(
+    () =>
+      writingSessions.find(
+        (item) => item.session_ref === effectiveSelectedSessionRef,
+      ) ?? null,
+    [writingSessions, effectiveSelectedSessionRef],
+  );
+
+  const loadWritingSessions = React.useCallback(
+    async (targetScope: string, signal?: AbortSignal) => {
+      if (!adapter.fetchSessions) return;
+      try {
+        const list = await adapter.fetchSessions(targetScope, signal);
+        if (signal?.aborted) return;
+        if (Array.isArray(list)) {
+          setFetchedWritingSessions(list);
+        }
+      } catch {
+        // Fallback smoothly to snapshot.human_collaboration.companion.sessions
+      }
+    },
+    [adapter],
+  );
+
+  const loadSessionMessages = React.useCallback(
+    async (targetScope: string, targetSessionRef: string) => {
+      if (!adapter.fetchSessionMessages) return;
+      sessionMessagesAbortRef.current?.abort();
+      const controller = new AbortController();
+      sessionMessagesAbortRef.current = controller;
+      const nextSeq = (sessionFetchSeqRef.current[targetSessionRef] ?? 0) + 1;
+      sessionFetchSeqRef.current[targetSessionRef] = nextSeq;
+      try {
+        const res = await adapter.fetchSessionMessages({
+          scopeRef: targetScope,
+          sessionRef: targetSessionRef,
+          limit: 100,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (Array.isArray(res?.messages)) {
+          setMessagesBySession((prev) =>
+            mergeSessionMessagesMap(
+              prev,
+              targetSessionRef,
+              res.messages,
+              nextSeq,
+              sessionFetchSeqRef.current,
+            ),
+          );
+        }
+        if (res?.session && typeof res.session.session_ref === "string") {
+          setFetchedWritingSessions((prev) => {
+            const idx = prev.findIndex(
+              (item) => item.session_ref === res.session.session_ref,
+            );
+            if (idx === -1) return prev;
+            const next = [...prev];
+            next[idx] = res.session;
+            return next;
+          });
+        }
+      } catch {
+        // Preserve cached messages on transient errors
+      }
+    },
+    [adapter],
+  );
+
+  const loadSideSession = React.useCallback(
+    async (targetScope: string, parentSessionRef: string) => {
+      if (!sideChannelSeam.supported || !sideChannelSeam.fetchSideSession) return;
+      sideAbortRef.current?.abort();
+      const controller = new AbortController();
+      sideAbortRef.current = controller;
+      const nextSeq = (sideFetchSeqRef.current[parentSessionRef] ?? 0) + 1;
+      sideFetchSeqRef.current[parentSessionRef] = nextSeq;
+      try {
+        const res = await sideChannelSeam.fetchSideSession({
+          scopeRef: targetScope,
+          parentSessionRef,
+          limit: 100,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (nextSeq < (sideFetchSeqRef.current[parentSessionRef] ?? 0)) return;
+        if ("side_session" in (res ?? {})) {
+          setSideSessionByParent((prev) => ({
+            ...prev,
+            [parentSessionRef]: res.side_session ?? null,
+          }));
+        }
+        if (Array.isArray(res?.messages)) {
+          setSideMessagesByParent((prev) => ({
+            ...prev,
+            [parentSessionRef]: res.messages,
+          }));
+        }
+      } catch {
+        // Preserve current side view on transient errors
+      }
+    },
+    [sideChannelSeam],
+  );
+
+  React.useEffect(() => {
+    if (!scopeRef || !isQuestScope) {
+      setFetchedWritingSessions([]);
+      setSelectedSessionRef(null);
+      return;
+    }
+    const controller = new AbortController();
+    void loadWritingSessions(scopeRef, controller.signal);
+    return () => controller.abort();
+  }, [scopeRef, isQuestScope, data.refreshRevision, loadWritingSessions]);
+
+  React.useEffect(() => {
+    if (!scopeRef || !isQuestScope || !effectiveSelectedSessionRef) return;
+    void loadSessionMessages(scopeRef, effectiveSelectedSessionRef);
+    return () => sessionMessagesAbortRef.current?.abort();
+  }, [
+    scopeRef,
+    isQuestScope,
+    effectiveSelectedSessionRef,
+    data.refreshRevision,
+    loadSessionMessages,
+  ]);
+
+  React.useEffect(() => {
+    if (
+      !scopeRef ||
+      !isQuestScope ||
+      !effectiveSelectedSessionRef ||
+      !sideChannelSeam.supported
+    ) {
+      return;
+    }
+    if (sideOpen || selectedSessionSummary?.active_side_session) {
+      void loadSideSession(scopeRef, effectiveSelectedSessionRef);
+    }
+    return () => sideAbortRef.current?.abort();
+  }, [
+    scopeRef,
+    isQuestScope,
+    effectiveSelectedSessionRef,
+    sideOpen,
+    selectedSessionSummary?.active_side_session?.session_ref,
+    data.refreshRevision,
+    sideChannelSeam.supported,
+    loadSideSession,
+  ]);
+
+  // Track active generation for the currently selected session (or legacy fallback)
   const [switchedGen, setSwitchedGen] = React.useState<{
     scopeRef: string;
+    sessionRef: string | null;
     generation: number;
   } | null>(null);
-  const projectedGeneration = companion?.native_session_generation ?? 1;
+  const projectedGeneration =
+    selectedSessionSummary?.native_session_generation ??
+    companion?.native_session_generation ??
+    1;
   const activeGeneration =
     switchedGen &&
     switchedGen.scopeRef === scopeRef &&
+    switchedGen.sessionRef === effectiveSelectedSessionRef &&
     switchedGen.generation > projectedGeneration
       ? switchedGen.generation
       : projectedGeneration;
 
-  // Optional read-only viewing of an older generation from `companion.native_sessions`
+  // Optional read-only viewing of an older generation within the current session
   const [viewedGeneration, setViewedGeneration] = React.useState<number | null>(null);
   const effectiveGeneration = viewedGeneration ?? activeGeneration;
   const isViewingHistory = effectiveGeneration !== activeGeneration;
 
-  // All messages for this scope
+  // Messages strictly scoped to the selected writing session
   const scopedMessages = React.useMemo(() => {
-    if (!scopeRef || !companion?.messages) return [];
-    return companion.messages.filter(
-      (msg) => !msg.scope_ref || msg.scope_ref === scopeRef,
-    );
-  }, [companion?.messages, scopeRef]);
+    if (!scopeRef) return [];
+    const cached = effectiveSelectedSessionRef
+      ? messagesBySession[effectiveSelectedSessionRef]
+      : undefined;
+    if (Array.isArray(cached)) {
+      return cached;
+    }
+    if (!companion?.messages) return [];
+    return companion.messages.filter((msg) => {
+      if (msg.scope_ref && msg.scope_ref !== scopeRef) return false;
+      if (msg.session_kind === "side") return false;
+      if (effectiveSelectedSessionRef) {
+        return msg.session_ref === effectiveSelectedSessionRef;
+      }
+      return msg.session_kind === "writing";
+    });
+  }, [scopeRef, effectiveSelectedSessionRef, messagesBySession, companion?.messages]);
 
-  // Optimistic turns until projection catches up
+  // Optimistic turns strictly scoped to their sessionRef
   const [optimisticTurns, setOptimisticTurns] = React.useState<OptimisticTurn[]>([]);
   const activeOptimisticTurns = React.useMemo(() => {
     if (!scopeRef) return [];
     return optimisticTurns.filter((turn) => {
       if (turn.scopeRef !== scopeRef) return false;
+      if (turn.sessionRef !== effectiveSelectedSessionRef) return false;
       if (
         turn.interactionRef &&
         scopedMessages.some(
-          (m) =>
-            m.message_ref === `${turn.interactionRef}:assistant` &&
-            m.message_ref !== undefined,
+          (m) => m.message_ref === `${turn.interactionRef}:assistant`,
         ) &&
         scopedMessages.some((m) => m.message_ref === `${turn.interactionRef}:user`)
       ) {
@@ -416,61 +698,110 @@ export function WritingStudioView({
       }
       return true;
     });
-  }, [optimisticTurns, scopeRef, scopedMessages]);
+  }, [optimisticTurns, scopeRef, effectiveSelectedSessionRef, scopedMessages]);
 
   const generationMessages = React.useMemo(() => {
+    if (effectiveSelectedSessionRef) {
+      return scopedMessages;
+    }
     return scopedMessages.filter(
       (msg) => (msg.native_session_generation ?? 1) === effectiveGeneration,
     );
-  }, [scopedMessages, effectiveGeneration]);
+  }, [scopedMessages, effectiveSelectedSessionRef, effectiveGeneration]);
 
-  const activeGenMessages = React.useMemo(() => {
-    return scopedMessages.filter(
-      (msg) => (msg.native_session_generation ?? 1) === activeGeneration,
-    );
-  }, [scopedMessages, activeGeneration]);
+  const activeGenMessages = generationMessages;
+  const activeGenOptimistic = activeOptimisticTurns;
 
-  const activeGenOptimistic = React.useMemo(
-    () => activeOptimisticTurns.filter((t) => t.generation === effectiveGeneration),
-    [activeOptimisticTurns, effectiveGeneration],
-  );
-
-  // Busy status strictly reflects real backend flags + in-flight turns
+  // Per-session busy status (NEVER blocks creating/switching other sessions or /side!)
   const hasPendingProjectedTurn = React.useMemo(
     () =>
-      scopedMessages.some((m) =>
+      Boolean(selectedSessionSummary?.is_busy) ||
+      generationMessages.some((m) =>
         ["queued", "processing", "running"].includes(m.status ?? ""),
       ),
-    [scopedMessages],
+    [selectedSessionSummary?.is_busy, generationMessages],
   );
   const [switchingSession, setSwitchingSession] = React.useState(false);
   const [sendingLaunch, setSendingLaunch] = React.useState(false);
-  const [sendingFollowUp, setSendingFollowUp] = React.useState(false);
+  const [sendingFollowUpBySession, setSendingFollowUpBySession] = React.useState<
+    Record<string, boolean>
+  >({});
+  const sendingFollowUp = Boolean(sendingFollowUpBySession[activeDraftKey]);
 
-  const sessionBusy =
-    companion?.can_start_new_session === false ||
-    companion?.switch_block_reason === "companion_session_busy" ||
-    hasPendingProjectedTurn ||
-    activeOptimisticTurns.length > 0;
+  const sessionBusy = hasPendingProjectedTurn || activeGenOptimistic.length > 0;
+  const otherBusyWritingCount = React.useMemo(
+    () =>
+      writingSessions.filter(
+        (item) =>
+          item.session_ref !== effectiveSelectedSessionRef && item.is_busy,
+      ).length,
+    [writingSessions, effectiveSelectedSessionRef],
+  );
 
-  // View toggle between Launch Card and Conversation Thread on the active generation
+  // Active `/side` computed slices for the currently selected writing session
+  const activeSideSession = effectiveSelectedSessionRef
+    ? (sideSessionByParent[effectiveSelectedSessionRef] ??
+        selectedSessionSummary?.active_side_session ??
+        null)
+    : null;
+  const activeSideMessages = React.useMemo(
+    () =>
+      effectiveSelectedSessionRef
+        ? (sideMessagesByParent[effectiveSelectedSessionRef] ?? [])
+        : [],
+    [effectiveSelectedSessionRef, sideMessagesByParent],
+  );
+  const activeSideOptimistic = React.useMemo(() => {
+    if (!effectiveSelectedSessionRef) return [];
+    return optimisticSideTurns.filter((turn) => {
+      if (turn.parentSessionRef !== effectiveSelectedSessionRef) return false;
+      if (
+        turn.interactionRef &&
+        activeSideMessages.some(
+          (m) => m.message_ref === `${turn.interactionRef}:assistant`,
+        ) &&
+        activeSideMessages.some(
+          (m) => m.message_ref === `${turn.interactionRef}:user`,
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [optimisticSideTurns, effectiveSelectedSessionRef, activeSideMessages]);
+  const sideBusy = Boolean(
+    activeSideSession?.is_busy ||
+      activeSideMessages.some((m) =>
+        ["queued", "processing", "running"].includes(m.status ?? ""),
+      ) ||
+      activeSideOptimistic.length > 0,
+  );
+
+  // View toggle between Launch Card and Conversation Thread on the selected session
   const hasActiveConversation =
-    activeGenMessages.length > 0 || activeOptimisticTurns.length > 0;
-  const [showLaunchCard, setShowLaunchCard] = React.useState<boolean>(() => !hasActiveConversation);
+    activeGenMessages.length > 0 || activeGenOptimistic.length > 0;
+  const selectedSessionHasHistory =
+    hasActiveConversation ||
+    (selectedSessionSummary?.turn_count ?? 0) > 0 ||
+    (selectedSessionSummary?.message_count ?? 0) > 0 ||
+    Boolean(selectedSessionSummary?.is_busy);
+  const [showLaunchCard, setShowLaunchCard] = React.useState<boolean>(
+    () => !selectedSessionHasHistory,
+  );
   const initializedViewKeyRef = React.useRef<string | null>(
-    data.snapshot ? `${scopeRef ?? ""}:${activeGeneration}` : null,
+    data.snapshot ? `${scopeRef ?? ""}:${effectiveSelectedSessionRef ?? "none"}` : null,
   );
   const prevActiveGenRef = React.useRef<number>(activeGeneration);
   const prevScopeRef = React.useRef<string | null>(scopeRef);
 
   React.useEffect(() => {
     if (!data.snapshot || !scopeRef) return;
-    const key = `${scopeRef}:${activeGeneration}`;
+    const key = `${scopeRef}:${effectiveSelectedSessionRef ?? "none"}`;
     if (initializedViewKeyRef.current !== key) {
       initializedViewKeyRef.current = key;
-      setShowLaunchCard(!hasActiveConversation);
+      setShowLaunchCard(!selectedSessionHasHistory);
     }
-  }, [data.snapshot, scopeRef, activeGeneration, hasActiveConversation]);
+  }, [data.snapshot, scopeRef, effectiveSelectedSessionRef, selectedSessionHasHistory]);
 
   // Popovers & Drawer state
   const [filesDrawerOpen, setFilesDrawerOpen] = React.useState(false);
@@ -570,15 +901,66 @@ export function WritingStudioView({
     React.useState<CompanionWritingMaterial["role"]>("document_template");
   const [assetNotice, setAssetNotice] = React.useState<string | null>(null);
 
-  // Follow-up revision composer state
-  const [followUpInput, setFollowUpInput] = React.useState("");
-  const [attachedPaths, setAttachedPaths] = React.useState<string[]>([]);
-  const [followUpError, setFollowUpError] = React.useState<string | null>(null);
+  // Follow-up revision composer state (strictly isolated per writing session!)
+  const [followUpInputBySession, setFollowUpInputBySession] = React.useState<
+    Record<string, string>
+  >({});
+  const [attachedPathsBySession, setAttachedPathsBySession] = React.useState<
+    Record<string, string[]>
+  >({});
+  const [followUpErrorBySession, setFollowUpErrorBySession] = React.useState<
+    Record<string, string | null>
+  >({});
+  const followUpInput = followUpInputBySession[activeDraftKey] ?? "";
+  const attachedPaths = attachedPathsBySession[activeDraftKey] ?? [];
+  const followUpError = followUpErrorBySession[activeDraftKey] ?? null;
+
+  const setFollowUpInputForKey = React.useCallback(
+    (key: string, nextValue: string | ((prev: string) => string)) => {
+      setFollowUpInputBySession((prev) => {
+        const current = prev[key] ?? "";
+        const resolved =
+          typeof nextValue === "function" ? nextValue(current) : nextValue;
+        return { ...prev, [key]: resolved };
+      });
+    },
+    [],
+  );
+  const setAttachedPathsForKey = React.useCallback(
+    (key: string, nextValue: string[] | ((prev: string[]) => string[])) => {
+      setAttachedPathsBySession((prev) => {
+        const current = prev[key] ?? [];
+        const resolved =
+          typeof nextValue === "function" ? nextValue(current) : nextValue;
+        return { ...prev, [key]: resolved };
+      });
+    },
+    [],
+  );
+  const setFollowUpErrorForKey = React.useCallback(
+    (key: string, nextValue: string | null) => {
+      setFollowUpErrorBySession((prev) => ({ ...prev, [key]: nextValue }));
+    },
+    [],
+  );
+  const setSideInputForParent = React.useCallback(
+    (parentRef: string, nextValue: string) => {
+      setSideInputByParent((prev) => ({ ...prev, [parentRef]: nextValue }));
+    },
+    [],
+  );
+  const setSideErrorForParent = React.useCallback(
+    (parentRef: string, nextValue: string | null) => {
+      setSideErrorByParent((prev) => ({ ...prev, [parentRef]: nextValue }));
+    },
+    [],
+  );
 
   const chatScrollRef = React.useRef<HTMLDivElement | null>(null);
   const chatTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const launchReqTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
-  const submitGuardRef = React.useRef(false);
+  const launchSubmitGuardRef = React.useRef(false);
+  const followUpSubmitGuardRef = React.useRef<Record<string, boolean>>({});
 
   // Sync inventory & scope switches cleanly without losing paginated pages or selected versions
   React.useEffect(() => {
@@ -593,15 +975,29 @@ export function WritingStudioView({
       setLaunchError(null);
       setLaunchNotice(null);
       setAssetNotice(null);
-      setFollowUpError(null);
+      setFollowUpErrorBySession({});
       setPreviewFilePath(null);
       setFilesDrawerOpen(false);
       setSeamPopoverOpen(false);
       setRekeyPopoverOpen(false);
       setViewedGeneration(null);
       setOptimisticTurns([]);
-      setFollowUpInput("");
-      setAttachedPaths([]);
+      setFollowUpInputBySession({});
+      setAttachedPathsBySession({});
+      setSendingFollowUpBySession({});
+      followUpSubmitGuardRef.current = {};
+      setSelectedSessionRef(null);
+      setMessagesBySession({});
+      setSideOpen(false);
+      setSideSessionByParent({});
+      setSideMessagesByParent({});
+      setOptimisticSideTurns([]);
+      setSideInputByParent({});
+      setSideSendingByParent({});
+      setSideClearingByParent({});
+      setSideForkingByParent({});
+      setSideErrorByParent({});
+      setRenamingSession(false);
     }
     if (incomingAssets.loaded !== false || incomingAssets.items.length > 0) {
       setInventory((current) =>
@@ -610,27 +1006,13 @@ export function WritingStudioView({
     }
   }, [incomingAssets, scopeRef]);
 
-  // Auto-toggle launch card when switching into a brand-new empty generation
-  React.useEffect(() => {
-    if (prevActiveGenRef.current !== activeGeneration) {
-      prevActiveGenRef.current = activeGeneration;
-      setViewedGeneration(null);
-      if (scopeRef) {
-        initializedViewKeyRef.current = `${scopeRef}:${activeGeneration}`;
-      }
-      if (activeGenMessages.length === 0 && activeOptimisticTurns.length === 0) {
-        setShowLaunchCard(true);
-      }
-    }
-  }, [activeGeneration, activeGenMessages.length, activeOptimisticTurns.length, scopeRef]);
-
   // Persist non-secret draft per scopeRef
   React.useEffect(() => {
     if (!scopeRef) return;
     saveScopedWritingDraft(scopeRef, launchDraft);
   }, [scopeRef, launchDraft]);
 
-  // Close and reset the in-place re-key panel whenever quest scope or session generation changes
+  // Close and reset the in-place re-key panel whenever quest scope, session, or generation changes
   React.useEffect(() => {
     setRekeyPopoverOpen(false);
     setRekeyPlaintext("");
@@ -638,13 +1020,25 @@ export function WritingStudioView({
     setRekeyModel("");
     setRekeyApiKeyRef("");
     setRekeyError(null);
-  }, [scopeRef, effectiveGeneration]);
+    setRenamingSession(false);
+  }, [scopeRef, effectiveSelectedSessionRef, effectiveGeneration]);
 
-  // Derive active session's bound writing metadata (for model chip & in-place re-keying!)
-  const activeSessionMeta = React.useMemo(
-    () => resolveActiveSessionWritingMeta(scopedMessages, effectiveGeneration),
-    [scopedMessages, effectiveGeneration],
-  );
+  // Derive selected writing session's bound model & config (authoritative session metadata first!)
+  const activeSessionMeta = React.useMemo(() => {
+    const cfg = selectedSessionSummary?.writing_config;
+    if (cfg) {
+      return {
+        documentType: (cfg.document_type ?? "report") as CompanionWritingRequest["document_type"],
+        includePresentation: Boolean(cfg.include_presentation),
+        taskScope: (cfg.task_scope ?? "full_document") as CompanionWritingRequest["task_scope"],
+        outputDirectory: cfg.output_directory ?? "deliverables",
+        model: cfg.model ?? ({ kind: "current" } as CompanionWritingRequest["model"]),
+        materialsCount: cfg.materials?.length ?? 0,
+        requirementsPreview: "",
+      };
+    }
+    return resolveActiveSessionWritingMeta(scopedMessages, effectiveGeneration);
+  }, [selectedSessionSummary?.writing_config, scopedMessages, effectiveGeneration]);
   const activeSessionModelLabel = React.useMemo(() => {
     if (!activeSessionMeta) return "当前研究模型";
     return describeWritingModelShort(activeSessionMeta.model, savedCredentials);
@@ -680,25 +1074,40 @@ export function WritingStudioView({
     [activeSessionTaskApi, launchDraft.model, savedCredentials],
   );
 
-  // Check if active generation has an auth failure message
+  // Check if selected writing session has an auth failure message (isolated per session!)
   const activeGenHasAuthError = React.useMemo(
     () =>
+      Boolean(selectedSessionSummary?.has_auth_error) ||
       generationMessages.some(
         (m) => m.role === "assistant" && detectAuthFailureInMessage(m),
       ),
-    [generationMessages],
+    [selectedSessionSummary?.has_auth_error, generationMessages],
   );
 
   // Scroll conversation to bottom on new turns
   React.useEffect(() => {
     const el = chatScrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [effectiveGeneration, generationMessages.length, activeGenOptimistic.length]);
+  }, [effectiveSelectedSessionRef, effectiveGeneration, generationMessages.length, activeGenOptimistic.length]);
 
   const handleTurnSettled = React.useCallback(() => {
     void data.reloadSnapshot();
     void loadWorkspaceFiles(0);
-  }, [data, loadWorkspaceFiles]);
+    if (scopeRef) {
+      void loadWritingSessions(scopeRef);
+      if (effectiveSelectedSessionRef) {
+        void loadSessionMessages(scopeRef, effectiveSelectedSessionRef);
+      }
+    }
+  }, [data, loadWorkspaceFiles, scopeRef, effectiveSelectedSessionRef, loadWritingSessions, loadSessionMessages]);
+
+  const handleSideTurnSettled = React.useCallback(() => {
+    void data.reloadSnapshot();
+    if (scopeRef && effectiveSelectedSessionRef) {
+      void loadSideSession(scopeRef, effectiveSelectedSessionRef);
+      void loadWritingSessions(scopeRef);
+    }
+  }, [data, scopeRef, effectiveSelectedSessionRef, loadSideSession, loadWritingSessions]);
 
   const previewFile = React.useMemo(
     () =>
@@ -772,21 +1181,44 @@ export function WritingStudioView({
     setLaunchError(null);
   };
 
-  /* ── Real Action 1: `+ 新建会话` (`startNewCompanionSession`) ─────── */
+  /* ── Real Action 1: `+ 新建写作会话` (Multi-Session Parallel, Never Blocked!) ── */
   const handleStartNewSession = async () => {
     if (!scopeRef || switchingSession) return;
-    if (sessionBusy) {
-      onToast(
-        "当前会话仍有回复正在排队或生成中（companion_session_busy），请等待完成后再新建会话。",
-        "caution",
-      );
-      return;
-    }
     setSwitchingSession(true);
     try {
-      const result = await adapter.startNewSession(scopeRef);
+      if (adapter.supportsConcurrentSessions && adapter.createWritingSession) {
+        const created = await adapter.createWritingSession({ scopeRef });
+        setFetchedWritingSessions((prev) => [
+          created,
+          ...prev.filter((item) => item.session_ref !== created.session_ref),
+        ]);
+        setSelectedSessionRef(created.session_ref);
+        setMessagesBySession((prev) => ({ ...prev, [created.session_ref]: [] }));
+        setViewedGeneration(null);
+        setPreviewFilePath(null);
+        setShowLaunchCard(true);
+        setSeamPopoverOpen(false);
+        setRekeyPopoverOpen(false);
+        setSideOpen(false);
+        void data.reloadSnapshot();
+        onToast(
+          `已新建独立写作会话「${created.title || "新写作会话"}」，与正在运行的其他会话并行互不阻塞。`,
+          "committed",
+        );
+        window.setTimeout(() => launchReqTextareaRef.current?.focus(), 60);
+        return;
+      }
+      if (sessionBusy) {
+        onToast(
+          "当前会话仍有回复正在排队或生成中（companion_session_busy），请等待完成后再新建会话。",
+          "caution",
+        );
+        return;
+      }
+      const result = await adapter.startNewSession(scopeRef, effectiveSelectedSessionRef);
       setSwitchedGen({
         scopeRef: result.scope_ref,
+        sessionRef: result.session_ref,
         generation: result.native_session_generation,
       });
       setViewedGeneration(null);
@@ -806,6 +1238,216 @@ export function WritingStudioView({
       void data.reloadSnapshot();
     } finally {
       setSwitchingSession(false);
+    }
+  };
+
+  const handleRenameWritingSession = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!scopeRef || !effectiveSelectedSessionRef || !adapter.renameSession || savingRename) {
+      return;
+    }
+    const trimmed = renameDraft.trim();
+    if (!trimmed) return;
+    setSavingRename(true);
+    try {
+      const updated = await adapter.renameSession({
+        scopeRef,
+        sessionRef: effectiveSelectedSessionRef,
+        title: trimmed,
+      });
+      setFetchedWritingSessions((prev) =>
+        prev.map((item) =>
+          item.session_ref === updated.session_ref ? updated : item,
+        ),
+      );
+      setRenamingSession(false);
+      onToast(`已重命名写作会话为「${updated.title ?? trimmed}」。`, "committed");
+      void data.reloadSnapshot();
+    } catch (caught) {
+      onToast(formatWritingApiError(caught), "caution");
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
+  /* ── Real `/side` Read-Only Side Thread Actions (#12c-1) ── */
+  const sendSideMessagePrompt = async (
+    promptText: string,
+    explicitParentRef?: string,
+  ) => {
+    const parentRef = explicitParentRef ?? effectiveSelectedSessionRef;
+    if (
+      !scopeRef ||
+      !parentRef ||
+      !sideChannelSeam.supported ||
+      !sideChannelSeam.sendSidePrompt
+    ) {
+      return;
+    }
+    const trimmed = promptText.trim();
+    if (!trimmed) return;
+
+    // Support typing `/fork [title]` directly inside the `/side` input box!
+    const parsedCmd = parseWritingSlashCommand(trimmed);
+    if (parsedCmd?.kind === "fork") {
+      setSideInputForParent(parentRef, "");
+      await handleForkSide(parsedCmd.title || undefined, parentRef);
+      return;
+    }
+
+    setSideSendingByParent((prev) => ({ ...prev, [parentRef]: true }));
+    setSideErrorForParent(parentRef, null);
+    try {
+      const res = await sideChannelSeam.sendSidePrompt({
+        scopeRef,
+        parentSessionRef: parentRef,
+        prompt: trimmed,
+      });
+      const interactionRef =
+        typeof res.interaction_ref === "string" ? res.interaction_ref : null;
+      setOptimisticSideTurns((prev) => [
+        ...prev,
+        {
+          localId: `opt_side_${Date.now()}`,
+          parentSessionRef: parentRef,
+          interactionRef,
+          userText: trimmed,
+          createdAt: Date.now() / 1000,
+        },
+      ]);
+      setSideInputForParent(parentRef, "");
+      void loadSideSession(scopeRef, parentRef);
+      void loadWritingSessions(scopeRef);
+    } catch (caught) {
+      setSideErrorForParent(parentRef, formatWritingApiError(caught));
+    } finally {
+      setSideSendingByParent((prev) => ({ ...prev, [parentRef]: false }));
+    }
+  };
+
+  const handleSendSide = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!effectiveSelectedSessionRef || sideSending || sideClearing || sideForking) {
+      return;
+    }
+    await sendSideMessagePrompt(sideInput, effectiveSelectedSessionRef);
+  };
+
+  const handleClearSide = async () => {
+    const parentRef = effectiveSelectedSessionRef;
+    if (
+      !scopeRef ||
+      !parentRef ||
+      !sideChannelSeam.clearSideThread ||
+      sideClearingByParent[parentRef]
+    ) {
+      return;
+    }
+    setSideClearingByParent((prev) => ({ ...prev, [parentRef]: true }));
+    setSideErrorForParent(parentRef, null);
+    try {
+      await sideChannelSeam.clearSideThread({
+        scopeRef,
+        parentSessionRef: parentRef,
+      });
+      if (selectedSessionRefLive.current === parentRef) {
+        sideAbortRef.current?.abort();
+      }
+      setSideSessionByParent((prev) => ({ ...prev, [parentRef]: null }));
+      setSideMessagesByParent((prev) => ({ ...prev, [parentRef]: [] }));
+      setOptimisticSideTurns((prev) =>
+        prev.filter((t) => t.parentSessionRef !== parentRef),
+      );
+      setSideInputForParent(parentRef, "");
+      void loadWritingSessions(scopeRef);
+      void data.reloadSnapshot();
+      onToast("已清空并销毁本次 /side 只读旁支，主写作会话未受影响。", "committed");
+    } catch (caught) {
+      setSideErrorForParent(parentRef, formatWritingApiError(caught));
+    } finally {
+      setSideClearingByParent((prev) => ({ ...prev, [parentRef]: false }));
+    }
+  };
+
+  const handleBackfillFromSide = (sideReplyText: string) => {
+    if (showLaunchCard) {
+      patchDraft({
+        requirements: appendBackfillToMainInput(
+          launchDraft.requirements,
+          sideReplyText,
+        ),
+      });
+      onToast("已回填至写作要求输入框，请审阅修改后再手动提交。", "committed");
+      window.setTimeout(() => launchReqTextareaRef.current?.focus(), 50);
+      return;
+    }
+    setFollowUpInputForKey(activeDraftKey, (prev) =>
+      appendBackfillToMainInput(prev, sideReplyText),
+    );
+    onToast("已回填至主输入框，请审阅修改后再手动发送。", "committed");
+    window.setTimeout(() => chatTextareaRef.current?.focus(), 50);
+  };
+
+  const handleForkSide = async (
+    customTitle?: string,
+    explicitParentRef?: string,
+  ) => {
+    const parentRef = explicitParentRef ?? effectiveSelectedSessionRef;
+    if (
+      !scopeRef ||
+      !parentRef ||
+      !sideChannelSeam.promoteToSession ||
+      sideForkingByParent[parentRef]
+    ) {
+      return;
+    }
+    setSideForkingByParent((prev) => ({ ...prev, [parentRef]: true }));
+    setSideErrorForParent(parentRef, null);
+    try {
+      const promoted = await sideChannelSeam.promoteToSession({
+        scopeRef,
+        parentSessionRef: parentRef,
+        title: customTitle ?? null,
+      });
+      const carriedMessages = (sideMessagesByParent[parentRef] ?? []).map((msg) => ({
+        ...msg,
+        session_ref: promoted.session_ref,
+        session_kind: "writing" as const,
+      }));
+      // Free original parent's side slot cleanly without touching other sessions' drafts!
+      setSideSessionByParent((prev) => ({ ...prev, [parentRef]: null }));
+      setSideMessagesByParent((prev) => ({ ...prev, [parentRef]: [] }));
+      setOptimisticSideTurns((prev) =>
+        prev.filter((t) => t.parentSessionRef !== parentRef),
+      );
+      setSideInputForParent(parentRef, "");
+      setFetchedWritingSessions((prev) => [
+        promoted,
+        ...prev.filter((item) => item.session_ref !== promoted.session_ref),
+      ]);
+      if (carriedMessages.length > 0) {
+        setMessagesBySession((prev) => ({
+          ...prev,
+          [promoted.session_ref]: carriedMessages,
+        }));
+      }
+      if (selectedSessionRefLive.current === parentRef) {
+        setSideOpen(false);
+        initializedViewKeyRef.current = `${scopeRef}:${promoted.session_ref}`;
+        setSelectedSessionRef(promoted.session_ref);
+        setShowLaunchCard(false);
+      }
+      void loadSessionMessages(scopeRef, promoted.session_ref);
+      void loadWritingSessions(scopeRef);
+      void data.reloadSnapshot();
+      onToast(
+        `已将旁支转为独立正式写作会话「${promoted.title || "独立分支"}」，原旁支槽已清空。`,
+        "committed",
+      );
+    } catch (caught) {
+      setSideErrorForParent(parentRef, formatWritingApiError(caught));
+    } finally {
+      setSideForkingByParent((prev) => ({ ...prev, [parentRef]: false }));
     }
   };
 
@@ -968,6 +1610,7 @@ export function WritingStudioView({
     try {
       const result = await provisionCompanionContentCredential({
         scope_ref: scopeRef,
+        ...(effectiveSelectedSessionRef ? { session_ref: effectiveSelectedSessionRef } : {}),
         endpoint: rekeyEndpoint.trim(),
         model: rekeyModel.trim(),
         api_key: rekeyPlaintext,
@@ -1008,7 +1651,7 @@ export function WritingStudioView({
   /* ── Real Action 4: Submit Writing Launch (`sendCompanionMessage` + `writing_request`) ── */
   const handleLaunchWriting = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!scopeRef || submitGuardRef.current) return;
+    if (!scopeRef || launchSubmitGuardRef.current) return;
 
     const reqText = launchDraft.requirements.trim();
     if (!reqText) {
@@ -1019,7 +1662,7 @@ export function WritingStudioView({
       setLaunchError("单次写作要求不能超过 12,000 字。");
       return;
     }
-    if (sessionBusy) {
+    if (!adapter.supportsConcurrentSessions && sessionBusy) {
       setLaunchError(
         "当前会话仍有回复正在排队或生成中（companion_session_busy），请等待完成后再提交新写作任务。",
       );
@@ -1068,7 +1711,7 @@ export function WritingStudioView({
       }
     }
 
-    submitGuardRef.current = true;
+    launchSubmitGuardRef.current = true;
     setSendingLaunch(true);
     setLaunchError(null);
     setLaunchNotice(null);
@@ -1124,26 +1767,49 @@ export function WritingStudioView({
         output_directory: launchDraft.output_directory?.trim() || null,
       };
 
+      // Reuse current empty writing session if idle; otherwise let backend create a dedicated parallel writing session!
+      const targetLaunchSessionRef =
+        adapter.supportsExplicitSessionRef &&
+        effectiveSelectedSessionRef &&
+        selectedSessionSummary &&
+        selectedSessionSummary.turn_count === 0 &&
+        !sessionBusy
+          ? effectiveSelectedSessionRef
+          : null;
+
       const response = await adapter.sendWritingLaunch({
         scopeRef,
+        sessionRef: targetLaunchSessionRef,
         requirements: fullPrompt,
         writingRequest,
       });
 
       const interactionRef =
         typeof response.interaction_ref === "string" ? response.interaction_ref : null;
+      const resolvedSessionRef =
+        typeof response.session_ref === "string"
+          ? response.session_ref
+          : targetLaunchSessionRef;
       const nextGen =
         typeof response.native_session_generation === "number"
           ? response.native_session_generation
           : activeGeneration;
 
-      setSwitchedGen({ scopeRef, generation: nextGen });
+      if (resolvedSessionRef) {
+        setSelectedSessionRef(resolvedSessionRef);
+      }
+      setSwitchedGen({
+        scopeRef,
+        sessionRef: resolvedSessionRef,
+        generation: nextGen,
+      });
       setViewedGeneration(null);
       setOptimisticTurns((prev) => [
         ...prev,
         {
           localId: `opt_launch_${Date.now()}`,
           scopeRef,
+          sessionRef: resolvedSessionRef,
           generation: nextGen,
           interactionRef,
           userText: fullPrompt,
@@ -1168,6 +1834,10 @@ export function WritingStudioView({
       setPreviewFilePath(null);
       onToast("已提交写作任务，正在当前写作会话中流式生成。", "committed");
       void data.reloadSnapshot();
+      void loadWritingSessions(scopeRef);
+      if (resolvedSessionRef) {
+        void loadSessionMessages(scopeRef, resolvedSessionRef);
+      }
     } catch (caught) {
       const msg = formatWritingApiError(caught);
       setLaunchError(msg);
@@ -1175,7 +1845,7 @@ export function WritingStudioView({
         void data.reloadSnapshot();
       }
     } finally {
-      submitGuardRef.current = false;
+      launchSubmitGuardRef.current = false;
       setSendingLaunch(false);
     }
   };
@@ -1183,38 +1853,77 @@ export function WritingStudioView({
   /* ── Real Action 5: Follow-Up Revision Turn (inherits `writing_model_json`) ── */
   const handleSendFollowUp = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!scopeRef || isViewingHistory || submitGuardRef.current) return;
+    const targetSessionRef = effectiveSelectedSessionRef;
+    const targetDraftKey = activeDraftKey;
+    if (!scopeRef || isViewingHistory || followUpSubmitGuardRef.current[targetDraftKey]) {
+      return;
+    }
     const cleaned = followUpInput.trim();
     if (!cleaned) return;
 
-    // Honest interception of `/side` / `/btw` when not yet backed by Ticket 1b
-    if (/^\/(side|btw)\b/i.test(cleaned) && !sideChannelSeam.supported) {
-      setFollowUpError(sideChannelSeam.unavailableReason);
+    const slashCmd = parseWritingSlashCommand(cleaned);
+    if (slashCmd?.kind === "side") {
+      if (!sideChannelSeam.supported) {
+        setFollowUpErrorForKey(targetDraftKey, sideChannelSeam.unavailableReason);
+        return;
+      }
+      if (!targetSessionRef) {
+        setFollowUpErrorForKey(
+          targetDraftKey,
+          "请先发起或选择一个正式写作会话，再开启 /side 旁支对话。",
+        );
+        return;
+      }
+      setFollowUpInputForKey(targetDraftKey, "");
+      setFollowUpErrorForKey(targetDraftKey, null);
+      setSideOpen(true);
+      if (slashCmd.prompt) {
+        await sendSideMessagePrompt(slashCmd.prompt, targetSessionRef);
+      }
       return;
     }
 
-    // Native `/new` shortcut delegates cleanly to real `startNewCompanionSession`
-    if (/^\/new$/i.test(cleaned)) {
-      setFollowUpInput("");
+    if (slashCmd?.kind === "fork") {
+      if (!sideChannelSeam.supported || !activeSideSession || !targetSessionRef) {
+        setFollowUpErrorForKey(
+          targetDraftKey,
+          "当前没有活跃的 /side 旁支对话可供转换。",
+        );
+        return;
+      }
+      setFollowUpInputForKey(targetDraftKey, "");
+      await handleForkSide(slashCmd.title || undefined, targetSessionRef);
+      return;
+    }
+
+    // Native `/new` shortcut creates a new parallel writing session cleanly
+    if (slashCmd?.kind === "new") {
+      setFollowUpInputForKey(targetDraftKey, "");
       await handleStartNewSession();
       return;
     }
 
+    const capturedAttachments = [...attachedPaths];
     const composed =
-      attachedPaths.length > 0
-        ? `${cleaned}\n\n[关联工作空间文件：${attachedPaths.join("、")}]`
+      capturedAttachments.length > 0
+        ? `${cleaned}\n\n[关联工作空间文件：${capturedAttachments.join("、")}]`
         : cleaned;
 
-    submitGuardRef.current = true;
-    setSendingFollowUp(true);
-    setFollowUpError(null);
+    followUpSubmitGuardRef.current[targetDraftKey] = true;
+    setSendingFollowUpBySession((prev) => ({ ...prev, [targetDraftKey]: true }));
+    setFollowUpErrorForKey(targetDraftKey, null);
     try {
       const response = await adapter.sendFollowUpTurn({
         scopeRef,
+        sessionRef: targetSessionRef,
         message: composed,
       });
       const interactionRef =
         typeof response.interaction_ref === "string" ? response.interaction_ref : null;
+      const resolvedSessionRef =
+        typeof response.session_ref === "string"
+          ? response.session_ref
+          : targetSessionRef;
       const turnGen =
         typeof response.native_session_generation === "number"
           ? response.native_session_generation
@@ -1225,23 +1934,27 @@ export function WritingStudioView({
         {
           localId: `opt_turn_${Date.now()}`,
           scopeRef,
+          sessionRef: resolvedSessionRef,
           generation: turnGen,
           interactionRef,
           userText: composed,
           createdAt: Date.now() / 1000,
         },
       ]);
-      setFollowUpInput("");
-      setAttachedPaths([]);
+      setFollowUpInputForKey(targetDraftKey, "");
+      setAttachedPathsForKey(targetDraftKey, []);
       void data.reloadSnapshot();
+      if (resolvedSessionRef) {
+        void loadSessionMessages(scopeRef, resolvedSessionRef);
+      }
     } catch (caught) {
-      setFollowUpError(formatWritingApiError(caught));
+      setFollowUpErrorForKey(targetDraftKey, formatWritingApiError(caught));
       if (caught instanceof ProductError && caught.code === "companion_session_busy") {
         void data.reloadSnapshot();
       }
     } finally {
-      submitGuardRef.current = false;
-      setSendingFollowUp(false);
+      followUpSubmitGuardRef.current[targetDraftKey] = false;
+      setSendingFollowUpBySession((prev) => ({ ...prev, [targetDraftKey]: false }));
     }
   };
 
@@ -1264,8 +1977,11 @@ export function WritingStudioView({
       return;
     }
 
-    setAttachedPaths((prev) => (prev.includes(file.path) ? prev : [...prev, file.path]));
-    setFollowUpInput((prev) => {
+    const targetDraftKey = activeDraftKey;
+    setAttachedPathsForKey(targetDraftKey, (prev) =>
+      prev.includes(file.path) ? prev : [...prev, file.path],
+    );
+    setFollowUpInputForKey(targetDraftKey, (prev) => {
       if (prev.includes(file.path)) return prev;
       return prev.trim()
         ? `${prev}\n请结合 ${file.path} 继续修订：`
@@ -1329,110 +2045,194 @@ export function WritingStudioView({
           data-testid="p4-top-status-strip"
           className="shrink-0 border-b border-mr-divider bg-mr-surface-subtle/55 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2"
         >
-          {/* Left Cluster: Session Indicator/History + New Session + Launch/Chat Switch + Deliverables Drawer */}
+          {/* Left Cluster: Real Multi-Session Switcher + Rename + New Session + Launch/Chat Switch + Deliverables Drawer */}
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
+            {renamingSession && effectiveSelectedSessionRef ? (
+              <form
+                onSubmit={(e) => void handleRenameWritingSession(e)}
+                className="flex items-center gap-1.5"
+              >
+                <label className="w-[200px]">
+                  <span className="sr-only">重命名写作会话</span>
+                  <Input
+                    data-testid="p4-rename-input"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    placeholder="输入写作会话名称"
+                    maxLength={160}
+                    autoFocus
+                    className="h-8 text-[12px]"
+                  />
+                </label>
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="brand"
+                  loading={savingRename}
+                  className="h-8 px-2.5 text-[12px]"
+                >
+                  保存
+                </Button>
+                <Button
                   type="button"
-                  data-testid="p4-session-switcher"
-                  className="inline-flex h-8 max-w-[300px] items-center gap-2 rounded-[10px] border border-mr-border bg-white px-2.5 text-[13px] font-semibold text-mr-ink hover:border-mr-accent-border hover:bg-mr-accent-soft/30 transition-colors cursor-pointer"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setRenamingSession(false)}
+                  className="h-8 px-2 text-[12px]"
                 >
-                  <ActiveDocIcon
-                    className="h-3.5 w-3.5 text-mr-accent-fg-soft shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">
-                    {isViewingHistory
-                      ? `历史只读 · 会话 ${effectiveGeneration}`
-                      : `当前会话 ${activeGeneration}`}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "inline-block h-2 w-2 rounded-full shrink-0",
-                      isViewingHistory
-                        ? "bg-mr-ink-muted"
-                        : sessionBusy
-                          ? cn("bg-[#159987]", !stillMotion && "animate-pulse")
-                          : "bg-[#4B44C4]/75",
-                    )}
-                  />
-                  <ChevronDown
-                    className="h-3.5 w-3.5 text-mr-ink-muted shrink-0"
-                    aria-hidden="true"
-                  />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-[340px]">
-                <DropdownMenuLabel className="flex items-center justify-between gap-2">
-                  <span>{adapter.discloseBoundaryLabel}</span>
-                  <Badge tone={sessionBusy ? "running" : "neutral"}>
-                    {sessionBusy ? "当前执笔中" : "空闲可切换"}
-                  </Badge>
-                </DropdownMenuLabel>
-                <DropdownMenuSeparator />
-                {nativeSessionHistory.map((item) => {
-                  const isActive = item.generation === activeGeneration;
-                  const isSelected = item.generation === effectiveGeneration;
-                  const turnCount = scopedMessages.filter(
-                    (m) => (m.native_session_generation ?? 1) === item.generation,
-                  ).length;
-                  return (
-                    <DropdownMenuItem
-                      key={item.generation}
-                      data-testid={`p4-session-gen-${item.generation}`}
-                      onSelect={() => {
-                        setViewedGeneration(isActive ? null : item.generation);
-                        setPreviewFilePath(null);
-                        if (!isActive) {
-                          setShowLaunchCard(false);
-                        }
-                      }}
-                      className={cn(
-                        "flex items-start justify-between gap-2 py-2",
-                        isSelected && "bg-mr-accent-soft/75",
-                      )}
+                  取消
+                </Button>
+              </form>
+            ) : (
+              <>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid="p4-session-switcher"
+                      className="inline-flex h-8 max-w-[300px] items-center gap-2 rounded-[10px] border border-mr-border bg-white px-2.5 text-[13px] font-semibold text-mr-ink hover:border-mr-accent-border hover:bg-mr-accent-soft/30 transition-colors cursor-pointer"
                     >
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[13px] font-semibold text-mr-ink">
-                            会话 {item.generation}
-                          </span>
-                          <Badge tone={isActive ? "accent" : "neutral"}>
-                            {isActive ? "当前活跃" : "历史只读"}
-                          </Badge>
-                        </div>
-                        <div className="text-[12px] text-mr-ink-muted truncate mr-tabular">
-                          {turnCount > 0 ? `${turnCount} 条记录` : "尚未发出消息"}
-                          {item.created_at
-                            ? ` · ${formatCompanionTimestamp(item.created_at)}`
-                            : ""}
-                        </div>
-                      </div>
-                      {isSelected ? (
-                        <Check
-                          className="mt-0.5 h-4 w-4 text-mr-accent-fg-soft shrink-0"
-                          aria-hidden="true"
-                        />
+                      <ActiveDocIcon
+                        className="h-3.5 w-3.5 text-mr-accent-fg-soft shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">
+                        {selectedSessionSummary?.title?.trim() ||
+                          (effectiveSelectedSessionRef
+                            ? "写作会话"
+                            : "新建写作会话")}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "inline-block h-2 w-2 rounded-full shrink-0",
+                          sessionBusy
+                            ? cn("bg-[#159987]", !stillMotion && "animate-pulse")
+                            : "bg-[#4B44C4]/75",
+                        )}
+                      />
+                      {otherBusyWritingCount > 0 ? (
+                        <Badge tone="running" className="text-[12px]">
+                          +{otherBusyWritingCount} 并行
+                        </Badge>
                       ) : null}
+                      <ChevronDown
+                        className="h-3.5 w-3.5 text-mr-ink-muted shrink-0"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-[340px]">
+                    <DropdownMenuLabel className="flex items-center justify-between gap-2">
+                      <span>{adapter.discloseBoundaryLabel}</span>
+                      <Badge tone="neutral">{writingSessions.length} 个写作会话</Badge>
+                    </DropdownMenuLabel>
+                    <DropdownMenuSeparator />
+                    {writingSessions.length === 0 ? (
+                      <div className="px-2.5 py-2 text-[12px] text-mr-ink-muted">
+                        尚未创建写作会话，填写下方要求发起或点击「+ 新建会话」。
+                      </div>
+                    ) : (
+                      writingSessions.map((item) => {
+                        const isSelected =
+                          item.session_ref === effectiveSelectedSessionRef;
+                        const docMeta = item.writing_config?.document_type
+                          ? WRITING_DOCUMENT_TYPE_META[
+                              item.writing_config.document_type
+                            ]
+                          : null;
+                        return (
+                          <DropdownMenuItem
+                            key={item.session_ref}
+                            data-testid={`p4-session-item-${item.session_ref}`}
+                            onSelect={() => {
+                              initializedViewKeyRef.current = `${scopeRef}:${item.session_ref}`;
+                              setSelectedSessionRef(item.session_ref);
+                              setViewedGeneration(null);
+                              setPreviewFilePath(null);
+                              setShowLaunchCard(item.turn_count === 0 && !item.is_busy);
+                            }}
+                            className={cn(
+                              "flex items-start justify-between gap-2 py-2",
+                              isSelected && "bg-mr-accent-soft/75",
+                            )}
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  aria-hidden="true"
+                                  className={cn(
+                                    "inline-block h-2 w-2 rounded-full shrink-0",
+                                    item.is_busy
+                                      ? "bg-[#159987]"
+                                      : "bg-[#4B44C4]/50",
+                                  )}
+                                />
+                                <span className="text-[13px] font-semibold text-mr-ink truncate">
+                                  {item.title?.trim() || "写作会话"}
+                                </span>
+                                {docMeta ? (
+                                  <Badge tone="neutral">{docMeta.shortLabel}</Badge>
+                                ) : null}
+                                {item.is_busy ? (
+                                  <Badge tone="running">执笔中</Badge>
+                                ) : null}
+                                {item.has_auth_error ? (
+                                  <Badge tone="caution">密钥异常</Badge>
+                                ) : null}
+                              </div>
+                              <div className="text-[12px] text-mr-ink-muted truncate mr-tabular">
+                                {item.turn_count > 0
+                                  ? `${item.turn_count} 轮对话`
+                                  : "尚未开始写作"}
+                                {item.active_side_session ? " · 含 /side 旁支" : ""}
+                                {item.updated_at
+                                  ? ` · ${formatCompanionTimestamp(item.updated_at)}`
+                                  : ""}
+                              </div>
+                            </div>
+                            {isSelected ? (
+                              <Check
+                                className="mt-0.5 h-4 w-4 text-mr-accent-fg-soft shrink-0"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                          </DropdownMenuItem>
+                        );
+                      })
+                    )}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      disabled={switchingSession}
+                      data-testid="p4-dropdown-new-session-btn"
+                      onSelect={() => void handleStartNewSession()}
+                      className="gap-2 font-semibold text-mr-accent-fg-soft"
+                    >
+                      <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>新建并行写作会话</span>
                     </DropdownMenuItem>
-                  );
-                })}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  disabled={sessionBusy || switchingSession}
-                  data-testid="p4-dropdown-new-session-btn"
-                  onSelect={() => void handleStartNewSession()}
-                  className="gap-2 font-semibold text-mr-accent-fg-soft"
-                >
-                  <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>
-                    {sessionBusy ? "等待当前回复完成后可新建会话" : "新建会话（/new）"}
-                  </span>
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+
+                {effectiveSelectedSessionRef && selectedSessionSummary && adapter.renameSession ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="p4-rename-btn"
+                    aria-label="重命名当前写作会话"
+                    title="重命名当前写作会话"
+                    onClick={() => {
+                      setRenameDraft(selectedSessionSummary.title ?? "");
+                      setRenamingSession(true);
+                    }}
+                    className="h-8 w-8 p-0 shrink-0"
+                  >
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                ) : null}
+              </>
+            )}
 
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1441,9 +2241,9 @@ export function WritingStudioView({
                     size="sm"
                     variant="outline"
                     data-testid="p4-new-session-btn"
-                    disabled={sessionBusy || switchingSession}
+                    disabled={switchingSession}
                     loading={switchingSession}
-                    loadingText="切换中…"
+                    loadingText="新建中…"
                     onClick={() => void handleStartNewSession()}
                     className="h-8 px-2.5 text-[12px] shrink-0"
                   >
@@ -1453,9 +2253,7 @@ export function WritingStudioView({
                 </span>
               </TooltipTrigger>
               <TooltipContent>
-                {sessionBusy
-                  ? "当前会话仍有回复排队或执行中（companion_session_busy），请等待完成后再新建会话"
-                  : "开启新写作会话（/new），保留同一项目共享文件夹并可只读回看历史会话"}
+                新建独立并行写作会话（与其他写作及研究助手完全互不阻塞，共用同一项目工作区）
               </TooltipContent>
             </Tooltip>
 
@@ -1515,8 +2313,45 @@ export function WritingStudioView({
             ) : null}
           </div>
 
-          {/* Right Cluster: Model / In-Place Re-Key + Honest Route A Capabilities Disclosure */}
+          {/* Right Cluster: `/side` Toggle + Model / In-Place Re-Key + Honest Snapshot & Mode Disclosure */}
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {sideChannelSeam.supported ? (
+              <button
+                type="button"
+                data-testid="p4-side-toggle-btn"
+                aria-expanded={sideOpen}
+                disabled={!effectiveSelectedSessionRef}
+                onClick={() => {
+                  setSideOpen((prev) => !prev);
+                }}
+                title={
+                  effectiveSelectedSessionRef
+                    ? "开关临时只读旁支对话（/side），与主写作并行不改稿"
+                    : "先发起或选择一个写作会话后可开启 /side 旁支"
+                }
+                className={cn(
+                  "inline-flex h-8 items-center gap-1.5 rounded-[10px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                  sideOpen
+                    ? "border-mr-accent bg-mr-accent-soft text-mr-accent-fg-soft font-semibold"
+                    : "border-mr-border bg-white text-mr-ink-secondary hover:bg-mr-surface-subtle",
+                )}
+              >
+                <PanelRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>侧边对话 /side</span>
+                {sideBusy || activeSideSession ? (
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "inline-block h-2 w-2 rounded-full shrink-0",
+                      sideBusy
+                        ? cn("bg-[#159987]", !stillMotion && "animate-pulse")
+                        : "bg-[#4B44C4]/75",
+                    )}
+                  />
+                ) : null}
+              </button>
+            ) : null}
+
             <button
               type="button"
               data-testid="p4-model-rekey-btn"
@@ -1608,7 +2443,9 @@ export function WritingStudioView({
               </li>
               <li>
                 <strong className="text-mr-ink">侧边旁支对话（/side）：</strong>
-                {sideChannelSeam.unavailableReason}
+                {sideChannelSeam.supported
+                  ? "已启用临时只读旁支对话，与主写作并行运行、不改写磁盘成稿，支持清空即焚、一键回填主输入框及 /fork 转为独立正式写作会话。"
+                  : sideChannelSeam.unavailableReason}
               </li>
             </ul>
           </div>
@@ -1746,11 +2583,12 @@ export function WritingStudioView({
           </div>
         ) : null}
 
-        {/* ── Primary Full-Width Canvas ── */}
+        {/* ── Primary Full-Width Canvas (+ Docked Right `/side` Read-Only Split Pane on Desktop) ── */}
         <div
           data-testid="p4-main-canvas"
-          className="flex flex-1 min-w-0 min-h-0 flex-col bg-white overflow-hidden"
+          className="flex flex-1 min-w-0 min-h-0 flex-row bg-white overflow-hidden"
         >
+          <div className="flex flex-1 min-w-0 min-h-0 flex-col bg-white overflow-hidden">
           {previewFile ? (
             <WritingFilePreviewPane
               file={previewFile}
@@ -2956,7 +3794,7 @@ export function WritingStudioView({
                               type="button"
                               aria-label={`移除关联成稿 ${path}`}
                               onClick={() =>
-                                setAttachedPaths((prev) =>
+                                setAttachedPathsForKey(activeDraftKey, (prev) =>
                                   prev.filter((p) => p !== path),
                                 )
                               }
@@ -2978,7 +3816,9 @@ export function WritingStudioView({
                         <button
                           type="button"
                           aria-label="关闭提示"
-                          onClick={() => setFollowUpError(null)}
+                          onClick={() =>
+                            setFollowUpErrorForKey(activeDraftKey, null)
+                          }
                           className="shrink-0 cursor-pointer"
                         >
                           <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2995,8 +3835,10 @@ export function WritingStudioView({
                           data-testid="p4-chat-input"
                           value={followUpInput}
                           onChange={(e) => {
-                            setFollowUpInput(e.target.value);
-                            if (followUpError) setFollowUpError(null);
+                            setFollowUpInputForKey(activeDraftKey, e.target.value);
+                            if (followUpError) {
+                              setFollowUpErrorForKey(activeDraftKey, null);
+                            }
                           }}
                           onKeyDown={(e) => {
                             if (
@@ -3030,7 +3872,7 @@ export function WritingStudioView({
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-mr-ink-muted">
                       <span>
-                        Enter 发送 · Shift+Enter 换行 · 后续追问自动沿用当前会话写作模型（
+                        Enter 发送 · Shift+Enter 换行 · 输入 <code className="font-mono">/side</code> 可直接开启只读旁支 · 自动沿用当前会话模型（
                         {activeSessionModelLabel}）
                       </span>
                       <span>
@@ -3045,7 +3887,81 @@ export function WritingStudioView({
               ) : null}
             </>
           )}
+          </div>
+
+          {/* Desktop Docked `/side` Read-Only Split Pane (parallel alongside main writing!) */}
+          {sideOpen &&
+          isDesktopViewport &&
+          sideChannelSeam.supported &&
+          effectiveSelectedSessionRef ? (
+            <div className="flex w-[380px] xl:w-[420px] shrink-0 min-h-0 flex-col">
+              <WritingSideThreadPane
+                scopeRef={scopeRef}
+                parentSessionTitle={selectedSessionSummary?.title?.trim() || "当前写作会话"}
+                sideSession={activeSideSession}
+                messages={activeSideMessages}
+                optimisticTurns={activeSideOptimistic}
+                sideInput={sideInput}
+                onSideInputChange={(v) => {
+                  setSideInputForParent(effectiveSelectedSessionRef, v);
+                  if (sideError) {
+                    setSideErrorForParent(effectiveSelectedSessionRef, null);
+                  }
+                }}
+                sending={sideSending}
+                clearing={sideClearing}
+                forking={sideForking}
+                error={sideError}
+                onDismissError={() =>
+                  setSideErrorForParent(effectiveSelectedSessionRef, null)
+                }
+                stillMotion={stillMotion}
+                onSend={(e) => void handleSendSide(e)}
+                onClear={() => void handleClearSide()}
+                onFork={() => void handleForkSide()}
+                onBackfill={handleBackfillFromSide}
+                onSettled={handleSideTurnSettled}
+                onClose={() => setSideOpen(false)}
+              />
+            </div>
+          ) : null}
         </div>
+
+        {/* Narrow-viewport Sheet fallback for `/side` (< 1024px; never portals on desktop!) */}
+        {!isDesktopViewport && sideChannelSeam.supported && effectiveSelectedSessionRef ? (
+          <Sheet open={sideOpen} onOpenChange={setSideOpen}>
+            <SheetContent side="right" className="p-0 flex flex-col">
+              <WritingSideThreadPane
+                scopeRef={scopeRef}
+                parentSessionTitle={selectedSessionSummary?.title?.trim() || "当前写作会话"}
+                sideSession={activeSideSession}
+                messages={activeSideMessages}
+                optimisticTurns={activeSideOptimistic}
+                sideInput={sideInput}
+                onSideInputChange={(v) => {
+                  setSideInputForParent(effectiveSelectedSessionRef, v);
+                  if (sideError) {
+                    setSideErrorForParent(effectiveSelectedSessionRef, null);
+                  }
+                }}
+                sending={sideSending}
+                clearing={sideClearing}
+                forking={sideForking}
+                error={sideError}
+                onDismissError={() =>
+                  setSideErrorForParent(effectiveSelectedSessionRef, null)
+                }
+                stillMotion={stillMotion}
+                onSend={(e) => void handleSendSide(e)}
+                onClear={() => void handleClearSide()}
+                onFork={() => void handleForkSide()}
+                onBackfill={handleBackfillFromSide}
+                onSettled={handleSideTurnSettled}
+                onClose={() => setSideOpen(false)}
+              />
+            </SheetContent>
+          </Sheet>
+        ) : null}
 
         {/* ── Collapsible Left Shared Workspace Deliverables Drawer (`fetchCompanionFiles`) ── */}
         <Sheet open={filesDrawerOpen} onOpenChange={setFilesDrawerOpen}>

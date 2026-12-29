@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from typing import Callable, Protocol, cast
 
 from sqlalchemy import text
+
+from meta_research.companion import (
+    DEFAULT_SIDE_THREAD_INITIALIZER,
+    SideThreadInitializer,
+)
+from meta_research.companion_writing import default_writing_output_directory
 
 from meta_research.human_guidance import GUIDANCE_DOCUMENT_MAX_BYTES
 from meta_research.control_contract import validate_control_payload
@@ -84,7 +91,125 @@ _HARD_COMMAND_KINDS = {
     "research_control",
 }
 _MAX_PENDING_COMPANION_TURNS = 64
+_SNAPSHOT_COMPANION_TURN_LIMIT = 100
+_SIDE_PARENT_RECENT_TURNS = 6
+_SIDE_EXCERPT_MAX_CHARS = 600
+_AUTH_FAILURE_REASON_CODES = frozenset({
+    "authentication_failed",
+    "authorization_denied",
+    "content_model_credential_unavailable",
+    "content_model_credential_scope_denied",
+    "writing_credential_not_saved",
+})
 COMPANION_CONTEXT_MAX_BYTES = 256 * 1024
+
+
+def _session_title(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise OwnerConflict("companion_session_title_invalid")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 160:
+        raise OwnerConflict("companion_session_title_invalid")
+    _reject_secret_content(cleaned)
+    return cleaned
+
+
+def _default_writing_title(writing_request: dict[str, object] | None) -> str:
+    doc_type = (
+        writing_request.get("document_type")
+        if isinstance(writing_request, dict)
+        else None
+    )
+    if doc_type == "paper":
+        return "论文写作"
+    if doc_type == "presentation":
+        return "演示文稿"
+    return "研究报告"
+
+
+def _decode_writing_config(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        decoded = decoded_object(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _bounded_excerpt(value: object, limit: int = _SIDE_EXCERPT_MAX_CHARS) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(value.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 1)] + "…"
+
+
+def _flatten_turns_to_messages(
+    scope_ref: str,
+    turns: list[dict[str, object]],
+    *,
+    session_kind_by_ref: dict[str, str] | None = None,
+) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = []
+    for turn in turns:
+        interaction_ref = cast(str, turn["interaction_ref"])
+        session_ref = cast(str | None, turn.get("session_ref"))
+        context_projection = (
+            {}
+            if "view_context" not in turn
+            else {"view_context": turn["view_context"]}
+        )
+        native_projection = {
+            name: turn[name]
+            for name in ("native_session_generation", "native_session_ref")
+        }
+        session_projection: dict[str, object] = {}
+        if session_ref is not None:
+            session_projection["session_ref"] = session_ref
+            if session_kind_by_ref and session_ref in session_kind_by_ref:
+                session_projection["session_kind"] = session_kind_by_ref[session_ref]
+        messages.append(
+            {
+                "message_ref": f"{interaction_ref}:user",
+                "scope_ref": scope_ref,
+                "ordinal": turn["ordinal"],
+                "role": "user",
+                "content": turn["message"],
+                **(
+                    {}
+                    if "display_message" not in turn
+                    else {"display_message": turn["display_message"]}
+                ),
+                "status": "completed",
+                "created_at": turn["created_at"],
+                **context_projection,
+                **native_projection,
+                **session_projection,
+            }
+        )
+        assistant_status = cast(str, turn["assistant_status"])
+        messages.append(
+            {
+                "message_ref": f"{interaction_ref}:assistant",
+                "scope_ref": scope_ref,
+                "ordinal": turn["ordinal"],
+                "role": "assistant",
+                "content": turn["assistant_content"] or "",
+                "status": assistant_status,
+                "created_at": turn["updated_at"],
+                "reason": turn["reason"],
+                **context_projection,
+                **native_projection,
+                **session_projection,
+            }
+        )
+    return messages
 
 
 class ExternalRootTaskScopeOwner(Protocol):
@@ -279,6 +404,8 @@ class SQLiteHumanCollaborationLadder:
         runtime_protection: RuntimeProtection | None = None,
         agent_runtime: ExternalRootTaskScopeOwner | None = None,
         rg_overview_builder: Callable[..., dict[str, object]] | None = None,
+        side_thread_initializer: SideThreadInitializer | None = None,
+        deliverables_lister: Callable[[str, str], list[str]] | None = None,
     ) -> None:
         self._database = database
         self._feed = feed
@@ -288,6 +415,13 @@ class SQLiteHumanCollaborationLadder:
         self._runtime_protection = runtime_protection
         self._agent_runtime = agent_runtime
         self._rg_overview_builder = rg_overview_builder
+        self._side_thread_initializer: SideThreadInitializer = (
+            side_thread_initializer or DEFAULT_SIDE_THREAD_INITIALIZER
+        )
+        self._deliverables_lister = deliverables_lister
+        self._in_flight_lock = threading.Lock()
+        self._in_flight_interactions: set[str] = set()
+        self._in_flight_sessions: set[str] = set()
         with self._database.write() as connection:
             recovered = connection.execute(
                 text(
@@ -364,6 +498,78 @@ class SQLiteHumanCollaborationLadder:
             )
         return True
 
+    def _insert_companion_session_row(
+        self,
+        connection,
+        scope_ref: str,
+        *,
+        session_ref: str | None = None,
+        native_session_ref: str | None = None,
+        session_kind: str = "assistant",
+        title: str | None = None,
+        is_primary: bool = False,
+        parent_session_ref: str | None = None,
+        writing_config: dict[str, object] | None = None,
+    ) -> str:
+        resolved_ref = session_ref or new_ref("companion_session")
+        now = time.time()
+        connection.execute(
+            text(
+                "INSERT INTO hc_companion_sessions (session_ref, scope_ref, "
+                "native_session_ref, status, created_at, updated_at, "
+                "session_kind, title, is_primary, parent_session_ref, "
+                "forked_from_session_ref, writing_config_json) VALUES "
+                "(:session_ref, :scope_ref, :native_session_ref, 'open', :now, "
+                ":now, :session_kind, :title, :is_primary, :parent_session_ref, "
+                "NULL, :writing_config_json)"
+            ),
+            {
+                "session_ref": resolved_ref,
+                "scope_ref": scope_ref,
+                "native_session_ref": native_session_ref,
+                "now": now,
+                "session_kind": session_kind,
+                "title": title,
+                "is_primary": 1 if is_primary else 0,
+                "parent_session_ref": parent_session_ref,
+                "writing_config_json": (
+                    None if writing_config is None else canonical_json(writing_config)
+                ),
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO hc_companion_native_sessions "
+                "(session_ref,generation,native_session_ref,created_at) "
+                "VALUES (:session_ref,1,:native_session_ref,:now)"
+            ),
+            {
+                "session_ref": resolved_ref,
+                "native_session_ref": native_session_ref,
+                "now": now,
+            },
+        )
+        return resolved_ref
+
+    def _primary_session_row(self, connection, scope_ref: str):
+        row = connection.execute(
+            text(
+                "SELECT * FROM hc_companion_sessions WHERE scope_ref = :scope_ref "
+                "AND is_primary = 1 AND status = 'open' LIMIT 1"
+            ),
+            {"scope_ref": scope_ref},
+        ).first()
+        if row is not None:
+            return row
+        return connection.execute(
+            text(
+                "SELECT * FROM hc_companion_sessions WHERE scope_ref = :scope_ref "
+                "AND session_kind = 'assistant' AND status = 'open' "
+                "ORDER BY created_at ASC, session_ref ASC LIMIT 1"
+            ),
+            {"scope_ref": scope_ref},
+        ).first()
+
     def _ensure_companion_session_row(
         self,
         connection,
@@ -371,92 +577,987 @@ class SQLiteHumanCollaborationLadder:
         *,
         native_session_ref: str | None = None,
     ) -> tuple[str, bool]:
-        session = connection.execute(
-            text(
-                "SELECT session_ref, status FROM hc_companion_sessions WHERE "
-                "scope_ref = :scope_ref"
-            ),
-            {"scope_ref": scope_ref},
-        ).first()
+        session = self._primary_session_row(connection, scope_ref)
         if session is not None:
-            if session.status != "open":
-                raise OwnerConflict("companion_session_closed")
             return str(session.session_ref), False
-        session_ref = new_ref("companion_session")
-        now = time.time()
-        connection.execute(
-            text(
-                "INSERT INTO hc_companion_sessions (session_ref, scope_ref, "
-                "native_session_ref, status, created_at, updated_at) VALUES "
-                "(:session_ref, :scope_ref, :native_session_ref, 'open', :now, "
-                ":now)"
-            ),
-            {
-                "session_ref": session_ref,
-                "scope_ref": scope_ref,
-                "native_session_ref": native_session_ref,
-                "now": now,
-            },
+        session_ref = self._insert_companion_session_row(
+            connection,
+            scope_ref,
+            native_session_ref=native_session_ref,
+            session_kind="assistant",
+            title="主研究助手",
+            is_primary=True,
         )
-        connection.execute(text(
-            "INSERT INTO hc_companion_native_sessions "
-            "(session_ref,generation,native_session_ref,created_at) "
-            "VALUES (:session_ref,1,:native_session_ref,:now)"),
-            {"session_ref": session_ref, "native_session_ref": native_session_ref, "now": now})
         return session_ref, True
 
-    def start_new_companion_session(self, scope_ref: str, idempotency_key: str) -> dict[str, object]:
-        """Switch only at an idle boundary; retries return the original switch."""
+    def _build_session_summary(
+        self,
+        connection,
+        session_row,
+        *,
+        include_active_side: bool = True,
+    ) -> dict[str, object]:
+        session_ref = str(session_row.session_ref)
+        counts = connection.execute(
+            text(
+                "SELECT COUNT(*) AS total_turns, "
+                "COALESCE(SUM(CASE WHEN assistant_status IN ('queued', 'processing') THEN 1 ELSE 0 END), 0) AS active_turns "
+                "FROM hc_companion_turns WHERE session_ref = :session_ref"
+            ),
+            {"session_ref": session_ref},
+        ).one()
+        latest = connection.execute(
+            text(
+                "SELECT assistant_status, reason_code, assistant_content "
+                "FROM hc_companion_turns WHERE session_ref = :session_ref "
+                "ORDER BY ordinal DESC LIMIT 1"
+            ),
+            {"session_ref": session_ref},
+        ).first()
+        total_turns = int(counts.total_turns)
+        active_turns = int(counts.active_turns)
+        is_busy = active_turns > 0
+        last_error_code = (
+            str(latest.reason_code)
+            if latest is not None and latest.reason_code is not None
+            else None
+        )
+        has_auth_error = bool(
+            last_error_code in _AUTH_FAILURE_REASON_CODES
+            or (
+                latest is not None
+                and latest.assistant_status == "failed"
+                and last_error_code is not None
+                and ("auth" in last_error_code.lower() or "credential" in last_error_code.lower())
+            )
+        )
+        active_side_summary: dict[str, object] | None = None
+        if include_active_side and session_row.session_kind == "writing" and session_row.status == "open":
+            side_row = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions "
+                    "WHERE parent_session_ref = :parent_ref "
+                    "AND session_kind = 'side' AND status = 'open' LIMIT 1"
+                ),
+                {"parent_ref": session_ref},
+            ).first()
+            if side_row is not None:
+                active_side_summary = self._build_session_summary(
+                    connection,
+                    side_row,
+                    include_active_side=False,
+                )
+        return {
+            "session_ref": session_ref,
+            "scope_ref": str(session_row.scope_ref),
+            "session_kind": str(session_row.session_kind),
+            "title": session_row.title,
+            "status": str(session_row.status),
+            "is_primary": bool(session_row.is_primary),
+            "parent_session_ref": session_row.parent_session_ref,
+            "forked_from_session_ref": session_row.forked_from_session_ref,
+            "native_session_generation": int(session_row.native_session_generation),
+            "native_session_ref": session_row.native_session_ref,
+            "is_busy": is_busy,
+            "active_turn_count": active_turns,
+            "turn_count": total_turns,
+            "message_count": total_turns * 2,
+            "can_start_new_session": not is_busy,
+            "switch_block_reason": "companion_session_busy" if is_busy else None,
+            "writing_config": _decode_writing_config(session_row.writing_config_json),
+            "has_auth_error": has_auth_error,
+            "last_error_code": last_error_code,
+            "active_side_session": active_side_summary,
+            "created_at": float(session_row.created_at),
+            "updated_at": float(session_row.updated_at),
+        }
+
+    def create_companion_session(
+        self,
+        scope_ref: str,
+        idempotency_key: str,
+        *,
+        session_kind: str = "assistant",
+        title: str | None = None,
+    ) -> dict[str, object]:
+        """Create an independent assistant or writing session without blocking sibling sessions."""
         scope_ref = _scope_ref(scope_ref, "companion_scope_required")
         _idempotency_key(idempotency_key)
+        if session_kind not in {"assistant", "writing"}:
+            raise OwnerConflict("companion_session_kind_invalid")
+        if session_kind == "writing" and not scope_ref.startswith("quest:"):
+            raise OwnerConflict("writing_quest_required")
+        clean_title = _session_title(title)
+        command_hash = canonical_hash(
+            {
+                "command": "create_companion_session",
+                "scope_ref": scope_ref,
+                "session_kind": session_kind,
+                "title": clean_title,
+            }
+        )
         with self._database.fenced_write() as connection:
-            return self._switch_companion_session(connection, scope_ref, idempotency_key)
+            existing_ref = _collaboration_command(
+                connection,
+                idempotency_key,
+                "companion_session_create",
+                command_hash,
+            )
+            if existing_ref is None:
+                is_primary = (
+                    session_kind == "assistant"
+                    and self._primary_session_row(connection, scope_ref) is None
+                )
+                session_ref = self._insert_companion_session_row(
+                    connection,
+                    scope_ref,
+                    session_kind=session_kind,
+                    title=clean_title
+                    or ("主研究助手" if is_primary else ("研究助手" if session_kind == "assistant" else "新写作会话")),
+                    is_primary=is_primary,
+                )
+                _record_collaboration_command(
+                    connection,
+                    idempotency_key,
+                    "companion_session_create",
+                    command_hash,
+                    session_ref,
+                )
+                connection.execute(
+                    text(
+                        "UPDATE human_collaboration_state SET revision = revision + 1, "
+                        "companion_session_count = companion_session_count + 1 "
+                        "WHERE singleton = 'owner'"
+                    )
+                )
+                self._feed.record(
+                    connection,
+                    "human_collaboration.companion_session_created",
+                    {
+                        "scope_ref": scope_ref,
+                        "session_ref": session_ref,
+                        "session_kind": session_kind,
+                    },
+                )
+            else:
+                session_ref = str(existing_ref)
+            row = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions WHERE session_ref = :session_ref"
+                ),
+                {"session_ref": session_ref},
+            ).one()
+            return self._build_session_summary(connection, row)
 
-    def _switch_companion_session(self, connection, scope_ref: str, idempotency_key: str) -> dict[str, object]:
-        """Reuse /new inside a caller's writer transaction when enqueueing Writing."""
-        command_hash = canonical_hash({"command": "start_new_companion_session", "scope_ref": scope_ref})
-        switch_ref = _collaboration_command(connection, idempotency_key, "companion_session_new", command_hash)
+    def update_companion_session(
+        self,
+        scope_ref: str,
+        session_ref: str,
+        *,
+        title: str | None = None,
+        update_title: bool = False,
+        status: str | None = None,
+    ) -> dict[str, object]:
+        """Rename or close/archive an assistant or writing session."""
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        session_ref = _text(session_ref, "companion_session_invalid", 64)
+        clean_title = _session_title(title) if update_title else None
+        if status is not None and status not in {"open", "closed"}:
+            raise OwnerConflict("companion_session_status_invalid")
+        with self._database.fenced_write() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions "
+                    "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                ),
+                {"session_ref": session_ref, "scope_ref": scope_ref},
+            ).first()
+            if row is None:
+                raise OwnerConflict("companion_session_not_found")
+            if row.session_kind == "side":
+                raise OwnerConflict("companion_side_read_only")
+            now = time.time()
+            next_title = clean_title if update_title else row.title
+            next_status = status if status is not None else str(row.status)
+            next_primary = int(row.is_primary)
+            next_native = row.native_session_ref
+            if next_status == "closed" and row.status != "closed":
+                pending = connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM hc_companion_turns "
+                        "WHERE session_ref = :session_ref "
+                        "AND assistant_status IN ('queued', 'processing')"
+                    ),
+                    {"session_ref": session_ref},
+                ).scalar_one()
+                if pending:
+                    raise OwnerConflict("companion_session_busy")
+                # Also ensure any active /side slot on a closing writing session is idle and closed.
+                active_side = connection.execute(
+                    text(
+                        "SELECT session_ref FROM hc_companion_sessions "
+                        "WHERE parent_session_ref = :session_ref "
+                        "AND session_kind = 'side' AND status = 'open'"
+                    ),
+                    {"session_ref": session_ref},
+                ).first()
+                if active_side is not None:
+                    side_pending = connection.execute(
+                        text(
+                            "SELECT COUNT(*) FROM hc_companion_turns "
+                            "WHERE session_ref = :side_ref "
+                            "AND assistant_status IN ('queued', 'processing')"
+                        ),
+                        {"side_ref": active_side.session_ref},
+                    ).scalar_one()
+                    if side_pending:
+                        raise OwnerConflict("companion_session_busy")
+                    connection.execute(
+                        text(
+                            "UPDATE hc_companion_sessions "
+                            "SET status = 'closed', native_session_ref = NULL, updated_at = :now "
+                            "WHERE session_ref = :side_ref"
+                        ),
+                        {"side_ref": active_side.session_ref, "now": now},
+                    )
+                next_primary = 0
+                next_native = None
+            connection.execute(
+                text(
+                    "UPDATE hc_companion_sessions "
+                    "SET title = :title, status = :status, is_primary = :is_primary, "
+                    "native_session_ref = :native_session_ref, updated_at = :now "
+                    "WHERE session_ref = :session_ref"
+                ),
+                {
+                    "title": next_title,
+                    "status": next_status,
+                    "is_primary": next_primary,
+                    "native_session_ref": next_native,
+                    "now": now,
+                    "session_ref": session_ref,
+                },
+            )
+            connection.execute(
+                text(
+                    "UPDATE human_collaboration_state SET revision = revision + 1 "
+                    "WHERE singleton = 'owner'"
+                )
+            )
+            self._feed.record(
+                connection,
+                "human_collaboration.companion_session_updated",
+                {
+                    "scope_ref": scope_ref,
+                    "session_ref": session_ref,
+                    "status": next_status,
+                },
+            )
+            updated = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions WHERE session_ref = :session_ref"
+                ),
+                {"session_ref": session_ref},
+            ).one()
+            return self._build_session_summary(connection, updated)
+
+    def list_companion_sessions(
+        self,
+        scope_ref: str,
+        *,
+        kind: str = "all",
+        include_closed: bool = False,
+    ) -> list[dict[str, object]]:
+        """List formal assistant/writing sessions for a scope (never exposes /side rows directly)."""
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        if kind not in {"all", "assistant", "writing"}:
+            raise OwnerConflict("companion_session_kind_invalid")
+        clauses = ["scope_ref = :scope_ref", "session_kind != 'side'"]
+        params: dict[str, object] = {"scope_ref": scope_ref}
+        if kind != "all":
+            clauses.append("session_kind = :kind")
+            params["kind"] = kind
+        if not include_closed:
+            clauses.append("status = 'open'")
+        where_sql = " AND ".join(clauses)
+        with self._database.read() as connection:
+            rows = connection.execute(
+                text(
+                    f"SELECT * FROM hc_companion_sessions WHERE {where_sql} "
+                    "ORDER BY is_primary DESC, updated_at DESC, created_at DESC, session_ref DESC"
+                ),
+                params,
+            ).all()
+            return [self._build_session_summary(connection, row) for row in rows]
+
+    def query_companion_session_messages(
+        self,
+        scope_ref: str,
+        session_ref: str,
+        *,
+        limit: int = 100,
+        before_ordinal: int | None = None,
+    ) -> dict[str, object]:
+        """Bounded per-session message page so 100-cycle projects never bloat snapshots."""
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        session_ref = _text(session_ref, "companion_session_invalid", 64)
+        bounded_limit = max(1, min(int(limit), 200))
+        with self._database.read() as connection:
+            session_row = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions "
+                    "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                ),
+                {"session_ref": session_ref, "scope_ref": scope_ref},
+            ).first()
+            if session_row is None:
+                raise OwnerConflict("companion_session_not_found")
+            params: dict[str, object] = {
+                "session_ref": session_ref,
+                "limit_plus_one": bounded_limit + 1,
+            }
+            ordinal_clause = ""
+            if before_ordinal is not None:
+                ordinal_clause = "AND ordinal < :before_ordinal "
+                params["before_ordinal"] = int(before_ordinal)
+            fetched = connection.execute(
+                text(
+                    "SELECT turns.*, sessions.scope_ref FROM hc_companion_turns AS turns "
+                    "JOIN hc_companion_sessions AS sessions ON sessions.session_ref = turns.session_ref "
+                    f"WHERE turns.session_ref = :session_ref {ordinal_clause}"
+                    "ORDER BY turns.ordinal DESC LIMIT :limit_plus_one"
+                ),
+                params,
+            ).all()
+            has_more = len(fetched) > bounded_limit
+            page_rows = list(reversed(fetched[:bounded_limit]))
+            turns = [_public_turn(item) for item in page_rows]
+            summary = self._build_session_summary(connection, session_row)
+        next_before = int(turns[0]["ordinal"]) if has_more and turns else None
+        messages = _flatten_turns_to_messages(
+            scope_ref,
+            turns,
+            session_kind_by_ref={session_ref: str(summary["session_kind"])},
+        )
+        return {
+            "session": summary,
+            "turns": turns,
+            "messages": messages,
+            "has_more": has_more,
+            "next_before_ordinal": next_before,
+        }
+
+    def query_side_session(
+        self,
+        scope_ref: str,
+        parent_session_ref: str,
+        *,
+        limit: int = 100,
+        before_ordinal: int | None = None,
+    ) -> dict[str, object]:
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        parent_session_ref = _text(parent_session_ref, "companion_session_invalid", 64)
+        with self._database.read() as connection:
+            parent = connection.execute(
+                text(
+                    "SELECT session_ref, session_kind FROM hc_companion_sessions "
+                    "WHERE session_ref = :parent_ref AND scope_ref = :scope_ref"
+                ),
+                {"parent_ref": parent_session_ref, "scope_ref": scope_ref},
+            ).first()
+            if parent is None:
+                raise OwnerConflict("companion_session_not_found")
+            if parent.session_kind != "writing":
+                raise OwnerConflict("companion_side_requires_writing_session")
+            side = connection.execute(
+                text(
+                    "SELECT session_ref FROM hc_companion_sessions "
+                    "WHERE parent_session_ref = :parent_ref "
+                    "AND session_kind = 'side' AND status = 'open' LIMIT 1"
+                ),
+                {"parent_ref": parent_session_ref},
+            ).first()
+        if side is None:
+            return {
+                "parent_session_ref": parent_session_ref,
+                "side_session": None,
+                "turns": [],
+                "messages": [],
+                "has_more": False,
+                "next_before_ordinal": None,
+            }
+        page = self.query_companion_session_messages(
+            scope_ref,
+            str(side.session_ref),
+            limit=limit,
+            before_ordinal=before_ordinal,
+        )
+        return {
+            "parent_session_ref": parent_session_ref,
+            "side_session": page["session"],
+            "turns": page["turns"],
+            "messages": page["messages"],
+            "has_more": page["has_more"],
+            "next_before_ordinal": page["next_before_ordinal"],
+        }
+
+    def send_side_message(
+        self,
+        scope_ref: str,
+        parent_session_ref: str,
+        message: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        """Enqueue a read-only /side follow-up turn without ever blocking the parent writing session."""
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        parent_session_ref = _text(parent_session_ref, "companion_session_invalid", 64)
+        _text(message, "companion_message_required", 256 * 1024)
+        _reject_secret_content(message)
+        _idempotency_key(idempotency_key)
+        command_hash = canonical_hash(
+            {
+                "command": "send_side_message",
+                "scope_ref": scope_ref,
+                "parent_session_ref": parent_session_ref,
+                "message": message,
+            }
+        )
+        with self._database.read() as connection:
+            replay = connection.execute(
+                text(
+                    "SELECT interaction_ref, command_hash FROM hc_companion_turns "
+                    "WHERE idempotency_key = :idempotency_key"
+                ),
+                {"idempotency_key": idempotency_key},
+            ).first()
+        if replay is not None:
+            if replay.command_hash != command_hash:
+                raise OwnerConflict("idempotency_conflict")
+            return self._query_turn(str(replay.interaction_ref))
+        with self._database.fenced_write() as connection:
+            existing = connection.execute(
+                text(
+                    "SELECT interaction_ref, command_hash FROM hc_companion_turns "
+                    "WHERE idempotency_key = :idempotency_key"
+                ),
+                {"idempotency_key": idempotency_key},
+            ).first()
+            if existing is not None:
+                if existing.command_hash != command_hash:
+                    raise OwnerConflict("idempotency_conflict")
+                interaction_ref = str(existing.interaction_ref)
+            else:
+                parent = connection.execute(
+                    text(
+                        "SELECT session_ref, session_kind, status, title FROM hc_companion_sessions "
+                        "WHERE session_ref = :parent_ref AND scope_ref = :scope_ref"
+                    ),
+                    {"parent_ref": parent_session_ref, "scope_ref": scope_ref},
+                ).first()
+                if parent is None:
+                    raise OwnerConflict("companion_session_not_found")
+                if parent.session_kind != "writing":
+                    raise OwnerConflict("companion_side_requires_writing_session")
+                if parent.status != "open":
+                    raise OwnerConflict("companion_session_closed")
+                pending_count = int(
+                    connection.execute(
+                        text(
+                            "SELECT COUNT(*) FROM hc_companion_turns "
+                            "WHERE assistant_status IN ('queued', 'processing')"
+                        )
+                    ).scalar_one()
+                )
+                if pending_count >= _MAX_PENDING_COMPANION_TURNS:
+                    raise OwnerConflict("companion_queue_full")
+                side_row = connection.execute(
+                    text(
+                        "SELECT session_ref, native_session_generation, native_session_ref "
+                        "FROM hc_companion_sessions "
+                        "WHERE parent_session_ref = :parent_ref "
+                        "AND session_kind = 'side' AND status = 'open' LIMIT 1"
+                    ),
+                    {"parent_ref": parent_session_ref},
+                ).first()
+                created_side = False
+                if side_row is None:
+                    side_ref = self._insert_companion_session_row(
+                        connection,
+                        scope_ref,
+                        session_kind="side",
+                        title=f"{parent.title or '写作'} · /side",
+                        is_primary=False,
+                        parent_session_ref=parent_session_ref,
+                    )
+                    created_side = True
+                    native_gen = 1
+                    native_ref = None
+                else:
+                    side_ref = str(side_row.session_ref)
+                    native_gen = int(side_row.native_session_generation)
+                    native_ref = side_row.native_session_ref
+                ordinal = int(
+                    connection.execute(
+                        text(
+                            "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM hc_companion_turns "
+                            "WHERE session_ref = :session_ref"
+                        ),
+                        {"session_ref": side_ref},
+                    ).scalar_one()
+                )
+                now = time.time()
+                interaction_ref = new_ref("interaction")
+                connection.execute(
+                    text(
+                        "INSERT INTO hc_companion_turns (interaction_ref, session_ref, "
+                        "ordinal, message, display_message, message_hash, view_context_json, "
+                        "view_context_hash, guidance_options_json, guidance_options_hash, "
+                        "assistant_status, attempt_count, idempotency_key, command_hash, "
+                        "created_at, updated_at, native_session_generation, native_session_ref, "
+                        "writing_model_json) VALUES (:interaction_ref, :session_ref, :ordinal, "
+                        ":message, NULL, :message_hash, NULL, NULL, NULL, NULL, 'queued', 0, "
+                        ":idempotency_key, :command_hash, :now, :now, :native_session_generation, "
+                        ":native_session_ref, NULL)"
+                    ),
+                    {
+                        "interaction_ref": interaction_ref,
+                        "session_ref": side_ref,
+                        "ordinal": ordinal,
+                        "message": message,
+                        "message_hash": canonical_hash(message),
+                        "idempotency_key": idempotency_key,
+                        "command_hash": command_hash,
+                        "now": now,
+                        "native_session_generation": native_gen,
+                        "native_session_ref": native_ref,
+                    },
+                )
+                connection.execute(
+                    text(
+                        "UPDATE hc_companion_sessions SET updated_at = :now "
+                        "WHERE session_ref = :session_ref"
+                    ),
+                    {"now": now, "session_ref": side_ref},
+                )
+                connection.execute(
+                    text(
+                        "UPDATE human_collaboration_state SET revision = revision + 1, "
+                        "companion_session_count = companion_session_count + :created_side, "
+                        "pending_companion_turn_count = pending_companion_turn_count + 1 "
+                        "WHERE singleton = 'owner'"
+                    ),
+                    {"created_side": 1 if created_side else 0},
+                )
+                self._feed.record(
+                    connection,
+                    "human_collaboration.companion_message_queued",
+                    {
+                        "scope_ref": scope_ref,
+                        "session_ref": side_ref,
+                        "session_kind": "side",
+                        "parent_session_ref": parent_session_ref,
+                        "interaction_ref": interaction_ref,
+                    },
+                )
+        return self._query_turn(interaction_ref)
+
+    def clear_side_session(
+        self, scope_ref: str, parent_session_ref: str
+    ) -> dict[str, object]:
+        """Clear and burn the active /side slot on a writing session, cancelling any in-flight turn."""
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        parent_session_ref = _text(parent_session_ref, "companion_session_invalid", 64)
+        processing_refs: list[str] = []
+        with self._database.fenced_write() as connection:
+            parent = connection.execute(
+                text(
+                    "SELECT session_ref, session_kind FROM hc_companion_sessions "
+                    "WHERE session_ref = :parent_ref AND scope_ref = :scope_ref"
+                ),
+                {"parent_ref": parent_session_ref, "scope_ref": scope_ref},
+            ).first()
+            if parent is None:
+                raise OwnerConflict("companion_session_not_found")
+            if parent.session_kind != "writing":
+                raise OwnerConflict("companion_side_requires_writing_session")
+            side = connection.execute(
+                text(
+                    "SELECT session_ref FROM hc_companion_sessions "
+                    "WHERE parent_session_ref = :parent_ref "
+                    "AND session_kind = 'side' AND status = 'open' LIMIT 1"
+                ),
+                {"parent_ref": parent_session_ref},
+            ).first()
+            if side is None:
+                return {
+                    "parent_session_ref": parent_session_ref,
+                    "cleared": False,
+                    "cleared_session_ref": None,
+                }
+            side_ref = str(side.session_ref)
+            now = time.time()
+            processing_rows = connection.execute(
+                text(
+                    "SELECT turns.interaction_ref, controls.control_revision "
+                    "FROM hc_companion_turns AS turns "
+                    "LEFT JOIN ar_run_controls AS controls "
+                    "ON controls.run_ref = turns.interaction_ref "
+                    "AND controls.run_kind = 'companion' "
+                    "AND controls.root_session_ref = turns.session_ref "
+                    "AND controls.attempt_generation = turns.attempt_count "
+                    "WHERE turns.session_ref = :side_ref "
+                    "AND turns.assistant_status = 'processing'"
+                ),
+                {"side_ref": side_ref},
+            ).all()
+            cancel_job_refs: list[str] = []
+            for item in processing_rows:
+                interaction_ref = str(item.interaction_ref)
+                if item.control_revision is not None and int(item.control_revision) > 1:
+                    cancel_job_refs.append(
+                        _companion_continuation_job_ref(
+                            interaction_ref, int(item.control_revision)
+                        )
+                    )
+                cancel_job_refs.append(_companion_operation_ref(interaction_ref))
+            cancelled_queued = connection.execute(
+                text(
+                    "UPDATE hc_companion_turns "
+                    "SET assistant_status = 'failed', reason_code = 'side_session_cleared', "
+                    "next_retry_at = NULL, updated_at = :now "
+                    "WHERE session_ref = :side_ref AND assistant_status = 'queued'"
+                ),
+                {"side_ref": side_ref, "now": now},
+            )
+            connection.execute(
+                text(
+                    "UPDATE hc_companion_sessions "
+                    "SET status = 'closed', native_session_ref = NULL, updated_at = :now "
+                    "WHERE session_ref = :side_ref"
+                ),
+                {"side_ref": side_ref, "now": now},
+            )
+            connection.execute(
+                text(
+                    "UPDATE human_collaboration_state SET revision = revision + 1, "
+                    "pending_companion_turn_count = (SELECT COUNT(*) FROM hc_companion_turns "
+                    "WHERE assistant_status IN ('queued', 'processing')) "
+                    "WHERE singleton = 'owner'"
+                )
+            )
+            self._feed.record(
+                connection,
+                "human_collaboration.companion_side_cleared",
+                {
+                    "scope_ref": scope_ref,
+                    "parent_session_ref": parent_session_ref,
+                    "cleared_session_ref": side_ref,
+                    "cancelled_queued_count": int(cancelled_queued.rowcount or 0),
+                },
+            )
+        cancel_job = getattr(self._drafting_provider, "cancel_job", None)
+        if callable(cancel_job):
+            for job_ref in cancel_job_refs:
+                try:
+                    cancel_job(job_ref)
+                except Exception:
+                    pass
+        return {
+            "parent_session_ref": parent_session_ref,
+            "cleared": True,
+            "cleared_session_ref": side_ref,
+        }
+
+    def fork_side_session(
+        self,
+        scope_ref: str,
+        parent_session_ref: str,
+        idempotency_key: str,
+        *,
+        title: str | None = None,
+    ) -> dict[str, object]:
+        """Promote the active /side thread into a standalone formal writing session and free the parent slot."""
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        parent_session_ref = _text(parent_session_ref, "companion_session_invalid", 64)
+        _idempotency_key(idempotency_key)
+        clean_title = _session_title(title)
+        command_hash = canonical_hash(
+            {
+                "command": "fork_side_session",
+                "scope_ref": scope_ref,
+                "parent_session_ref": parent_session_ref,
+                "title": clean_title,
+            }
+        )
+        with self._database.fenced_write() as connection:
+            existing_ref = _collaboration_command(
+                connection,
+                idempotency_key,
+                "companion_side_fork",
+                command_hash,
+            )
+            if existing_ref is None:
+                parent = connection.execute(
+                    text(
+                        "SELECT * FROM hc_companion_sessions "
+                        "WHERE session_ref = :parent_ref AND scope_ref = :scope_ref"
+                    ),
+                    {"parent_ref": parent_session_ref, "scope_ref": scope_ref},
+                ).first()
+                if parent is None:
+                    raise OwnerConflict("companion_session_not_found")
+                if parent.session_kind != "writing":
+                    raise OwnerConflict("companion_side_requires_writing_session")
+                side = connection.execute(
+                    text(
+                        "SELECT * FROM hc_companion_sessions "
+                        "WHERE parent_session_ref = :parent_ref "
+                        "AND session_kind = 'side' AND status = 'open' LIMIT 1"
+                    ),
+                    {"parent_ref": parent_session_ref},
+                ).first()
+                if side is None:
+                    raise OwnerConflict("companion_side_not_found")
+                side_ref = str(side.session_ref)
+                side_pending = connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM hc_companion_turns "
+                        "WHERE session_ref = :side_ref "
+                        "AND assistant_status IN ('queued', 'processing')"
+                    ),
+                    {"side_ref": side_ref},
+                ).scalar_one()
+                if side_pending:
+                    raise OwnerConflict("companion_session_busy")
+                now = time.time()
+                next_generation = int(side.native_session_generation) + 1
+                parent_config = _decode_writing_config(parent.writing_config_json)
+                inherited_config: dict[str, object] | None = None
+                if parent_config is not None:
+                    doc_type = str(parent_config.get("document_type") or "report")
+                    inherited_config = {
+                        **parent_config,
+                        "output_directory": default_writing_output_directory(
+                            doc_type, side_ref
+                        ),
+                    }
+                promoted_title = clean_title or f"{parent.title or '写作'} · 独立分支"
+                connection.execute(
+                    text(
+                        "INSERT INTO hc_companion_native_sessions "
+                        "(session_ref, generation, native_session_ref, created_at) "
+                        "VALUES (:session_ref, :generation, NULL, :now)"
+                    ),
+                    {
+                        "session_ref": side_ref,
+                        "generation": next_generation,
+                        "now": now,
+                    },
+                )
+                connection.execute(
+                    text(
+                        "UPDATE hc_companion_sessions "
+                        "SET session_kind = 'writing', parent_session_ref = NULL, "
+                        "forked_from_session_ref = :parent_ref, title = :title, "
+                        "writing_config_json = :writing_config_json, "
+                        "native_session_generation = :generation, "
+                        "native_session_ref = NULL, updated_at = :now "
+                        "WHERE session_ref = :side_ref AND status = 'open'"
+                    ),
+                    {
+                        "parent_ref": parent_session_ref,
+                        "title": promoted_title,
+                        "writing_config_json": (
+                            None
+                            if inherited_config is None
+                            else canonical_json(inherited_config)
+                        ),
+                        "generation": next_generation,
+                        "now": now,
+                        "side_ref": side_ref,
+                    },
+                )
+                _record_collaboration_command(
+                    connection,
+                    idempotency_key,
+                    "companion_side_fork",
+                    command_hash,
+                    side_ref,
+                )
+                connection.execute(
+                    text(
+                        "UPDATE human_collaboration_state SET revision = revision + 1 "
+                        "WHERE singleton = 'owner'"
+                    )
+                )
+                self._feed.record(
+                    connection,
+                    "human_collaboration.companion_side_forked",
+                    {
+                        "scope_ref": scope_ref,
+                        "parent_session_ref": parent_session_ref,
+                        "session_ref": side_ref,
+                    },
+                )
+            else:
+                side_ref = str(existing_ref)
+            promoted = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions WHERE session_ref = :session_ref"
+                ),
+                {"session_ref": side_ref},
+            ).one()
+            return self._build_session_summary(connection, promoted)
+
+    def start_new_companion_session(
+        self,
+        scope_ref: str,
+        idempotency_key: str,
+        *,
+        session_ref: str | None = None,
+    ) -> dict[str, object]:
+        """Rotate native generation on one idle session; retries return the original switch."""
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        _idempotency_key(idempotency_key)
+        if session_ref is not None:
+            session_ref = _text(session_ref, "companion_session_invalid", 64)
+        with self._database.fenced_write() as connection:
+            return self._switch_companion_session(
+                connection, scope_ref, idempotency_key, session_ref=session_ref
+            )
+
+    def _switch_companion_session(
+        self,
+        connection,
+        scope_ref: str,
+        idempotency_key: str,
+        *,
+        session_ref: str | None = None,
+        clear_writing_config: bool = True,
+    ) -> dict[str, object]:
+        """Rotate native generation for a single session only when THAT session is idle."""
+        command_payload: dict[str, object] = {
+            "command": "start_new_companion_session",
+            "scope_ref": scope_ref,
+        }
+        if session_ref is not None:
+            command_payload["session_ref"] = session_ref
+        command_hash = canonical_hash(command_payload)
+        switch_ref = _collaboration_command(
+            connection, idempotency_key, "companion_session_new", command_hash
+        )
         if switch_ref is None:
-            session_ref, created = self._ensure_companion_session_row(connection, scope_ref)
-            session = connection.execute(text(
-                "SELECT * FROM hc_companion_sessions WHERE session_ref=:session_ref"),
-                {"session_ref": session_ref}).one()
-            pending = connection.execute(text(
-                "SELECT COUNT(*) FROM hc_companion_turns WHERE session_ref=:session_ref "
-                "AND assistant_status IN ('queued','processing')"), {"session_ref": session_ref}).scalar_one()
+            if session_ref is not None:
+                session = connection.execute(
+                    text(
+                        "SELECT * FROM hc_companion_sessions "
+                        "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                    ),
+                    {"session_ref": session_ref, "scope_ref": scope_ref},
+                ).first()
+                if session is None:
+                    raise OwnerConflict("companion_session_not_found")
+                if session.status != "open":
+                    raise OwnerConflict("companion_session_closed")
+                if session.session_kind == "side":
+                    raise OwnerConflict("companion_side_read_only")
+                target_ref = str(session.session_ref)
+                created = False
+            else:
+                target_ref, created = self._ensure_companion_session_row(
+                    connection, scope_ref
+                )
+                session = connection.execute(
+                    text(
+                        "SELECT * FROM hc_companion_sessions WHERE session_ref = :session_ref"
+                    ),
+                    {"session_ref": target_ref},
+                ).one()
+            pending = connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM hc_companion_turns WHERE session_ref = :session_ref "
+                    "AND assistant_status IN ('queued','processing')"
+                ),
+                {"session_ref": target_ref},
+            ).scalar_one()
             if pending:
                 raise OwnerConflict("companion_session_busy")
             generation = int(session.native_session_generation) + 1
             now = time.time()
             switch_ref = new_ref("companion_switch")
-            connection.execute(text(
-                "INSERT INTO hc_companion_native_sessions (session_ref,generation,created_at) "
-                "VALUES (:session_ref,:generation,:now)"),
-                {"session_ref": session_ref, "generation": generation, "now": now})
-            connection.execute(text(
-                "INSERT INTO hc_companion_session_switches "
-                "(switch_ref,scope_ref,session_ref,generation,previous_native_session_ref,created_at) "
-                "VALUES (:switch_ref,:scope_ref,:session_ref,:generation,:previous,:now)"),
-                {"switch_ref": switch_ref, "scope_ref": scope_ref, "session_ref": session_ref,
-                    "generation": generation, "previous": session.native_session_ref, "now": now})
-            connection.execute(text(
-                "UPDATE hc_companion_sessions SET native_session_ref=NULL, "
-                "native_session_generation=:generation,updated_at=:now WHERE session_ref=:session_ref"),
-                {"session_ref": session_ref, "generation": generation, "now": now})
-            _record_collaboration_command(connection, idempotency_key, "companion_session_new", command_hash, switch_ref)
-            connection.execute(text(
-                "UPDATE human_collaboration_state SET revision=revision+1, "
-                "companion_session_count=companion_session_count+:created WHERE singleton='owner'"),
-                {"created": int(created)})
-            self._feed.record(connection, "human_collaboration.companion_session_switched",
-                {"switch_ref": switch_ref, "scope_ref": scope_ref, "session_ref": session_ref,
-                    "native_session_generation": generation})
-        switch = connection.execute(text(
-            "SELECT * FROM hc_companion_session_switches WHERE switch_ref=:switch_ref"),
-            {"switch_ref": switch_ref}).one()
-        return {"scope_ref": switch.scope_ref, "session_ref": switch.session_ref, "status": "switched",
-            "switch_ref": switch.switch_ref, "native_session_generation": int(switch.generation),
-            "native_session_ref": None, "previous_native_session_ref": switch.previous_native_session_ref}
+            connection.execute(
+                text(
+                    "INSERT INTO hc_companion_native_sessions (session_ref,generation,created_at) "
+                    "VALUES (:session_ref,:generation,:now)"
+                ),
+                {"session_ref": target_ref, "generation": generation, "now": now},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO hc_companion_session_switches "
+                    "(switch_ref,scope_ref,session_ref,generation,previous_native_session_ref,created_at) "
+                    "VALUES (:switch_ref,:scope_ref,:session_ref,:generation,:previous,:now)"
+                ),
+                {
+                    "switch_ref": switch_ref,
+                    "scope_ref": scope_ref,
+                    "session_ref": target_ref,
+                    "generation": generation,
+                    "previous": session.native_session_ref,
+                    "now": now,
+                },
+            )
+            if clear_writing_config:
+                connection.execute(
+                    text(
+                        "UPDATE hc_companion_sessions SET native_session_ref=NULL, "
+                        "native_session_generation=:generation, writing_config_json=NULL, "
+                        "updated_at=:now WHERE session_ref=:session_ref"
+                    ),
+                    {"session_ref": target_ref, "generation": generation, "now": now},
+                )
+            else:
+                connection.execute(
+                    text(
+                        "UPDATE hc_companion_sessions SET native_session_ref=NULL, "
+                        "native_session_generation=:generation, updated_at=:now "
+                        "WHERE session_ref=:session_ref"
+                    ),
+                    {"session_ref": target_ref, "generation": generation, "now": now},
+                )
+            _record_collaboration_command(
+                connection, idempotency_key, "companion_session_new", command_hash, switch_ref
+            )
+            connection.execute(
+                text(
+                    "UPDATE human_collaboration_state SET revision=revision+1, "
+                    "companion_session_count=companion_session_count+:created WHERE singleton='owner'"
+                ),
+                {"created": int(created)},
+            )
+            self._feed.record(
+                connection,
+                "human_collaboration.companion_session_switched",
+                {
+                    "switch_ref": switch_ref,
+                    "scope_ref": scope_ref,
+                    "session_ref": target_ref,
+                    "native_session_generation": generation,
+                },
+            )
+        switch = connection.execute(
+            text("SELECT * FROM hc_companion_session_switches WHERE switch_ref=:switch_ref"),
+            {"switch_ref": switch_ref},
+        ).one()
+        return {
+            "scope_ref": switch.scope_ref,
+            "session_ref": switch.session_ref,
+            "status": "switched",
+            "switch_ref": switch.switch_ref,
+            "native_session_generation": int(switch.generation),
+            "native_session_ref": None,
+            "previous_native_session_ref": switch.previous_native_session_ref,
+        }
 
     def send_companion_message(
         self,
@@ -464,12 +1565,15 @@ class SQLiteHumanCollaborationLadder:
         message: str,
         idempotency_key: str,
         *,
+        session_ref: str | None = None,
         view_context: dict[str, object] | None = None,
         guidance_options: dict[str, object] | None = None,
         writing_request: dict[str, object] | None = None,
-        prepare_writing: Callable[[], str] | None = None,
+        prepare_writing: Callable[[str], tuple[str, dict[str, object]]] | Callable[[], str] | None = None,
     ) -> dict[str, object]:
         scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        if session_ref is not None:
+            session_ref = _text(session_ref, "companion_session_invalid", 64)
         # The UI text limit remains 12k. Structured writing selections are
         # rendered by the authenticated API into the same durable turn.
         _text(message, "companion_message_required", 256 * 1024)
@@ -485,6 +1589,7 @@ class SQLiteHumanCollaborationLadder:
         command_hash = canonical_hash(
             {
                 "command": "send_companion_message",
+                **({} if session_ref is None else {"session_ref": session_ref}),
                 **({} if writing_request is None else {"writing_request": writing_request}),
                 "scope_ref": scope_ref,
                 "message": message,
@@ -504,10 +1609,29 @@ class SQLiteHumanCollaborationLadder:
                 ),
                 {"idempotency_key": idempotency_key},
             ).first()
+            explicit_session = (
+                connection.execute(
+                    text(
+                        "SELECT session_ref, session_kind, status FROM hc_companion_sessions "
+                        "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                    ),
+                    {"session_ref": session_ref, "scope_ref": scope_ref},
+                ).first()
+                if session_ref is not None
+                else None
+            )
         if replay is not None:
             if replay.command_hash != command_hash:
                 raise OwnerConflict("idempotency_conflict")
             return self._query_turn(str(replay.interaction_ref))
+        if session_ref is not None:
+            if explicit_session is None:
+                raise OwnerConflict("companion_session_not_found")
+            if explicit_session.status != "open":
+                raise OwnerConflict("companion_session_closed")
+            if explicit_session.session_kind == "side":
+                if writing_request is not None or guidance_options is not None:
+                    raise OwnerConflict("companion_side_read_only")
         if view_context is not None:
             if self._context_resolver is None:
                 raise OwnerConflict(
@@ -522,11 +1646,23 @@ class SQLiteHumanCollaborationLadder:
                 )
             )
         display_message = message if writing_request is not None else None
+        planned_writing_session_ref: str | None = None
+        prepared_writing_config: dict[str, object] | None = None
         if writing_request is not None:
             _reject_secret_content(writing_request)
             if prepare_writing is None:
                 raise OwnerConflict("writing_context_unavailable")
-            message = prepare_writing()
+            planned_writing_session_ref = (
+                session_ref if session_ref is not None else new_ref("companion_session")
+            )
+            try:
+                prepared = prepare_writing(planned_writing_session_ref)  # type: ignore[call-arg]
+            except TypeError:
+                prepared = prepare_writing()  # type: ignore[call-arg]
+            if isinstance(prepared, tuple):
+                message, prepared_writing_config = prepared
+            else:
+                message = prepared
             _text(message, "companion_message_required", 256 * 1024)
             _reject_secret_content(message)
         with self._database.fenced_write() as connection:
@@ -552,26 +1688,87 @@ class SQLiteHumanCollaborationLadder:
                 )
                 if pending_count >= _MAX_PENDING_COMPANION_TURNS:
                     raise OwnerConflict("companion_queue_full")
-                # The idle check, /new and its first Writing turn must commit
-                # together. A concurrent chat can only follow this first turn.
-                if writing_request is not None:
-                    self._switch_companion_session(connection, scope_ref,
-                        "writing-session:" + canonical_hash({"key": idempotency_key}))
                 now = time.time()
-                session_ref, created_session = self._ensure_companion_session_row(
-                    connection,
-                    scope_ref,
-                )
-                native = connection.execute(text(
-                    "SELECT native_session_generation,native_session_ref FROM hc_companion_sessions "
-                    "WHERE session_ref=:session_ref"), {"session_ref": session_ref}).one()
+                created_session = False
+                if session_ref is not None:
+                    target_row = connection.execute(
+                        text(
+                            "SELECT * FROM hc_companion_sessions "
+                            "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                        ),
+                        {"session_ref": session_ref, "scope_ref": scope_ref},
+                    ).first()
+                    if target_row is None:
+                        raise OwnerConflict("companion_session_not_found")
+                    if target_row.status != "open":
+                        raise OwnerConflict("companion_session_closed")
+                    if target_row.session_kind == "side" and (
+                        writing_request is not None or guidance_options is not None
+                    ):
+                        raise OwnerConflict("companion_side_read_only")
+                    target_session_ref = str(target_row.session_ref)
+                    if writing_request is not None:
+                        existing_turns = int(
+                            connection.execute(
+                                text(
+                                    "SELECT COUNT(*) FROM hc_companion_turns "
+                                    "WHERE session_ref = :session_ref"
+                                ),
+                                {"session_ref": target_session_ref},
+                            ).scalar_one()
+                        )
+                        if existing_turns > 0:
+                            self._switch_companion_session(
+                                connection,
+                                scope_ref,
+                                "writing-session:" + canonical_hash({"key": idempotency_key}),
+                                session_ref=target_session_ref,
+                                clear_writing_config=False,
+                            )
+                        if prepared_writing_config is not None:
+                            connection.execute(
+                                text(
+                                    "UPDATE hc_companion_sessions "
+                                    "SET writing_config_json = :cfg, updated_at = :now "
+                                    "WHERE session_ref = :session_ref"
+                                ),
+                                {
+                                    "cfg": canonical_json(prepared_writing_config),
+                                    "now": now,
+                                    "session_ref": target_session_ref,
+                                },
+                            )
+                elif writing_request is not None:
+                    # Launch a dedicated independent Writing session so concurrent
+                    # writing and assistant chats never trigger companion_session_busy.
+                    target_session_ref = self._insert_companion_session_row(
+                        connection,
+                        scope_ref,
+                        session_ref=planned_writing_session_ref,
+                        session_kind="writing",
+                        title=_default_writing_title(writing_request),
+                        is_primary=False,
+                        writing_config=prepared_writing_config,
+                    )
+                    created_session = True
+                else:
+                    target_session_ref, created_session = (
+                        self._ensure_companion_session_row(connection, scope_ref)
+                    )
+                native = connection.execute(
+                    text(
+                        "SELECT native_session_generation, native_session_ref, session_kind "
+                        "FROM hc_companion_sessions WHERE session_ref = :session_ref"
+                    ),
+                    {"session_ref": target_session_ref},
+                ).one()
                 ordinal = int(
                     connection.execute(
                         text(
                             "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM "
                             "hc_companion_turns WHERE session_ref = :session_ref"
                         ),
-                        {"session_ref": session_ref},
+                        {"session_ref": target_session_ref},
                     ).scalar_one()
                 )
                 interaction_ref = new_ref("interaction")
@@ -588,30 +1785,41 @@ class SQLiteHumanCollaborationLadder:
                     ),
                     {
                         "interaction_ref": interaction_ref,
-                        "writing_model_json": None if writing_request is None else canonical_json(writing_request.get("model", {"kind": "current"})),
-                        "session_ref": session_ref,
+                        "writing_model_json": (
+                            None
+                            if writing_request is None
+                            else canonical_json(writing_request.get("model", {"kind": "current"}))
+                        ),
+                        "session_ref": target_session_ref,
                         "native_session_generation": int(native.native_session_generation),
                         "native_session_ref": native.native_session_ref,
                         "ordinal": ordinal,
                         "message": message,
                         "display_message": display_message,
                         "message_hash": canonical_hash(message),
-                        "guidance_options_json": None if guidance_options is None else canonical_json(guidance_options),
-                        "guidance_options_hash": None if guidance_options is None else canonical_hash(guidance_options),
+                        "guidance_options_json": (
+                            None if guidance_options is None else canonical_json(guidance_options)
+                        ),
+                        "guidance_options_hash": (
+                            None if guidance_options is None else canonical_hash(guidance_options)
+                        ),
                         "view_context_json": (
-                            None
-                            if view_context is None
-                            else canonical_json(view_context)
+                            None if view_context is None else canonical_json(view_context)
                         ),
                         "view_context_hash": (
-                            None
-                            if view_context is None
-                            else canonical_hash(view_context)
+                            None if view_context is None else canonical_hash(view_context)
                         ),
                         "idempotency_key": idempotency_key,
                         "command_hash": command_hash,
                         "now": now,
                     },
+                )
+                connection.execute(
+                    text(
+                        "UPDATE hc_companion_sessions SET updated_at = :now "
+                        "WHERE session_ref = :session_ref"
+                    ),
+                    {"now": now, "session_ref": target_session_ref},
                 )
                 connection.execute(
                     text(
@@ -627,57 +1835,175 @@ class SQLiteHumanCollaborationLadder:
                     "human_collaboration.companion_message_queued",
                     {
                         "scope_ref": scope_ref,
-                        "session_ref": session_ref,
+                        "session_ref": target_session_ref,
+                        "session_kind": str(native.session_kind),
                         "interaction_ref": interaction_ref,
                     },
                 )
         return self._query_turn(interaction_ref)
+
+    def _build_side_seed_context(
+        self,
+        scope_ref: str,
+        parent_session_ref: str,
+    ) -> dict[str, object]:
+        with self._database.read() as connection:
+            parent = connection.execute(
+                text(
+                    "SELECT session_ref, title, native_session_ref, writing_config_json "
+                    "FROM hc_companion_sessions WHERE session_ref = :parent_ref"
+                ),
+                {"parent_ref": parent_session_ref},
+            ).first()
+            if parent is None:
+                return {"mode": "summary_context", "parent_session_ref": parent_session_ref}
+            recent_rows = connection.execute(
+                text(
+                    "SELECT ordinal, message, display_message, assistant_status, assistant_content "
+                    "FROM hc_companion_turns WHERE session_ref = :parent_ref "
+                    "ORDER BY ordinal DESC LIMIT :limit"
+                ),
+                {"parent_ref": parent_session_ref, "limit": _SIDE_PARENT_RECENT_TURNS},
+            ).all()
+        recent_turns: list[dict[str, object]] = []
+        for item in reversed(recent_rows):
+            user_text = _bounded_excerpt(item.display_message or item.message)
+            entry: dict[str, object] = {
+                "ordinal": int(item.ordinal),
+                "user_excerpt": user_text,
+                "assistant_status": str(item.assistant_status),
+            }
+            if item.assistant_content:
+                entry["assistant_excerpt"] = _bounded_excerpt(item.assistant_content)
+            recent_turns.append(entry)
+        deliverables: list[str] = []
+        if callable(self._deliverables_lister):
+            try:
+                deliverables = list(self._deliverables_lister(scope_ref, parent_session_ref))[:30]
+            except Exception:
+                deliverables = []
+        writing_config = _decode_writing_config(parent.writing_config_json)
+        seed_context: dict[str, object] = {
+            "parent_title": parent.title,
+            "writing_config": writing_config,
+            "deliverable_paths": deliverables,
+            "recent_turns": recent_turns,
+            "read_only": True,
+        }
+        init_result = self._side_thread_initializer.initialize(
+            parent_session_ref=parent_session_ref,
+            parent_native_session_ref=parent.native_session_ref,
+            seed_context=seed_context,
+        )
+        return init_result.as_dict()
+
+    def _build_forked_side_history(
+        self,
+        session_ref: str,
+        current_generation: int,
+    ) -> list[dict[str, object]]:
+        with self._database.read() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT ordinal, message, display_message, assistant_status, assistant_content "
+                    "FROM hc_companion_turns "
+                    "WHERE session_ref = :session_ref AND native_session_generation < :generation "
+                    "ORDER BY ordinal DESC LIMIT :limit"
+                ),
+                {
+                    "session_ref": session_ref,
+                    "generation": current_generation,
+                    "limit": _SIDE_PARENT_RECENT_TURNS,
+                },
+            ).all()
+        history: list[dict[str, object]] = []
+        for item in reversed(rows):
+            entry: dict[str, object] = {
+                "ordinal": int(item.ordinal),
+                "user_excerpt": _bounded_excerpt(item.display_message or item.message),
+                "assistant_status": str(item.assistant_status),
+            }
+            if item.assistant_content:
+                entry["assistant_excerpt"] = _bounded_excerpt(item.assistant_content)
+            history.append(entry)
+        return history
 
     def process_drafting_once(self) -> bool:
         if self._recover_completed_companion_root_scope():
             return True
         now = time.time()
         has_retry_cols = getattr(self, "_has_turn_retry_columns", True)
-        drafting_sql = (
-            "SELECT turns.*, sessions.scope_ref, native.native_session_ref AS generation_native_session_ref "
-            "FROM hc_companion_turns AS turns JOIN hc_companion_sessions AS "
-            "sessions ON sessions.session_ref = turns.session_ref JOIN hc_companion_native_sessions AS native "
-            "ON native.session_ref=turns.session_ref AND native.generation=turns.native_session_generation WHERE "
-            "(turns.next_retry_at IS NULL OR turns.next_retry_at <= :now) AND ("
-            "(turns.assistant_status = 'queued' AND NOT EXISTS (SELECT 1 FROM hc_companion_turns earlier "
-            "WHERE earlier.session_ref=turns.session_ref AND earlier.ordinal<turns.ordinal "
-            "AND earlier.assistant_status IN ('queued','processing'))) OR "
-            "(turns.assistant_status = 'processing' AND ("
-            "EXISTS (SELECT 1 FROM ar_run_controls AS controls WHERE "
-            "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
-            "AND controls.status IN ('running', 'completed') "
-            "AND controls.attempt_generation = turns.attempt_count) "
-            "OR (turns.next_retry_at IS NOT NULL AND NOT EXISTS ("
-            "SELECT 1 FROM ar_run_controls AS controls WHERE "
-            "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
-            "AND controls.status NOT IN ('running', 'completed')"
-            "))))) ORDER BY turns.created_at LIMIT 1"
-            if has_retry_cols
-            else
-            "SELECT turns.*, sessions.scope_ref, native.native_session_ref AS generation_native_session_ref "
-            "FROM hc_companion_turns AS turns JOIN hc_companion_sessions AS "
-            "sessions ON sessions.session_ref = turns.session_ref JOIN hc_companion_native_sessions AS native "
-            "ON native.session_ref=turns.session_ref AND native.generation=turns.native_session_generation WHERE "
-            "((turns.assistant_status = 'queued' AND NOT EXISTS (SELECT 1 FROM hc_companion_turns earlier "
-            "WHERE earlier.session_ref=turns.session_ref AND earlier.ordinal<turns.ordinal "
-            "AND earlier.assistant_status IN ('queued','processing'))) OR "
-            "(turns.assistant_status = 'processing' AND "
-            "EXISTS (SELECT 1 FROM ar_run_controls AS controls WHERE "
-            "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
-            "AND controls.status IN ('running', 'completed') "
-            "AND controls.attempt_generation = turns.attempt_count))) "
-            "ORDER BY turns.created_at LIMIT 1"
-        )
+        claimed_interaction_ref: str | None = None
+        claimed_session_ref: str | None = None
         with self._database.fenced_write() as connection:
-            row = connection.execute(
-                text(drafting_sql),
-                {"now": now} if has_retry_cols else {},
-            ).first()
+            with self._in_flight_lock:
+                exclude_interactions = tuple(sorted(self._in_flight_interactions))
+                exclude_sessions = tuple(sorted(self._in_flight_sessions))
+            params: dict[str, object] = {"now": now} if has_retry_cols else {}
+            exclusion_clauses = ["sessions.status = 'open'"]
+            if exclude_interactions:
+                placeholders = []
+                for idx, val in enumerate(exclude_interactions):
+                    key = f"ex_i_{idx}"
+                    params[key] = val
+                    placeholders.append(f":{key}")
+                exclusion_clauses.append(
+                    f"turns.interaction_ref NOT IN ({', '.join(placeholders)})"
+                )
+            if exclude_sessions:
+                placeholders = []
+                for idx, val in enumerate(exclude_sessions):
+                    key = f"ex_s_{idx}"
+                    params[key] = val
+                    placeholders.append(f":{key}")
+                exclusion_clauses.append(
+                    f"turns.session_ref NOT IN ({', '.join(placeholders)})"
+                )
+            exclusion_sql = " AND ".join(exclusion_clauses)
+            drafting_sql = (
+                "SELECT turns.*, sessions.scope_ref, sessions.session_kind, "
+                "sessions.parent_session_ref, sessions.forked_from_session_ref, "
+                "sessions.writing_config_json, "
+                "native.native_session_ref AS generation_native_session_ref "
+                "FROM hc_companion_turns AS turns JOIN hc_companion_sessions AS "
+                "sessions ON sessions.session_ref = turns.session_ref JOIN hc_companion_native_sessions AS native "
+                "ON native.session_ref=turns.session_ref AND native.generation=turns.native_session_generation WHERE "
+                f"{exclusion_sql} AND "
+                "(turns.next_retry_at IS NULL OR turns.next_retry_at <= :now) AND ("
+                "(turns.assistant_status = 'queued' AND NOT EXISTS (SELECT 1 FROM hc_companion_turns earlier "
+                "WHERE earlier.session_ref=turns.session_ref AND earlier.ordinal<turns.ordinal "
+                "AND earlier.assistant_status IN ('queued','processing'))) OR "
+                "(turns.assistant_status = 'processing' AND ("
+                "EXISTS (SELECT 1 FROM ar_run_controls AS controls WHERE "
+                "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
+                "AND controls.status IN ('running', 'completed') "
+                "AND controls.attempt_generation = turns.attempt_count) "
+                "OR (turns.next_retry_at IS NOT NULL AND NOT EXISTS ("
+                "SELECT 1 FROM ar_run_controls AS controls WHERE "
+                "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
+                "AND controls.status NOT IN ('running', 'completed')"
+                "))))) ORDER BY turns.created_at LIMIT 1"
+                if has_retry_cols
+                else
+                "SELECT turns.*, sessions.scope_ref, sessions.session_kind, "
+                "sessions.parent_session_ref, sessions.forked_from_session_ref, "
+                "sessions.writing_config_json, "
+                "native.native_session_ref AS generation_native_session_ref "
+                "FROM hc_companion_turns AS turns JOIN hc_companion_sessions AS "
+                "sessions ON sessions.session_ref = turns.session_ref JOIN hc_companion_native_sessions AS native "
+                "ON native.session_ref=turns.session_ref AND native.generation=turns.native_session_generation WHERE "
+                f"{exclusion_sql} AND "
+                "((turns.assistant_status = 'queued' AND NOT EXISTS (SELECT 1 FROM hc_companion_turns earlier "
+                "WHERE earlier.session_ref=turns.session_ref AND earlier.ordinal<turns.ordinal "
+                "AND earlier.assistant_status IN ('queued','processing'))) OR "
+                "(turns.assistant_status = 'processing' AND "
+                "EXISTS (SELECT 1 FROM ar_run_controls AS controls WHERE "
+                "controls.run_ref = turns.interaction_ref AND controls.run_kind = 'companion' "
+                "AND controls.status IN ('running', 'completed') "
+                "AND controls.attempt_generation = turns.attempt_count))) "
+                "ORDER BY turns.created_at LIMIT 1"
+            )
+            row = connection.execute(text(drafting_sql), params).first()
             if row is None:
                 return False
             updated = connection.execute(
@@ -699,11 +2025,33 @@ class SQLiteHumanCollaborationLadder:
             )
             if not updated.rowcount:
                 return False
+            claimed_interaction_ref = str(row.interaction_ref)
+            claimed_session_ref = str(row.session_ref)
+            with self._in_flight_lock:
+                self._in_flight_interactions.add(claimed_interaction_ref)
+                self._in_flight_sessions.add(claimed_session_ref)
+        try:
+            return self._execute_claimed_companion_turn(row)
+        finally:
+            with self._in_flight_lock:
+                if claimed_interaction_ref is not None:
+                    self._in_flight_interactions.discard(claimed_interaction_ref)
+                if claimed_session_ref is not None:
+                    self._in_flight_sessions.discard(claimed_session_ref)
+
+    def _execute_claimed_companion_turn(self, row) -> bool:
         job_ref = _companion_operation_ref(str(row.interaction_ref))
         provider_job_ref = job_ref
         continuation_control_revision: int | None = None
         attempt_count = int(row.attempt_count) + (
             1 if row.assistant_status == "queued" else 0
+        )
+        is_side = str(getattr(row, "session_kind", "assistant")) == "side"
+        writing_cfg = _decode_writing_config(getattr(row, "writing_config_json", None))
+        session_output_dir = (
+            str(writing_cfg["output_directory"])
+            if isinstance(writing_cfg, dict) and isinstance(writing_cfg.get("output_directory"), str)
+            else None
         )
         protection_effect = _companion_runtime_effect(
             scope_ref=str(row.scope_ref),
@@ -845,7 +2193,19 @@ class SQLiteHumanCollaborationLadder:
                     quest_ref=quest_ref,
                     current_question_ref=cur_q_ref,
                 )
-            draft = {
+            side_init_payload: dict[str, object] | None = None
+            if is_side and is_initial_turn and getattr(row, "parent_session_ref", None):
+                side_init_payload = self._build_side_seed_context(
+                    str(row.scope_ref),
+                    str(row.parent_session_ref),
+                )
+                if (
+                    native_ref is None
+                    and isinstance(side_init_payload.get("native_session_ref"), str)
+                    and side_init_payload["native_session_ref"]
+                ):
+                    native_ref = cast(str, side_init_payload["native_session_ref"])
+            draft: dict[str, object] = {
                 "interaction_kind": "conversation",
                 "scope_ref": row.scope_ref,
                 "authoritative_effect": False,
@@ -853,6 +2213,18 @@ class SQLiteHumanCollaborationLadder:
                 "native_session_generation": int(row.native_session_generation),
                 "selected_guidance": _turn_guidance_options(row) or {"strength": 3, "work_materials": None},
             }
+            if (
+                not is_side
+                and is_initial_turn
+                and getattr(row, "forked_from_session_ref", None)
+                and int(row.native_session_generation) > 1
+            ):
+                forked_history = self._build_forked_side_history(
+                    str(row.session_ref),
+                    int(row.native_session_generation),
+                )
+                if forked_history:
+                    draft["forked_side_history"] = forked_history
             request = IntentTurnRequest(
                 initialization_id=row.scope_ref,
                 draft_revision=0,
@@ -867,6 +2239,9 @@ class SQLiteHumanCollaborationLadder:
                 root_session_ref=str(row.session_ref),
                 rg_overview=rg_overview,
                 is_initial_generation_turn=is_initial_turn,
+                read_only=is_side,
+                side_init=side_init_payload,
+                output_directory=session_output_dir,
             )
             result = self._drafting_provider.reply(request)
             reply = _text(
@@ -889,7 +2264,7 @@ class SQLiteHumanCollaborationLadder:
                     "adapter_kind": adapter_kind,
                 }
             )
-            agent_proposal = getattr(result, "agent_proposal", None)
+            agent_proposal = None if is_side else getattr(result, "agent_proposal", None)
             if agent_proposal is not None:
                 agent_proposal = _document(
                     agent_proposal, "agent_proposal_invalid"
@@ -1054,100 +2429,149 @@ class SQLiteHumanCollaborationLadder:
             if callable(finish_job) and not outcome_unknown:
                 finish_job(provider_job_ref)
             return not outcome_unknown
+        aborted_closed_boundary = None
         with self._database.fenced_write() as connection:
-            current = connection.execute(text(
-                "SELECT turns.assistant_status,sessions.native_session_generation FROM hc_companion_turns turns "
-                "JOIN hc_companion_sessions sessions USING(session_ref) WHERE interaction_ref=:interaction_ref"),
-                {"interaction_ref": row.interaction_ref}).one()
-            if (current.assistant_status != "processing"
-                    or int(current.native_session_generation) != int(row.native_session_generation)):
-                return False
-            self._checkpoint_companion_native(connection, row, native_session_ref)
-            updated = connection.execute(
+            current = connection.execute(
                 text(
-                    "UPDATE hc_companion_turns SET assistant_status = 'completed', "
-                    "assistant_content = :reply, assistant_content_hash = "
-                    ":reply_hash, adapter_kind = :adapter_kind, reason_code = NULL, "
-                    "next_retry_at = NULL, "
-                    "updated_at = :now WHERE interaction_ref = :interaction_ref AND "
-                    "assistant_status = 'processing'"
+                    "SELECT turns.assistant_status, sessions.native_session_generation, "
+                    "sessions.status AS session_status "
+                    "FROM hc_companion_turns turns "
+                    "JOIN hc_companion_sessions sessions USING(session_ref) "
+                    "WHERE interaction_ref=:interaction_ref"
                 ),
-                {
-                    "interaction_ref": row.interaction_ref,
-                    "reply": reply,
-                    "reply_hash": canonical_hash(reply),
-                    "adapter_kind": adapter_kind,
-                    "now": time.time(),
-                },
-            )
-            if not updated.rowcount:
-                return False
-            self._finish_companion_turn(
-                connection,
-                row.interaction_ref,
-                "human_collaboration.companion_reply_recorded",
-            )
-            if agent_proposal is not None:
-                proposal_idempotency_key = (
-                    f"companion-agent-proposal:{row.interaction_ref}"
-                )
-                proposal_command_hash = canonical_hash(
-                    {
-                        "command": "record_agent_proposal",
-                        "scope_ref": row.scope_ref,
-                        "proposal": agent_proposal,
-                        "source_interaction_ref": row.interaction_ref,
-                    }
-                )
-                replay = _collaboration_command(
-                    connection,
-                    proposal_idempotency_key,
-                    "agent_proposal",
-                    proposal_command_hash,
-                )
-                if replay is None:
-                    proposal_ref = new_ref("agent_proposal")
-                    now = time.time()
+                {"interaction_ref": row.interaction_ref},
+            ).one()
+            if current.session_status != "open":
+                if current.assistant_status == "processing":
                     connection.execute(
                         text(
-                            "INSERT INTO hc_agent_proposals (proposal_ref, scope_ref, "
-                            "proposal_json, proposal_hash, status, idempotency_key, "
-                            "command_hash, created_at) VALUES (:proposal_ref, "
-                            ":scope_ref, :proposal_json, :proposal_hash, 'proposed', "
-                            ":idempotency_key, :command_hash, :now)"
+                            "UPDATE hc_companion_turns SET assistant_status = 'failed', "
+                            "reason_code = 'side_session_cleared', next_retry_at = NULL, "
+                            "updated_at = :now WHERE interaction_ref = :interaction_ref "
+                            "AND assistant_status = 'processing'"
                         ),
-                        {
-                            "proposal_ref": proposal_ref,
-                            "scope_ref": row.scope_ref,
-                            "proposal_json": canonical_json(agent_proposal),
-                            "proposal_hash": canonical_hash(agent_proposal),
-                            "idempotency_key": proposal_idempotency_key,
-                            "command_hash": proposal_command_hash,
-                            "now": now,
-                        },
+                        {"interaction_ref": row.interaction_ref, "now": time.time()},
                     )
-                    _record_collaboration_command(
+                    self._finish_companion_turn(
+                        connection,
+                        row.interaction_ref,
+                        "human_collaboration.companion_reply_failed",
+                    )
+                    aborted_closed_boundary = self._record_companion_runtime_boundary(
+                        connection,
+                        effect=protection_effect,
+                        interaction_ref=str(row.interaction_ref),
+                        attempt_count=attempt_count,
+                    )
+                current = None
+            elif (
+                current.assistant_status != "processing"
+                or int(current.native_session_generation) != int(row.native_session_generation)
+            ):
+                return False
+            else:
+                self._checkpoint_companion_native(connection, row, native_session_ref)
+                updated = connection.execute(
+                    text(
+                        "UPDATE hc_companion_turns SET assistant_status = 'completed', "
+                        "assistant_content = :reply, assistant_content_hash = "
+                        ":reply_hash, adapter_kind = :adapter_kind, reason_code = NULL, "
+                        "next_retry_at = NULL, "
+                        "updated_at = :now WHERE interaction_ref = :interaction_ref AND "
+                        "assistant_status = 'processing'"
+                    ),
+                    {
+                        "interaction_ref": row.interaction_ref,
+                        "reply": reply,
+                        "reply_hash": canonical_hash(reply),
+                        "adapter_kind": adapter_kind,
+                        "now": time.time(),
+                    },
+                )
+                if not updated.rowcount:
+                    return False
+                self._finish_companion_turn(
+                    connection,
+                    row.interaction_ref,
+                    "human_collaboration.companion_reply_recorded",
+                )
+                if agent_proposal is not None and not is_side:
+                    proposal_idempotency_key = (
+                        f"companion-agent-proposal:{row.interaction_ref}"
+                    )
+                    proposal_command_hash = canonical_hash(
+                        {
+                            "command": "record_agent_proposal",
+                            "scope_ref": row.scope_ref,
+                            "proposal": agent_proposal,
+                            "source_interaction_ref": row.interaction_ref,
+                        }
+                    )
+                    replay = _collaboration_command(
                         connection,
                         proposal_idempotency_key,
                         "agent_proposal",
                         proposal_command_hash,
-                        proposal_ref,
                     )
-                    self._feed.record(
-                        connection,
-                        "human_collaboration.agent_proposal_recorded",
-                        {
-                            "proposal_ref": proposal_ref,
-                            "scope_ref": row.scope_ref,
-                            "source_interaction_ref": row.interaction_ref,
-                        },
+                    if replay is None:
+                        proposal_ref = new_ref("agent_proposal")
+                        now = time.time()
+                        connection.execute(
+                            text(
+                                "INSERT INTO hc_agent_proposals (proposal_ref, scope_ref, "
+                                "proposal_json, proposal_hash, status, idempotency_key, "
+                                "command_hash, created_at) VALUES (:proposal_ref, "
+                                ":scope_ref, :proposal_json, :proposal_hash, 'proposed', "
+                                ":idempotency_key, :command_hash, :now)"
+                            ),
+                            {
+                                "proposal_ref": proposal_ref,
+                                "scope_ref": row.scope_ref,
+                                "proposal_json": canonical_json(agent_proposal),
+                                "proposal_hash": canonical_hash(agent_proposal),
+                                "idempotency_key": proposal_idempotency_key,
+                                "command_hash": proposal_command_hash,
+                                "now": now,
+                            },
+                        )
+                        _record_collaboration_command(
+                            connection,
+                            proposal_idempotency_key,
+                            "agent_proposal",
+                            proposal_command_hash,
+                            proposal_ref,
+                        )
+                        self._feed.record(
+                            connection,
+                            "human_collaboration.agent_proposal_recorded",
+                            {
+                                "proposal_ref": proposal_ref,
+                                "scope_ref": row.scope_ref,
+                                "source_interaction_ref": row.interaction_ref,
+                            },
+                        )
+                boundary = self._record_companion_runtime_boundary(
+                    connection,
+                    effect=protection_effect,
+                    interaction_ref=str(row.interaction_ref),
+                    attempt_count=attempt_count,
+                )
+        if current is None:
+            if root_runtime_scope is not None:
+                assert self._agent_runtime is not None
+                try:
+                    self._agent_runtime.complete_external_root_task_scope(
+                        root_kind="companion",
+                        root_runtime_scope=root_runtime_scope,
                     )
-            boundary = self._record_companion_runtime_boundary(
-                connection,
-                effect=protection_effect,
-                interaction_ref=str(row.interaction_ref),
-                attempt_count=attempt_count,
-            )
+                except OwnerConflict:
+                    pass
+            if aborted_closed_boundary is not None:
+                self._finish_companion_runtime_boundary(aborted_closed_boundary)
+            finish_job = getattr(self._drafting_provider, "finish_job", None)
+            if callable(finish_job):
+                finish_job(provider_job_ref)
+            return False
         if root_runtime_scope is not None:
             assert self._agent_runtime is not None
             self._agent_runtime.complete_external_root_task_scope(
@@ -1172,7 +2596,7 @@ class SQLiteHumanCollaborationLadder:
             raise OwnerConflict("companion_native_session_reused")
         updated = connection.execute(text(
             "UPDATE hc_companion_sessions SET native_session_ref=:native_session_ref, updated_at=:now "
-            "WHERE session_ref=:session_ref AND native_session_generation=:generation "
+            "WHERE session_ref=:session_ref AND status='open' AND native_session_generation=:generation "
             "AND (native_session_ref IS NULL OR native_session_ref=:native_session_ref) "
             "AND EXISTS (SELECT 1 FROM hc_companion_turns WHERE interaction_ref=:interaction_ref "
             "AND assistant_status='processing' AND native_session_generation=:generation)"), parameters)
@@ -1188,6 +2612,17 @@ class SQLiteHumanCollaborationLadder:
     def _recover_completed_companion_root_scope(self) -> bool:
         if self._agent_runtime is None:
             return False
+        with self._in_flight_lock:
+            exclude_interactions = tuple(sorted(self._in_flight_interactions))
+        params: dict[str, object] = {}
+        exclude_sql = ""
+        if exclude_interactions:
+            placeholders = []
+            for idx, val in enumerate(exclude_interactions):
+                key = f"ex_r_{idx}"
+                params[key] = val
+                placeholders.append(f":{key}")
+            exclude_sql = f"AND turns.interaction_ref NOT IN ({', '.join(placeholders)}) "
         with self._database.read() as connection:
             row = connection.execute(
                 text(
@@ -1203,8 +2638,9 @@ class SQLiteHumanCollaborationLadder:
                     "controls.root_session_ref = sessions.session_ref WHERE "
                     "turns.assistant_status = 'completed' AND controls.status = "
                     "'running' AND controls.attempt_generation = "
-                    "turns.attempt_count ORDER BY turns.updated_at LIMIT 1"
-                )
+                    f"turns.attempt_count {exclude_sql}ORDER BY turns.updated_at LIMIT 1"
+                ),
+                params,
             ).first()
         if row is None:
             return False
@@ -1367,75 +2803,205 @@ class SQLiteHumanCollaborationLadder:
 
     def query_companion_session(self, session_ref: str) -> dict[str, object] | None:
         with self._database.read() as connection:
-            scope_ref = connection.execute(text(
-                "SELECT scope_ref FROM hc_companion_sessions WHERE session_ref = :session_ref"),
-                {"session_ref": session_ref}).scalar_one_or_none()
-        if scope_ref is None:
-            return None
-        session = self.query_companion(str(scope_ref))
-        if session["session_ref"] != session_ref:
-            raise OwnerConflict("companion_session_invalid")
-        return session
-
-    def has_companion_writing_credential_binding(self, scope_ref: str, api_key_ref: str, endpoint: str, model: str) -> bool:
-        with self._database.read() as connection:
-            return connection.execute(text(
-                "SELECT 1 FROM hc_companion_turns turns JOIN hc_companion_sessions sessions "
-                "ON sessions.session_ref=turns.session_ref WHERE sessions.scope_ref=:scope "
-                "AND json_extract(turns.writing_model_json, '$.kind')='task_api' "
-                "AND json_extract(turns.writing_model_json, '$.api_key_ref')=:ref "
-                "AND json_extract(turns.writing_model_json, '$.endpoint')=:endpoint "
-                "AND json_extract(turns.writing_model_json, '$.model')=:model LIMIT 1"
-            ), {"scope": scope_ref, "ref": api_key_ref, "endpoint": endpoint, "model": model}).first() is not None
-
-    def query_companion_writing_model(self, interaction_ref: str) -> dict[str, object] | None:
-        # A follow-up/recovered turn uses the Writing selection in its native
-        # generation; /new cannot inherit a previous generation's selection.
-        with self._database.read() as connection:
-            row = connection.execute(text(
-                "SELECT original.writing_model_json FROM hc_companion_turns current "
-                "JOIN hc_companion_turns original ON original.session_ref=current.session_ref "
-                "AND original.native_session_generation=current.native_session_generation "
-                "AND original.ordinal<=current.ordinal WHERE current.interaction_ref=:ref "
-                "AND original.writing_model_json IS NOT NULL ORDER BY original.ordinal DESC LIMIT 1"
-            ), {"ref": interaction_ref}).first()
-        return None if row is None else decoded_object(row.writing_model_json)
-
-    def query_companion(self, scope_ref: str) -> dict[str, object]:
-        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
-        with self._database.read() as connection:
             session = connection.execute(
                 text(
-                    "SELECT * FROM hc_companion_sessions WHERE scope_ref = :scope_ref"
+                    "SELECT * FROM hc_companion_sessions WHERE session_ref = :session_ref"
                 ),
-                {"scope_ref": scope_ref},
+                {"session_ref": session_ref},
             ).first()
+            if session is None:
+                return None
+            turns = connection.execute(
+                text(
+                    "SELECT turns.*, sessions.scope_ref FROM hc_companion_turns AS turns "
+                    "JOIN hc_companion_sessions AS sessions ON sessions.session_ref = turns.session_ref "
+                    "WHERE turns.session_ref = :session_ref ORDER BY turns.ordinal"
+                ),
+                {"session_ref": session_ref},
+            ).all()
+            native_sessions = connection.execute(
+                text(
+                    "SELECT generation, native_session_ref, created_at "
+                    "FROM hc_companion_native_sessions "
+                    "WHERE session_ref = :session_ref ORDER BY generation"
+                ),
+                {"session_ref": session_ref},
+            ).all()
+            summary = self._build_session_summary(connection, session)
+        return {
+            **summary,
+            "native_sessions": [
+                {
+                    "generation": int(item.generation),
+                    "native_session_ref": item.native_session_ref,
+                    "created_at": float(item.created_at),
+                }
+                for item in native_sessions
+            ],
+            "turns": [_public_turn(item) for item in turns],
+        }
+
+    def has_companion_writing_credential_binding(
+        self,
+        scope_ref: str,
+        api_key_ref: str,
+        endpoint: str,
+        model: str,
+        *,
+        session_ref: str | None = None,
+    ) -> bool:
+        params: dict[str, object] = {
+            "scope": scope_ref,
+            "ref": api_key_ref,
+            "endpoint": endpoint,
+            "model": model,
+        }
+        session_clause = ""
+        if session_ref is not None:
+            session_clause = "AND sessions.session_ref = :session_ref "
+            params["session_ref"] = session_ref
+        with self._database.read() as connection:
+            from_turn = connection.execute(
+                text(
+                    "SELECT 1 FROM hc_companion_turns turns JOIN hc_companion_sessions sessions "
+                    "ON sessions.session_ref=turns.session_ref WHERE sessions.scope_ref=:scope "
+                    f"{session_clause}"
+                    "AND sessions.session_kind != 'side' "
+                    "AND json_extract(turns.writing_model_json, '$.kind')='task_api' "
+                    "AND json_extract(turns.writing_model_json, '$.api_key_ref')=:ref "
+                    "AND json_extract(turns.writing_model_json, '$.endpoint')=:endpoint "
+                    "AND json_extract(turns.writing_model_json, '$.model')=:model LIMIT 1"
+                ),
+                params,
+            ).first()
+            if from_turn is not None:
+                return True
+            from_session = connection.execute(
+                text(
+                    "SELECT 1 FROM hc_companion_sessions sessions WHERE sessions.scope_ref=:scope "
+                    f"{session_clause}"
+                    "AND sessions.session_kind != 'side' "
+                    "AND json_extract(sessions.writing_config_json, '$.model.kind')='task_api' "
+                    "AND json_extract(sessions.writing_config_json, '$.model.api_key_ref')=:ref "
+                    "AND json_extract(sessions.writing_config_json, '$.model.endpoint')=:endpoint "
+                    "AND json_extract(sessions.writing_config_json, '$.model.model')=:model LIMIT 1"
+                ),
+                params,
+            ).first()
+            return from_session is not None
+
+    def query_companion_writing_model(self, interaction_ref: str) -> dict[str, object] | None:
+        # Side threads are strictly read-only and never invoke external writing models.
+        # Formal turns resolve their writing model within their own (session_ref, generation),
+        # falling back to session-level writing_config_json (e.g. after /fork promotion).
+        with self._database.read() as connection:
+            meta = connection.execute(
+                text(
+                    "SELECT sessions.session_kind, sessions.writing_config_json "
+                    "FROM hc_companion_turns current "
+                    "JOIN hc_companion_sessions sessions ON sessions.session_ref = current.session_ref "
+                    "WHERE current.interaction_ref = :ref"
+                ),
+                {"ref": interaction_ref},
+            ).first()
+            if meta is None or meta.session_kind == "side":
+                return None
+            row = connection.execute(
+                text(
+                    "SELECT original.writing_model_json FROM hc_companion_turns current "
+                    "JOIN hc_companion_turns original ON original.session_ref=current.session_ref "
+                    "AND original.native_session_generation=current.native_session_generation "
+                    "AND original.ordinal<=current.ordinal WHERE current.interaction_ref=:ref "
+                    "AND original.writing_model_json IS NOT NULL ORDER BY original.ordinal DESC LIMIT 1"
+                ),
+                {"ref": interaction_ref},
+            ).first()
+            if row is not None:
+                return decoded_object(row.writing_model_json)
+            cfg = _decode_writing_config(meta.writing_config_json)
+            if isinstance(cfg, dict) and isinstance(cfg.get("model"), dict):
+                return cast(dict[str, object], cfg["model"])
+            return None
+
+    def query_companion(
+        self, scope_ref: str, *, session_ref: str | None = None
+    ) -> dict[str, object]:
+        scope_ref = _scope_ref(scope_ref, "companion_scope_required")
+        with self._database.read() as connection:
+            if session_ref is not None:
+                session = connection.execute(
+                    text(
+                        "SELECT * FROM hc_companion_sessions "
+                        "WHERE session_ref = :session_ref AND scope_ref = :scope_ref"
+                    ),
+                    {"session_ref": session_ref, "scope_ref": scope_ref},
+                ).first()
+            else:
+                session = self._primary_session_row(connection, scope_ref)
+                if session is None:
+                    session = connection.execute(
+                        text(
+                            "SELECT * FROM hc_companion_sessions "
+                            "WHERE scope_ref = :scope_ref AND session_kind != 'side' "
+                            "ORDER BY status = 'open' DESC, updated_at DESC, created_at DESC LIMIT 1"
+                        ),
+                        {"scope_ref": scope_ref},
+                    ).first()
             turns = (
                 []
                 if session is None
                 else connection.execute(
                     text(
-                        "SELECT * FROM hc_companion_turns WHERE session_ref = "
-                        ":session_ref ORDER BY ordinal"
+                        "SELECT turns.*, sessions.scope_ref FROM hc_companion_turns AS turns "
+                        "JOIN hc_companion_sessions AS sessions ON sessions.session_ref = turns.session_ref "
+                        "WHERE turns.session_ref = :session_ref ORDER BY turns.ordinal"
                     ),
                     {"session_ref": session.session_ref},
                 ).all()
             )
-            native_sessions = ([] if session is None else connection.execute(text(
-                "SELECT generation,native_session_ref,created_at FROM hc_companion_native_sessions "
-                "WHERE session_ref=:session_ref ORDER BY generation"), {"session_ref": session.session_ref}).all())
+            native_sessions = (
+                []
+                if session is None
+                else connection.execute(
+                    text(
+                        "SELECT generation,native_session_ref,created_at FROM hc_companion_native_sessions "
+                        "WHERE session_ref=:session_ref ORDER BY generation"
+                    ),
+                    {"session_ref": session.session_ref},
+                ).all()
+            )
+            open_rows = connection.execute(
+                text(
+                    "SELECT * FROM hc_companion_sessions "
+                    "WHERE scope_ref = :scope_ref AND session_kind != 'side' AND status = 'open' "
+                    "ORDER BY is_primary DESC, updated_at DESC, created_at DESC, session_ref DESC"
+                ),
+                {"scope_ref": scope_ref},
+            ).all()
+            session_summaries = [
+                self._build_session_summary(connection, item) for item in open_rows
+            ]
         busy = any(turn.assistant_status in {"queued", "processing"} for turn in turns)
         return {
             "scope_ref": scope_ref,
             "session_ref": None if session is None else session.session_ref,
+            "session_kind": "assistant" if session is None else str(session.session_kind),
+            "title": None if session is None else session.title,
             "status": "ready" if session is None else session.status,
             "native_session_generation": 1 if session is None else int(session.native_session_generation),
             "native_session_ref": None if session is None else session.native_session_ref,
             "can_start_new_session": not busy,
             "switch_block_reason": "companion_session_busy" if busy else None,
-            "native_sessions": [{"generation": int(item.generation), "native_session_ref": item.native_session_ref,
-                "created_at": float(item.created_at)} for item in native_sessions],
+            "native_sessions": [
+                {
+                    "generation": int(item.generation),
+                    "native_session_ref": item.native_session_ref,
+                    "created_at": float(item.created_at),
+                }
+                for item in native_sessions
+            ],
             "turns": [_public_turn(item) for item in turns],
+            "sessions": session_summaries,
         }
 
     def query_companion_reply(
@@ -1533,42 +3099,31 @@ class SQLiteHumanCollaborationLadder:
                 ).all()
             ]
         messages: list[dict[str, object]] = []
-        for scope_ref in scopes:
-            companion = self.query_companion(scope_ref)
-            for turn in cast(list[dict[str, object]], companion["turns"]):
-                interaction_ref = cast(str, turn["interaction_ref"])
-                context_projection = (
-                    {}
-                    if "view_context" not in turn
-                    else {"view_context": turn["view_context"]}
-                )
-                native_projection = {name: turn[name] for name in ("native_session_generation", "native_session_ref")}
-                messages.append(
-                    {
-                        "message_ref": f"{interaction_ref}:user",
-                        "scope_ref": scope_ref,
-                        "role": "user",
-                        "content": turn["message"],
-                        **({} if "display_message" not in turn else {"display_message": turn["display_message"]}),
-                        "status": "completed",
-                        "created_at": turn["created_at"],
-                        **context_projection,
-                        **native_projection,
-                    }
-                )
-                assistant_status = cast(str, turn["assistant_status"])
-                messages.append(
-                    {
-                        "message_ref": f"{interaction_ref}:assistant",
-                        "scope_ref": scope_ref,
-                        "role": "assistant",
-                        "content": turn["assistant_content"] or "",
-                        "status": assistant_status,
-                        "created_at": turn["updated_at"],
-                        "reason": turn["reason"],
-                        **context_projection,
-                        **native_projection,
-                    }
+        with self._database.read() as connection:
+            for scope_ref in scopes:
+                # Bounded recent turns across non-side sessions (full per-session history
+                # is fetched on demand via GET /api/v1/companion/sessions/{session_ref}/messages).
+                rows = connection.execute(
+                    text(
+                        "SELECT turns.*, sessions.scope_ref, sessions.session_kind "
+                        "FROM hc_companion_turns AS turns "
+                        "JOIN hc_companion_sessions AS sessions ON sessions.session_ref = turns.session_ref "
+                        "WHERE sessions.scope_ref = :scope_ref "
+                        "AND sessions.session_kind != 'side' "
+                        "ORDER BY turns.created_at DESC, turns.ordinal DESC "
+                        "LIMIT :turn_limit"
+                    ),
+                    {"scope_ref": scope_ref, "turn_limit": _SNAPSHOT_COMPANION_TURN_LIMIT},
+                ).all()
+                ordered_rows = list(reversed(rows))
+                kind_map = {str(r.session_ref): str(r.session_kind) for r in ordered_rows}
+                turns = [_public_turn(item) for item in ordered_rows]
+                messages.extend(
+                    _flatten_turns_to_messages(
+                        scope_ref,
+                        turns,
+                        session_kind_by_ref=kind_map,
+                    )
                 )
         return {
             "messages": messages,
@@ -3396,6 +4951,7 @@ def _public_turn(row) -> dict[str, object]:
     guidance_options = _turn_guidance_options(row)
     return {
         "interaction_ref": row.interaction_ref,
+        "session_ref": row.session_ref,
         "interaction_kind": "conversation",
         "scope_ref": getattr(row, "scope_ref", None),
         "ordinal": int(row.ordinal),

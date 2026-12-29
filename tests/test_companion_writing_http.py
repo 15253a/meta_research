@@ -128,11 +128,16 @@ def test_writing_enters_new_ordinary_conversation_once_and_keeps_editable_files(
         queued = response.json()
         after = human.query_companion(scope)
         assert after["session_ref"] == before["session_ref"]
-        assert after["native_session_generation"] == before["native_session_generation"] + 1
+        assert after["native_session_generation"] == before["native_session_generation"]
+        assert queued["session_ref"] != before["session_ref"]
+        writing_session = human.query_companion_session(queued["session_ref"])
+        assert writing_session is not None
+        assert writing_session["session_kind"] == "writing"
+        assert writing_session["native_session_generation"] == 1
         replay = client.post("/api/v1/companion/messages", json=body, headers=selected_headers)
         assert replay.status_code == 202, replay.text
         assert replay.json()["interaction_ref"] == queued["interaction_ref"]
-        assert human.query_companion(scope)["native_session_generation"] == after["native_session_generation"]
+        assert replay.json()["session_ref"] == queued["session_ref"]
         altered = {**body, "writing_request": {**body["writing_request"], "requirements": "Different task"}}
         assert client.post("/api/v1/companion/messages", json=altered, headers=selected_headers).status_code == 409
         assert human.process_drafting_once()
@@ -228,14 +233,15 @@ def test_selected_binary_materials_are_readable_exact_versions_and_replay_preser
         assert paths[2].read_text() == "condition,value\ncontrol,2\n"
 
         # Preparation may retry after export but before queue persistence.
+        writing_session_ref = response.json()["session_ref"]
         retry = writing_message(WritingRequest.model_validate(body["writing_request"]), body["message"],
-            memory, workspace_root=workspace, input_key=key)
+            memory, workspace_root=workspace, input_key=key, session_ref=writing_session_ref)
         retry_task, _ = json.JSONDecoder().raw_decode(retry.split("写作任务（普通助手会话）：\n", 1)[1])
         assert [item["path"] for item in retry_task["materials"]] == [str(path) for path in paths]
         paths[0].write_bytes(b"An edited copy must never be overwritten.")
         with pytest.raises(OwnerConflict, match="writing_input_changed"):
             writing_message(WritingRequest.model_validate(body["writing_request"]), body["message"],
-                memory, workspace_root=workspace, input_key=key)
+                memory, workspace_root=workspace, input_key=key, session_ref=writing_session_ref)
         replay = client.post("/api/v1/companion/messages", json=body, headers=selected_headers)
         assert replay.status_code == 202, replay.text
         assert replay.json()["interaction_ref"] == response.json()["interaction_ref"]
