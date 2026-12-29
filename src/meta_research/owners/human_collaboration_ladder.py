@@ -1198,12 +1198,28 @@ class SQLiteHumanCollaborationLadder:
             now = time.time()
             processing_rows = connection.execute(
                 text(
-                    "SELECT interaction_ref FROM hc_companion_turns "
-                    "WHERE session_ref = :side_ref AND assistant_status = 'processing'"
+                    "SELECT turns.interaction_ref, controls.control_revision "
+                    "FROM hc_companion_turns AS turns "
+                    "LEFT JOIN ar_run_controls AS controls "
+                    "ON controls.run_ref = turns.interaction_ref "
+                    "AND controls.run_kind = 'companion' "
+                    "AND controls.root_session_ref = turns.session_ref "
+                    "AND controls.attempt_generation = turns.attempt_count "
+                    "WHERE turns.session_ref = :side_ref "
+                    "AND turns.assistant_status = 'processing'"
                 ),
                 {"side_ref": side_ref},
             ).all()
-            processing_refs = [str(item.interaction_ref) for item in processing_rows]
+            cancel_job_refs: list[str] = []
+            for item in processing_rows:
+                interaction_ref = str(item.interaction_ref)
+                if item.control_revision is not None and int(item.control_revision) > 1:
+                    cancel_job_refs.append(
+                        _companion_continuation_job_ref(
+                            interaction_ref, int(item.control_revision)
+                        )
+                    )
+                cancel_job_refs.append(_companion_operation_ref(interaction_ref))
             cancelled_queued = connection.execute(
                 text(
                     "UPDATE hc_companion_turns "
@@ -1241,9 +1257,9 @@ class SQLiteHumanCollaborationLadder:
             )
         cancel_job = getattr(self._drafting_provider, "cancel_job", None)
         if callable(cancel_job):
-            for interaction_ref in processing_refs:
+            for job_ref in cancel_job_refs:
                 try:
-                    cancel_job(_companion_operation_ref(interaction_ref))
+                    cancel_job(job_ref)
                 except Exception:
                     pass
         return {

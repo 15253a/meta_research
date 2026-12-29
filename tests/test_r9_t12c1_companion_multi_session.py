@@ -9,7 +9,9 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from threading import Barrier, Event, Lock
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -948,5 +950,169 @@ def test_native_session_cleanup_protects_open_multi_sessions_and_reclaims_closed
         assert uuids["primary"] not in deleted_refs
         assert uuids["w1"] not in deleted_refs
         assert uuids["side_active"] not in deleted_refs
+    finally:
+        runtime.close()
+
+
+def test_side_clear_cancels_continuation_job_ref_when_control_revision_gt_1(tmp_path):
+    """When an in-flight /side turn runs under control_revision > 1,
+    clear_side_session must cancel both the active continuation job ref
+    and the base operation ref.
+    """
+    from meta_research.owners.human_collaboration_ladder import (
+        _companion_continuation_job_ref,
+        _companion_operation_ref,
+    )
+
+    started = threading.Event()
+    release = threading.Event()
+    cancelled_refs: list[str] = []
+
+    class CancellableSideProvider(DeterministicDraftingAdapter):
+        def runtime_binding(self):
+            return SimpleNamespace(
+                as_dict=lambda: {"provider": "test-codex", "mode": "side-cancel-test"}
+            )
+
+        def reply(self, request):
+            if getattr(request, "read_only", False):
+                started.set()
+                release.wait(timeout=15)
+            return super().reply(request)
+
+        def cancel_job(self, job_ref: str) -> None:
+            cancelled_refs.append(job_ref)
+
+    provider = CancellableSideProvider()
+    runtime = _build_runtime(tmp_path / "runtime", drafting=provider)
+    try:
+        quest_ref, _ = _accept_root_question(runtime, "side-cancel-cont")
+        scope = "quest:" + quest_ref
+        human = runtime.owners.human_collaboration
+        parent_ref = human.create_companion_session(
+            scope, "sc-w1", session_kind="writing", title="Parent"
+        )["session_ref"]
+        sent = human.send_side_message(scope, parent_ref, "Long side query", "sc-m1")
+        interaction_ref = sent["interaction_ref"]
+        side_ref = sent["session_ref"]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(human.process_companion_once)
+            assert started.wait(timeout=10), "side turn did not enter provider"
+            try:
+                # Simulate a resumed / recovered turn whose ar_run_controls row is on revision 2.
+                with runtime._database.write() as conn:
+                    updated = conn.execute(
+                        text(
+                            "UPDATE ar_run_controls SET control_revision = 2 "
+                            "WHERE run_ref = :run_ref AND run_kind = 'companion' "
+                            "AND root_session_ref = :session_ref"
+                        ),
+                        {"run_ref": interaction_ref, "session_ref": side_ref},
+                    )
+                    assert updated.rowcount == 1
+                cleared = human.clear_side_session(scope, parent_ref)
+                assert cleared["cleared"] is True
+            finally:
+                release.set()
+            fut.result(timeout=15)
+
+        expected_cont = _companion_continuation_job_ref(interaction_ref, 2)
+        expected_base = _companion_operation_ref(interaction_ref)
+        assert expected_cont in cancelled_refs
+        assert expected_base in cancelled_refs
+    finally:
+        release.set()
+        runtime.close()
+
+
+def test_companion_child_worker_health_surfaces_parking_and_unparks_cleanly(tmp_path, monkeypatch):
+    """Child companion worker slots attach to quest_drafting_worker health:
+    parking on slot 2+ surfaces via /internal/readiness & worker_check without
+    altering the 19-check readiness schema, and unpark_workers() wakes it cleanly.
+    """
+    import asyncio
+    from meta_research import web as web_module
+
+    monkeypatch.setenv("META_RESEARCH_COMPANION_MAX_CONCURRENCY", "2")
+    monkeypatch.setattr(web_module, "UPSTREAM_FAILURE_PARK_THRESHOLD", 1)
+    monkeypatch.setattr(web_module, "UPSTREAM_FAILURE_BACKOFF_SCHEDULE_SECONDS", (0.01,))
+    monkeypatch.setattr(web_module, "WORKER_PARK_POLL_SECONDS", 0.05)
+
+    runtime = _build_runtime(tmp_path / "runtime", drafting=DeterministicDraftingAdapter())
+    child_calls = 0
+    child_parked = threading.Event()
+    child_resumed = threading.Event()
+    allow_child_succeed = threading.Event()
+
+    def failing_then_ok_companion() -> bool:
+        nonlocal child_calls
+        child_calls += 1
+        if not allow_child_succeed.is_set():
+            raise web_module.InfrastructureFailure(
+                "provider.failed",
+                detail_kind="transient_5xx",
+                http_status=503,
+            )
+        child_resumed.set()
+        return False
+
+    monkeypatch.setattr(
+        runtime.owners.human_collaboration,
+        "process_drafting_once",
+        lambda: False,
+    )
+    monkeypatch.setattr(
+        runtime.owners.human_collaboration,
+        "process_companion_once",
+        failing_then_ok_companion,
+    )
+
+    try:
+        async def _scenario() -> None:
+            parent_health = web_module.ReconciliationHealth()
+            change_count = 0
+
+            def on_change() -> None:
+                nonlocal change_count
+                change_count += 1
+                if parent_health.effective_health().parked:
+                    child_parked.set()
+
+            task = asyncio.create_task(
+                web_module._process_quest_drafting(
+                    runtime, parent_health, on_health_change=on_change
+                )
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not child_parked.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                assert child_parked.is_set(), "child companion slot did not park"
+                assert parent_health.status == "ready"
+                assert parent_health.parked is False
+                effective = parent_health.effective_health()
+                assert effective is not parent_health
+                assert effective.parked is True
+                assert effective.status == "unavailable"
+                assert (effective.last_error or "").startswith("worker_parked:")
+                assert change_count >= 1
+
+                # Wake via parent_health (same path as unpark_workers()) and verify clean resume!
+                allow_child_succeed.set()
+                assert parent_health.wake(clear_parked=True, clear_backoff=True) is True
+                deadline = time.monotonic() + 5.0
+                while not child_resumed.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                assert child_resumed.is_set(), "child companion slot did not resume after wake"
+                assert parent_health.effective_health().status == "ready"
+                assert parent_health.effective_health().parked is False
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            # Cleanup removes child health references on exit.
+            assert parent_health._children == []
+
+        asyncio.run(_scenario())
     finally:
         runtime.close()

@@ -686,6 +686,9 @@ test("#12c-1 Chrome L1: Companion & P4 Writing multi-session parallel switching,
   await expect(boundaryPanel).toContainText("#12c-2");
   await page.getByTestId("p4-route-boundary-btn").click();
 
+  // While W1 is actively busy, type a W1 follow-up draft, switch to W2, verify draft isolation, and switch back!
+  await page.getByTestId("p4-chat-input").fill("W1 专属改稿草稿（绝不能串到 W2）");
+
   // While W1 is actively busy, click `+ 新建会话` -> creates W2 with zero companion_session_busy & isolated model state!
   await expect(page.getByTestId("p4-new-session-btn")).toBeEnabled();
   await page.getByTestId("p4-new-session-btn").click();
@@ -693,11 +696,21 @@ test("#12c-1 Chrome L1: Companion & P4 Writing multi-session parallel switching,
   await expect(page.getByTestId("p4-model-rekey-btn")).toContainText("当前研究模型");
   await expect(page.getByTestId("p4-session-switcher")).toContainText("+1 并行");
 
-  // Switch back to W1 and rename W1
+  // Switch W2 into conversation view or open `/side` on W2 to verify W1's draft never leaks into W2
+  await page.getByTestId("p4-side-toggle-btn").click();
+  const w2SideInput = page.getByTestId("p4-side-thread-pane").first().getByTestId("p4-side-input");
+  await expect(w2SideInput).toHaveValue("");
+  await w2SideInput.fill("W2 专属旁支草稿");
+
+  // Switch back to W1 -> W1 follow-up draft is restored verbatim, and W1 `/side` does NOT show W2's side draft!
   await page.getByTestId("p4-session-switcher").click();
   await page.getByTestId("p4-session-item-companion_session_w1").click();
   await expect(page.getByTestId("p4-session-switcher")).toContainText("主论文初稿");
   await expect(page.getByTestId("p4-model-rekey-btn")).toContainText("密钥异常 · 原地更新");
+  await expect(page.getByTestId("p4-chat-input")).toHaveValue("W1 专属改稿草稿（绝不能串到 W2）");
+  await expect(page.getByTestId("p4-side-thread-pane").first().getByTestId("p4-side-input")).toHaveValue("");
+  await page.getByTestId("p4-side-toggle-btn").click();
+  await page.getByTestId("p4-chat-input").fill("");
 
   await page.getByTestId("p4-rename-btn").click();
   await page.getByTestId("p4-rename-input").fill("ICML 主论文稿");

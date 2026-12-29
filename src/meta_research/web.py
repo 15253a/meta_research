@@ -198,6 +198,20 @@ class ReconciliationHealth:
     next_retry_at: float | None = None
     _wake_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
     _wake_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False, compare=False)
+    _children: list["ReconciliationHealth"] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
+
+    def effective_health(self) -> "ReconciliationHealth":
+        if self.parked or self.status != "ready":
+            return self
+        for child in self._children:
+            if child.parked:
+                return child
+        for child in self._children:
+            if child.status != "ready":
+                return child
+        return self
 
     def wake(self, *, clear_parked: bool = False, clear_backoff: bool = False) -> bool:
         was_parked = self.parked
@@ -226,6 +240,9 @@ class ReconciliationHealth:
                     loop.call_soon_threadsafe(event.set)
             else:
                 event.set()
+        for child in list(self._children):
+            if child.wake(clear_parked=clear_parked, clear_backoff=clear_backoff):
+                cleared = True
         return cleared
 
 
@@ -1522,7 +1539,7 @@ def create_app(
         if cutover_pending:
             return {"name": name, "status": "unavailable", "reason": {"code": "provider_cutover_in_progress"}}
         task = worker_tasks.get(name)
-        health = worker_health[name]
+        health = worker_health[name].effective_health()
         running = task is not None and not task.done()
         if running and health.status == "ready":
             return {"name": name, "status": "ready"}
@@ -1970,7 +1987,7 @@ def create_app(
 
         def readiness_entry(name: str) -> dict[str, object]:
             check = worker_check(name)
-            health_state = worker_health[name]
+            health_state = worker_health[name].effective_health()
             entry: dict[str, object] = {
                 "status": check["status"],
                 "last_error": health_state.last_error,
@@ -5326,19 +5343,28 @@ async def _process_quest_drafting(
     process_companion = getattr(
         runtime.owners.human_collaboration, "process_companion_once", None
     )
+    child_healths: list[ReconciliationHealth] = []
     if callable(process_companion):
         for slot in range(1, max_concurrency):
+            child_health = ReconciliationHealth()
+            child_healths.append(child_health)
+            health._children.append(child_health)
             tasks.append(
                 _process_background_operation(
                     process_companion,
-                    health=ReconciliationHealth(),
+                    health=child_health,
                     worker_label=f'companion session worker {slot + 1}',
                     timeout_code='companion_turn_operation_timeout',
                     timeout_seconds=PROVIDER_WORKER_WATCHDOG_SECONDS,
-                    on_health_change=None,
+                    on_health_change=on_health_change,
                 )
             )
-    await asyncio.gather(*tasks)
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for child_health in child_healths:
+            if child_health in health._children:
+                health._children.remove(child_health)
 
 
 async def _process_first_question_deepfetch(
