@@ -7183,6 +7183,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
         target_execution_closure_verifier: TargetExecutionClosureVerifier
         | None = None,
         reasoning_content_verifier: ReasoningContentReceiptVerifier | None = None,
+        execution_engine=None,
+        workspace: Path | None = None,
     ) -> None:
         self._database = database
         self._feed = feed
@@ -7209,6 +7211,8 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             target_execution_closure_verifier
         )
         self._reasoning_content_verifier = reasoning_content_verifier
+        self._execution_engine = execution_engine
+        self._workspace = workspace
         self._target_measurement_execution_reader: (
             TargetMeasurementExecutionReader | None
         ) = None
@@ -9762,6 +9766,13 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             preview_hash=preview_hash,
             receipt=confirmation,
         )
+        default_stage_models = (
+            self._execution_engine.resolve_default_stage_models(
+                workspace=self._workspace
+            )
+            if self._execution_engine is not None
+            else None
+        )
         with self._database.fenced_write() as connection:
             existing = connection.execute(
                 text(
@@ -9791,6 +9802,7 @@ class SQLiteResearchGraph(ResearchCandidatePromotionMixin, ResearchLiteratureOwn
             materialize_quest_conditions(
                 connection, initialization_id=initialization_id, quest_ref=quest_ref,
                 draft_revision=draft_revision, draft_hash=draft_hash,
+                default_stage_models=default_stage_models,
             )
             receipt_ref = new_ref("rg_quest_receipt")
             bindings = {
@@ -23659,6 +23671,8 @@ def create_research_graph_interface(
     target_execution_closure_verifier: TargetExecutionClosureVerifier
     | None = None,
     reasoning_content_verifier: ReasoningContentReceiptVerifier | None = None,
+    execution_engine=None,
+    workspace: Path | None = None,
 ) -> ResearchGraphInterface:
     return SQLiteResearchGraph(
         database,
@@ -23677,4 +23691,6 @@ def create_research_graph_interface(
         target_candidate_proof_verifier,
         target_execution_closure_verifier,
         reasoning_content_verifier,
+        execution_engine=execution_engine,
+        workspace=workspace,
     )

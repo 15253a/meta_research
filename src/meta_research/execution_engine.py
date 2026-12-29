@@ -244,7 +244,9 @@ class ExecutionEngineRuntime(ABC):
         env_model = configured_default_model_env(stage_default=(stage is not None), fallback="")
         if env_model:
             return env_model
-        active_catalog = catalog
+        active_catalog = (
+            catalog if catalog is not None else self.discover_models(workspace)
+        )
         if active_catalog is not None:
             if active_catalog.default_model and is_valid_model_id(active_catalog.default_model):
                 return active_catalog.default_model
@@ -262,18 +264,25 @@ class ExecutionEngineRuntime(ABC):
         base = self.resolve_default_model(stage="plan", catalog=catalog, workspace=workspace)
         return {stage: base for stage in RESEARCH_STAGES}
 
-    def runtime_models_view(
+    def resolve_catalog_and_view(
         self, *, force_refresh: bool = False, workspace: Path | None = None
-    ) -> dict[str, object]:
+    ) -> tuple[EngineModelCatalog, dict[str, object]]:
         probe_result = self.probe(workspace)
         catalog = self.discover_models(workspace, force_refresh=force_refresh)
         observed_version = catalog.observed_version or probe_result.observed_version
         if observed_version != catalog.observed_version:
             catalog = replace(catalog, observed_version=observed_version)
-        return catalog.as_dict(
+        return catalog, catalog.as_dict(
             engine_display_name=self.display_name,
             engine_status=probe_result.status,
         )
+
+    def runtime_models_view(
+        self, *, force_refresh: bool = False, workspace: Path | None = None
+    ) -> dict[str, object]:
+        return self.resolve_catalog_and_view(
+            force_refresh=force_refresh, workspace=workspace
+        )[1]
 
 
 def _find_data_root(workspace: Path | DataRoot | None) -> DataRoot | None:

@@ -37,6 +37,7 @@ from meta_research.codex_runtime import (
     CODEX_REASONING_SUMMARY_CONFIG,
     CODEX_DEEPFETCH_MCP_TOOL_TIMEOUT_CONFIG,
     CODEX_DEEPFETCH_REASONING_EFFORT_CONFIG,
+    codex_reasoning_effort,
     codex_service_tier_arguments,
 )
 from meta_research.native_guidance import live_native_argv, sealed_native_cli_version
@@ -3359,7 +3360,7 @@ class CodexDeepFetchAdapter:
                     "--config",
                     'approval_policy="never"',
                     "--config",
-                    CODEX_DEEPFETCH_REASONING_EFFORT_CONFIG,
+                    f'model_reasoning_effort="{codex_reasoning_effort(self._model_ref, intent="high", workspace=self._workspace)}"',
                     "--config",
                     CODEX_REASONING_SUMMARY_CONFIG,
                     *codex_service_tier_arguments(self._workspace),
@@ -3848,7 +3849,7 @@ class CodexDeepFetchAdapter:
             "--config",
             'approval_policy="never"',
             "--config",
-            CODEX_DEEPFETCH_REASONING_EFFORT_CONFIG,
+            f'model_reasoning_effort="{codex_reasoning_effort(self._model_ref, intent="high", workspace=self._workspace)}"',
             "--config",
             CODEX_REASONING_SUMMARY_CONFIG,
             *codex_service_tier_arguments(self._workspace),

@@ -642,8 +642,20 @@ def test_non_codex_mock_claude_engine_pluggable_end_to_end(tmp_path: Path):
         quest_ref = _seed_quest_in_runtime(prod_runtime)
         db = prod_runtime._database
 
-        # 1. runtime_conditions reads dynamic claude models & saves custom non-gpt models
+        # 1. Newly accepted Quest materializes engine-derived defaults BEFORE any manual save
         conditions = read_runtime_conditions(root.root, quest_ref, database=db, execution_engine=claude_engine)
+        assert conditions["stage_models"] == {
+            stage: "claude-opus-4-6"
+            for stage in ("idea", "plan", "bundle", "target", "reasoning")
+        }
+        assert (
+            selected_stage_model(root.root, "idea", quest_ref=quest_ref, default="fallback")
+            == "claude-opus-4-6"
+        )
+        assert (
+            selected_stage_model(root.root, "target", quest_ref=quest_ref, default="fallback")
+            == "claude-opus-4-6"
+        )
         assert conditions["available_stage_models"] == [
             "claude-opus-4-6",
             "claude-sonnet-4-5",
@@ -968,4 +980,160 @@ def test_companion_resets_and_rebuilds_initial_prompt_on_resume_rejection(tmp_pa
     assert "companion-work.md" in str(observed_calls[1]["prompt"])
     assert "current_draft=" in str(observed_calls[1]["prompt"])
     assert "继续当前 Companion 会话" not in str(observed_calls[1]["prompt"])
+
+
+def test_codex_accept_quest_materializes_cached_dynamic_default_model(tmp_path: Path):
+    """When Codex dynamic discovery has cached a newer default model (e.g. gpt-9.0-aurora),
+    newly accepted Quests materialize that dynamic default instead of hardcoded gpt-6.2-*.
+    """
+    from meta_research.composition import build_production_runtime
+    from meta_research.execution_engine import (
+        CodexExecutionEngine,
+        EngineModelCapability,
+        EngineModelCatalog,
+    )
+    from meta_research.paths import prepare_data_root
+    from meta_research.runtime_conditions import read_runtime_conditions, selected_stage_model
+    from test_corrected_quest_initialization import DeterministicDraftingAdapter, DeterministicProbe
+
+    root = prepare_data_root(tmp_path / "codex-dynamic-default")
+    engine = CodexExecutionEngine(root)
+    engine._write_disk_cache(
+        root,
+        EngineModelCatalog(
+            engine_id="codex",
+            source="live",
+            observed_version="0.999.1",
+            observed_at=1_800_000_000.0,
+            degraded=False,
+            default_model="gpt-9.0-aurora",
+            models=(
+                EngineModelCapability(
+                    model_id="gpt-9.0-aurora",
+                    display_name="GPT-9.0 Aurora",
+                    supported_reasoning_levels=("low", "medium", "high", "ultra"),
+                    default_reasoning_level="high",
+                    is_default=True,
+                ),
+            ),
+        ),
+    )
+    drafting = DeterministicDraftingAdapter()
+    runtime = build_production_runtime(
+        root,
+        proposal_drafter=drafting,
+        intent_drafting_provider=drafting,
+        host_compute_probe=DeterministicProbe(),
+        execution_engine=engine,
+        startup_power_probe=False,
+        startup_harness_diagnostics=False,
+    )
+    try:
+        quest_ref = _seed_quest_in_runtime(runtime)
+        conditions = read_runtime_conditions(
+            root.root, quest_ref, database=runtime._database, execution_engine=engine
+        )
+        assert conditions["stage_models"] == {
+            stage: "gpt-9.0-aurora"
+            for stage in ("idea", "plan", "bundle", "target", "reasoning")
+        }
+        assert (
+            selected_stage_model(root.root, "plan", quest_ref=quest_ref, default="fallback")
+            == "gpt-9.0-aurora"
+        )
+    finally:
+        runtime.close()
+
+
+def test_drafting_deepfetch_recorder_and_acquisition_adapt_reasoning_effort_to_model_capabilities(
+    tmp_path: Path,
+):
+    """Models supporting only (low, medium) or (low,) must degrade DeepFetch/Drafting/Recorder/Acquisition
+    model_reasoning_effort instead of emitting unsupported high/medium levels.
+    """
+    from types import SimpleNamespace
+    from meta_research.acquisition_root import _AcquisitionCodexAdapter
+    from meta_research.deepfetch import CodexDeepFetchAdapter
+    from meta_research.execution_engine import (
+        CodexExecutionEngine,
+        EngineModelCapability,
+        EngineModelCatalog,
+        invalidate_engine_model_cache,
+    )
+    from meta_research.paths import prepare_data_root
+    from meta_research.quest_drafting import CodexDraftingAdapter
+    from meta_research.timeline_summary_provider import CodexTimelineSummaryAdapter
+
+    root = prepare_data_root(tmp_path / "effort-degrade-root")
+    invalidate_engine_model_cache(root)
+    engine = CodexExecutionEngine(root)
+    engine._write_disk_cache(
+        root,
+        EngineModelCatalog(
+            engine_id="codex",
+            source="live",
+            observed_version="0.999.1",
+            observed_at=1_800_000_000.0,
+            degraded=False,
+            default_model="mini-med-only",
+            models=(
+                EngineModelCapability(
+                    model_id="mini-med-only",
+                    display_name="Mini Med Only",
+                    supported_reasoning_levels=("low", "medium"),
+                    default_reasoning_level="medium",
+                ),
+                EngineModelCapability(
+                    model_id="nano-low-only",
+                    display_name="Nano Low Only",
+                    supported_reasoning_levels=("low",),
+                    default_reasoning_level="low",
+                ),
+            ),
+        ),
+    )
+
+    # 1. Drafting (intent="high") degrades to "medium" for mini-med-only and "low" for nano-low-only
+    drafting_med = CodexDraftingAdapter(root.root / "drafting", model_ref="mini-med-only")
+    drafting_med_argv = drafting_med._provider_argv(
+        tmp_path / "s.json", tmp_path / "r.json", native_session_ref=None, ephemeral=True
+    )
+    assert 'model_reasoning_effort="medium"' in drafting_med_argv
+    assert 'model_reasoning_effort="high"' not in drafting_med_argv
+
+    drafting_low = CodexDraftingAdapter(root.root / "drafting", model_ref="nano-low-only")
+    drafting_low_argv = drafting_low._provider_argv(
+        tmp_path / "s.json", tmp_path / "r.json", native_session_ref=None, ephemeral=True
+    )
+    assert 'model_reasoning_effort="low"' in drafting_low_argv
+
+    # 2. DeepFetch durable argv (intent="high") degrades to "medium" for mini-med-only
+    df = CodexDeepFetchAdapter(root.root / "deepfetch-provider", model_ref="mini-med-only")
+    df_argv = df._durable_argv(
+        job_ref="job-degrade",
+        runtime_binding_hash="a" * 64,
+        schema_path=tmp_path / "s.json",
+        result_path=tmp_path / "r.json",
+        native_session_ref=None,
+    )
+    assert 'model_reasoning_effort="medium"' in df_argv
+    assert 'model_reasoning_effort="high"' not in df_argv
+
+    # 3. Recorder (intent="medium") degrades to "low" for nano-low-only
+    recorder = CodexTimelineSummaryAdapter(
+        root.root / "recorder",
+        channels=SimpleNamespace(url="http://127.0.0.1:8765/mcp"),
+        model_ref="nano-low-only",
+    )
+    rec_argv = recorder._provider_argv(
+        tmp_path / "s.json", tmp_path / "r.json", native_session_ref=None, ephemeral=False
+    )
+    assert 'model_reasoning_effort="low"' in rec_argv
+    assert 'model_reasoning_effort="medium"' not in rec_argv
+
+    # 4. Acquisition (intent="medium") degrades to "low" for nano-low-only
+    acq = _AcquisitionCodexAdapter(root.root / "acq", model_ref="nano-low-only")
+    assert acq._reasoning_preset_config("nano-low-only") == 'model_reasoning_effort="low"'
+    assert acq._reasoning_preset_config("mini-med-only") == 'model_reasoning_effort="medium"'
+
 

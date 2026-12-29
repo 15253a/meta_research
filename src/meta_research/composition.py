@@ -769,6 +769,7 @@ def build_production_runtime(
         deepfetch_provider,
         unit_kinds=("deepfetch",),
     )
+    resolved_execution_engine = execution_engine or execution_engine_for_root(data_root)
     research_graph = create_research_graph_interface(
         database=database,
         feed=feed,
@@ -784,6 +785,8 @@ def build_production_runtime(
         plan_content_verifier=research_memory_receipts,
         runtime_control_verifier=attempt_receipts,
         reasoning_content_verifier=research_memory_receipts,
+        execution_engine=resolved_execution_engine,
+        workspace=data_root.root,
     )
     research_memory = create_research_memory_interface(
         database=database,
@@ -1257,7 +1260,7 @@ def build_production_runtime(
             "name": "target_root_lifecycle",
             "status": "ready",
         },
-        execution_engine=execution_engine or execution_engine_for_root(data_root),
+        execution_engine=resolved_execution_engine,
         runtime_protection=runtime_protection,
         root_operation_diagnostics=root_operation_diagnostics,
         root_workspaces=root_workspaces,

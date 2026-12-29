@@ -9,7 +9,10 @@ import tempfile
 import tomllib
 from urllib.parse import urlsplit
 
-from meta_research.codex_runtime import codex_service_tier_arguments
+from meta_research.codex_runtime import (
+    codex_reasoning_effort,
+    codex_service_tier_arguments,
+)
 from meta_research.owners.common import canonical_hash
 from meta_research.quest_drafting import (
     CodexDraftingAdapter,
@@ -359,7 +362,7 @@ class CodexTimelineSummaryAdapter(CodexDraftingAdapter):
                 continue
             argv.append(arg)
         configs = (
-            f'model_reasoning_effort="{_RECORDER_REASONING_EFFORT}"',
+            f'model_reasoning_effort="{codex_reasoning_effort(self._model_ref, intent=_RECORDER_REASONING_EFFORT, workspace=self._workspace)}"',
             "model_instructions_file=" + json.dumps(str(_SKILL_PATH.resolve())),
             "developer_instructions=" + json.dumps(
                 "当前角色是独立的只读研究记录员（Research Recorder），严格按已加载的 research-recorder/SKILL.md 合同"

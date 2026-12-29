@@ -23,6 +23,7 @@ from meta_research.chat_progress import (
 from meta_research.codex_runtime import (
     CODEX_MODEL_REF,
     CODEX_REASONING_EFFORT_CONFIG,
+    codex_reasoning_effort,
 )
 from meta_research.execution_engine import is_valid_model_id, parse_observed_version
 from meta_research.provider_supervisor import (
@@ -100,7 +101,6 @@ _DISABLED_DRAFTING_CODEX_FEATURES = (
 _DRAFTING_CODEX_CONFIG_OVERRIDES = (
     "mcp_servers={}",
     'approval_policy="never"',
-    CODEX_REASONING_EFFORT_CONFIG,
     'web_search="disabled"',
     "tools.update_plan.enabled=false",
     "tools.experimental_request_user_input.enabled=false",
@@ -1078,6 +1078,7 @@ class CodexDraftingAdapter:
                 value
                 for config in (
                     *_DRAFTING_CODEX_CONFIG_OVERRIDES,
+                    f'model_reasoning_effort="{codex_reasoning_effort(self._model_ref, intent="high", workspace=self._workspace)}"',
                     "developer_instructions="
                     + json.dumps(_DRAFTING_DEVELOPER_INSTRUCTIONS, ensure_ascii=False),
                 )
