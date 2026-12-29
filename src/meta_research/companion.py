@@ -1180,7 +1180,7 @@ class CodexCompanionAdapter(
                 f"Your previous reply was {actual_length} characters, which exceeds the "
                 f"{INTENT_REPLY_MAX_LENGTH}-character chat reply limit. "
                 f"Write the full long draft, outline, or detailed material to a file under `{output_directory}/` "
-                "(no dot-prefixed path segments, <= 64 MiB per file, never modify `writing-inputs/` in place), "
+                "(no dot-prefixed path segments, <= 64 MiB per file; read locked materials on demand via their read-only readers), "
                 f"and return a valid JSON response matching the exact schema with a concise summary and the "
                 f"deliverable file path(s) in `reply` (<= {INTENT_REPLY_MAX_LENGTH} characters)."
             )
@@ -1188,7 +1188,7 @@ class CodexCompanionAdapter(
             instruction = (
                 f"你上一条回复共 {actual_length} 字，超过了聊天回复 {INTENT_REPLY_MAX_LENGTH} 字上限。"
                 f"请将长稿、长提纲或完整细目写入 `{output_directory}/` 目录下的文件"
-                "（路径不含 `.` 开头分段、单文件 <= 64 MiB、不得原地修改 `writing-inputs/`），"
+                "（路径不含 `.` 开头分段、单文件 <= 64 MiB；锁定参考材料按需通过只读 reader 取用），"
                 f"并按精确输出 schema 在 `reply` 中返回简洁摘要与交付文件路径（严格 <= {INTENT_REPLY_MAX_LENGTH} 字）。"
             )
         return instruction + "\ndrafting_response_schema=" + _canonical_json(reply_schema)

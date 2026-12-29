@@ -678,12 +678,12 @@ test("#12c-1 Chrome L1: Companion & P4 Writing multi-session parallel switching,
   // W1 has 401 auth error -> re-key button surfaces caution label
   await expect(page.getByTestId("p4-model-rekey-btn")).toContainText("密钥异常 · 原地更新");
 
-  // Verify honest `writing-inputs/` boundary disclosure (no fake #12c-2 T0 refresh!)
+  // Verify live T0 lightweight snapshot boundary disclosure (#12c-2)
   await page.getByTestId("p4-route-boundary-btn").click();
   const boundaryPanel = page.getByTestId("p4-route-boundary-panel");
   await expect(boundaryPanel).toBeVisible();
-  await expect(boundaryPanel).toContainText("writing-inputs/");
-  await expect(boundaryPanel).toContainText("#12c-2");
+  await expect(boundaryPanel).toContainText("T0");
+  await expect(boundaryPanel).toContainText("按需只读");
   await page.getByTestId("p4-route-boundary-btn").click();
 
   // While W1 is actively busy, type a W1 follow-up draft, switch to W2, verify draft isolation, and switch back!

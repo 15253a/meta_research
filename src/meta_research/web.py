@@ -1081,6 +1081,11 @@ class CompanionSideForkRequest(BaseModel):
     title: str | None = Field(default=None, max_length=160)
 
 
+class CompanionWritingSnapshotRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope_ref: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class HumanReplyUploadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["upload"]
@@ -2438,6 +2443,22 @@ def create_app(
             session_ref,
             _idempotency_key(request),
             title=body.title,
+        )
+
+    @app.post("/api/v1/companion/sessions/{session_ref}/snapshot/refresh")
+    def refresh_writing_session_snapshot(
+        session_ref: str,
+        request: Request,
+        body: CompanionWritingSnapshotRefreshRequest | None = None,
+    ) -> dict[str, object]:
+        scope = require_current_collaboration_scope(
+            None if body is None else body.scope_ref,
+            conflict_code="companion_scope_stale",
+        )
+        return runtime.owners.human_collaboration.refresh_writing_session_snapshot(
+            scope,
+            session_ref,
+            _idempotency_key(request),
         )
 
     @app.post("/api/v1/companion/messages", status_code=202)

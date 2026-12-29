@@ -48,12 +48,14 @@ def _assert_no_64hex(value: object, path: str = "$") -> None:
 
 
 def test_clean_db_migration_0105_single_head_and_foreign_keys(tmp_path):
+    from migration_support import schema_head
+
     db_path = tmp_path / "clean.sqlite3"
     upgrade_database(db_path)
     con = sqlite3.connect(db_path)
     try:
         heads = [row[0] for row in con.execute("SELECT version_num FROM alembic_version").fetchall()]
-        assert heads == ["0105_r9_t12c1_companion_multi_session"]
+        assert heads == [schema_head()]
         fk_violations = con.execute("PRAGMA foreign_key_check").fetchall()
         assert fk_violations == []
         cols = {
@@ -503,17 +505,17 @@ def test_shared_workspace_concurrent_writing_inputs_isolated_and_deepfetch_intac
         assert b1.location.workspace_ref == b2.location.workspace_ref
         assert b1.directory == b2.directory
 
-        # Mounted writing-inputs paths are isolated per session and contain zero 64-hex!
+        # T0 lightweight snapshots bind exact read-only ReaderRef pointers without pre-copying to writing-inputs/!
         task1 = json.loads(w1.json()["message"].split("写作任务（普通助手会话）：\n")[1].split("\n使用共用")[0])
         task2 = json.loads(w2.json()["message"].split("写作任务（普通助手会话）：\n")[1].split("\n使用共用")[0])
-        p1 = Path(task1["materials"][0]["path"])
-        p2 = Path(task2["materials"][0]["path"])
-        assert p1 != p2
-        assert p1.exists() and p2.exists()
-        assert p1.is_relative_to(b1.directory / "writing-inputs")
-        assert p2.is_relative_to(b1.directory / "writing-inputs")
-        _assert_no_64hex(str(p1))
-        _assert_no_64hex(str(p2))
+        assert not (b1.directory / "writing-inputs").exists()
+        assert "path" not in task1["materials"][0]
+        assert "path" not in task2["materials"][0]
+        assert task1["materials"][0]["reader"]["operation_id"] == "research_memory.content.read"
+        assert task2["materials"][0]["reader"]["operation_id"] == "research_memory.content.read"
+        assert task1["writing_snapshot"]["snapshot_ref"] != task2["writing_snapshot"]["snapshot_ref"]
+        _assert_no_64hex(task1)
+        _assert_no_64hex(task2)
         assert task1["output_directory"] != task2["output_directory"]
         assert task1["output_directory"].startswith("deliverables/")
         assert task2["output_directory"].startswith("deliverables/")

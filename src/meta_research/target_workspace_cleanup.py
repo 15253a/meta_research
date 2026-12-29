@@ -106,6 +106,30 @@ def _hc_mounted_locators(connection) -> tuple[str, ...]:
     return tuple(sorted(locators))
 
 
+def _writing_snapshot_protected_locators(connection) -> tuple[str, ...]:
+    """Collect active open writing session T0 snapshot protected physical paths."""
+    locators: set[str] = set()
+    rows = connection.execute(
+        text(
+            "SELECT snap.protected_paths_json "
+            "FROM hc_writing_snapshots snap "
+            "JOIN hc_companion_sessions s ON s.writing_snapshot_ref = snap.snapshot_ref "
+            "WHERE s.status = 'open'"
+        )
+    ).scalars()
+    for raw in rows:
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError) as error:
+            raise OwnerConflict('workspace_cleanup_writing_snapshot_invalid') from error
+        if not isinstance(items, list):
+            raise OwnerConflict('workspace_cleanup_writing_snapshot_invalid')
+        for item in items:
+            if isinstance(item, str) and item and Path(item).is_absolute():
+                locators.add(item)
+    return tuple(sorted(locators))
+
+
 def _protected_originals(locators):
     """Collect lexical and safely resolved original paths after closing DB snapshot."""
     paths = set()
@@ -217,8 +241,14 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
         except OwnerConflict as error:
             hc_locators = ()
             hc_protection_error = error.code
-        protection_scope = (linked_locators, hc_locators)
-        locators = (*linked_locators, *hc_locators)
+        try:
+            writing_locators = _writing_snapshot_protected_locators(connection)
+            writing_protection_error = None
+        except OwnerConflict as error:
+            writing_locators = ()
+            writing_protection_error = error.code
+        protection_scope = (linked_locators, hc_locators, writing_locators)
+        locators = (*linked_locators, *hc_locators, *writing_locators)
     runtime._workspace_cleanup_offset = offset + len(candidates) if len(candidates) == limit else 0
     report = []
     native_report = []
@@ -230,7 +260,10 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
     try:
         if hc_protection_error:
             raise OwnerConflict(hc_protection_error)
+        if writing_protection_error:
+            raise OwnerConflict(writing_protection_error)
         originals = _protected_originals(locators)
+        writing_originals = _protected_originals(writing_locators)
         storage = tuple(
             variant
             for root_path in runtime._protected_storage_roots
@@ -238,7 +271,7 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
         )
         protection_error = None
     except (OwnerConflict, OSError, RuntimeError, ValueError) as error:
-        originals, storage = (), ()
+        originals, writing_originals, storage = (), (), ()
         protection_error = error.code if isinstance(error, OwnerConflict) else type(error).__name__
     for candidate, reason in zip(candidates, reasons):
         record = {'workspace_ref': candidate['workspace_ref'], 'cycle_ref': candidate['cycle_ref'],
@@ -281,7 +314,14 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
                 continue
             protected = tuple(original for original in originals if _paths_overlap(path, original))
             if any(path == original or original in path.parents for original in protected):
-                record['reason'] = 'protected_original'
+                is_writing_only = any(
+                    path == original or original in path.parents for original in writing_originals
+                ) and not any(
+                    path == original or original in path.parents
+                    for original in protected
+                    if original not in writing_originals
+                )
+                record['reason'] = 'protected_writing_snapshot' if is_writing_only else 'protected_original'
                 continue
             identity = path.stat()
             amount = _workspace_bytes(path, protected)
@@ -292,7 +332,11 @@ def cleanup_completed_workspaces(runtime, *, dry_run=True, limit=10):
             # This recheck reads only database facts, and closes before any IO.
             with database.read_snapshot() as connection:
                 try:
-                    current_scope = (_linked_locators(connection), _hc_mounted_locators(connection))
+                    current_scope = (
+                        _linked_locators(connection),
+                        _hc_mounted_locators(connection),
+                        _writing_snapshot_protected_locators(connection),
+                    )
                     recheck_error = None
                 except OwnerConflict as error:
                     current_scope = None

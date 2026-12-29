@@ -205,6 +205,24 @@ def retained_asset_references(connection, version_ref):
             .all()
         )
         references.extend(f"{table}:{ref}" for ref in rows)
+    writing_snaps = (
+        connection.execute(
+            text(
+                "SELECT snap.snapshot_ref "
+                "FROM hc_writing_snapshots snap "
+                "JOIN hc_companion_sessions s ON s.writing_snapshot_ref = snap.snapshot_ref "
+                "WHERE s.status = 'open' "
+                "AND EXISTS ("
+                "  SELECT 1 FROM json_each(snap.protected_asset_refs_json) j "
+                "  WHERE j.value = :ref"
+                ") ORDER BY snap.snapshot_ref"
+            ),
+            {"ref": version_ref},
+        )
+        .scalars()
+        .all()
+    )
+    references.extend(f"hc_writing_snapshots:{ref}" for ref in writing_snaps)
     return references
 
 

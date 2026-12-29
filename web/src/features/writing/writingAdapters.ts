@@ -6,6 +6,7 @@ import {
   fetchCompanionSessions,
   fetchWritingSideSession,
   forkWritingSideSession,
+  refreshWritingSessionSnapshot,
   sendCompanionMessage,
   sendWritingSideMessage,
   startNewCompanionSession,
@@ -19,6 +20,7 @@ import {
   type CompanionSideSessionResponse,
   type CompanionWritingMaterial,
   type CompanionWritingRequest,
+  type WritingSnapshotRefreshResponse,
 } from "@/api";
 export {
   appendBackfillToMainInput,
@@ -27,6 +29,10 @@ export {
   resolveDefaultSelectedSessionRef,
   type WritingSlashCommand,
 } from "@/companionMultiSessionState";
+export {
+  describeSnapshotRefreshOutcome,
+  formatSnapshotObservedAt,
+} from "@/writingSnapshotState";
 
 /* ── Shared Constants (strictly aligned with companion_writing.py) ───── */
 
@@ -225,8 +231,7 @@ export interface WritingSideChannelSeam {
 }
 
 /**
- * Future seam for lightweight T0 snapshot manifest + manual refresh (#12c-2).
- * In #12c-1 selected materials remain materialized into `writing-inputs/` on launch.
+ * Seam for lightweight T0 snapshot manifest + single-session manual refresh (#12c-2).
  */
 export interface WritingSnapshotSeam {
   readonly mode: "writing_inputs_materialization" | "t0_lightweight_manifest";
@@ -236,7 +241,8 @@ export interface WritingSnapshotSeam {
   refreshSnapshot?: (params: {
     scopeRef: string;
     sessionRef: string;
-  }) => Promise<{ snapshot_ref: string; observed_at: string }>;
+    idempotencyNonce?: string;
+  }) => Promise<WritingSnapshotRefreshResponse>;
 }
 
 export const MULTI_SESSION_WRITING_ADAPTER: WritingSessionCapabilityAdapter = {
@@ -316,6 +322,17 @@ export const ROUTE_A_SIDE_CHANNEL_SEAM: WritingSideChannelSeam = {
   backlogTicketRef: "backlog-writing-sessions-and-light-snapshot#1b",
   unavailableReason:
     "当前为单活跃会话模式，侧边只读旁支对话（/side）待后端多 Session 并行底座完成后接入，此处不模拟本地回复。",
+};
+
+export const T0_LIGHTWEIGHT_SNAPSHOT_SEAM: WritingSnapshotSeam = {
+  mode: "t0_lightweight_manifest",
+  supportsManualRefresh: true,
+  backlogTicketRef: "#12c-2",
+  discloseBoundaryNote:
+    "发起写作时持久化轻量 T0 研究快照清单（语义短号，零 64 位哈希），锁定材料按需只读取用，不再预拷贝大目录；未手动刷新前基准不漂移，支持单会话按需点击「刷新快照」对齐最新研究进展。",
+  refreshSnapshot({ scopeRef, sessionRef, idempotencyNonce }) {
+    return refreshWritingSessionSnapshot(sessionRef, scopeRef, idempotencyNonce);
+  },
 };
 
 export const ROUTE_A_SNAPSHOT_SEAM: WritingSnapshotSeam = {
@@ -629,6 +646,14 @@ export function formatWritingApiError(error: unknown): string {
         return "所选写作模型暂时不可用，写作要求已保留。请核对模型设置后重试。";
       case "writing_material_version_unavailable":
         return "部分已选研究材料版本已变更或不可用，请刷新材料列表后重新勾选。";
+      case "writing_material_quest_scope_invalid":
+        return "所选资产属于其他研究项目，单项目写作会话禁止跨项目锁定外部项目资产。";
+      case "writing_material_hidden":
+        return "所选材料已被设为对研究隐藏，无法锁定到写作快照中。";
+      case "writing_snapshot_requires_writing_session":
+        return "仅正式写作会话支持刷新研究快照。";
+      case "writing_snapshot_not_initialized":
+        return "当前写作会话尚未发起写作基准，开始写作后即可按需手动刷新快照。";
       case "writing_output_directory_invalid":
         return "输出子目录格式无效，请使用安全相对路径（例如 deliverables）。";
       case "content_model_endpoint_invalid":
@@ -665,6 +690,7 @@ export type ParsedWritingLaunchMeta = {
   taskScope: CompanionWritingRequest["task_scope"];
   outputDirectory: string;
   model: CompanionWritingRequest["model"];
+  snapshotRef: string | null;
   basisObservedAt: string | null;
   materials: Array<{
     role: CompanionWritingMaterial["role"];
@@ -738,16 +764,24 @@ export function parseWritingLaunchTurnMeta(
       };
     }
 
+    const rawSnap =
+      parsed.writing_snapshot && typeof parsed.writing_snapshot === "object"
+        ? (parsed.writing_snapshot as Record<string, unknown>)
+        : null;
+    const snapshotRef =
+      rawSnap && typeof rawSnap.snapshot_ref === "string" ? rawSnap.snapshot_ref : null;
     const rawSci =
       parsed.scientific_context && typeof parsed.scientific_context === "object"
         ? (parsed.scientific_context as Record<string, unknown>)
         : null;
     const basisObservedAt =
-      rawSci && typeof rawSci.basis_observed_at === "string"
-        ? rawSci.basis_observed_at
-        : rawSci && typeof rawSci.basis_observed_at === "number"
-          ? formatCompanionTimestamp(rawSci.basis_observed_at)
-          : null;
+      rawSnap && typeof rawSnap.observed_at === "string"
+        ? rawSnap.observed_at
+        : rawSci && typeof rawSci.basis_observed_at === "string"
+          ? rawSci.basis_observed_at
+          : rawSci && typeof rawSci.basis_observed_at === "number"
+            ? formatCompanionTimestamp(rawSci.basis_observed_at)
+            : null;
 
     const materials: ParsedWritingLaunchMeta["materials"] = [];
     if (Array.isArray(parsed.materials)) {
@@ -765,8 +799,10 @@ export function parseWritingLaunchTurnMeta(
         ) {
           continue;
         }
+        const rawDisplay = typeof rec.display_name === "string" ? rec.display_name.trim() : "";
         const rawPath = typeof rec.path === "string" ? rec.path : "";
-        const shortName = rawPath.split(/[\\/]/).pop() || String(rec.version_ref ?? "材料");
+        const shortName =
+          rawDisplay || rawPath.split(/[\\/]/).pop() || String(rec.version_ref ?? "材料");
         materials.push({
           role,
           versionRef: typeof rec.version_ref === "string" ? rec.version_ref : "",
@@ -784,6 +820,7 @@ export function parseWritingLaunchTurnMeta(
           ? parsed.output_directory
           : "deliverables",
       model,
+      snapshotRef,
       basisObservedAt,
       materials,
     };

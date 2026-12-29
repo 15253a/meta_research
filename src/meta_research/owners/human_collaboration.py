@@ -2600,26 +2600,55 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
         guidance_options: dict[str, object] | None = None,
         writing_request: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        def prepare_writing(target_session_ref: str) -> tuple[str, dict[str, object]]:
+        def prepare_writing(target_session_ref: str):
             from meta_research.companion_writing import (
                 WritingRequest,
+                build_t0_writing_snapshot,
                 default_writing_output_directory,
                 sanitize_writing_config,
+                validate_and_resolve_writing_materials,
                 writing_message,
             )
             from meta_research.research_overview import ResearchOverviewReader
             if not scope_ref.startswith("quest:"):
                 raise OwnerConflict("writing_quest_required")
+            quest_ref = scope_ref.removeprefix("quest:")
             task = WritingRequest.model_validate(writing_request)
-            reader = ResearchOverviewReader(self._research_graph, self._advancement_engine,
-                self._research_memory, self._agent_runtime)
-            science = reader.writing_context(scope_ref.removeprefix("quest:"),
-                question_ref=None if view_context is None else view_context.get("question_ref"))
+            reader = ResearchOverviewReader(
+                self._research_graph,
+                self._advancement_engine,
+                self._research_memory,
+                self._agent_runtime,
+            )
+            science = reader.writing_context(
+                quest_ref,
+                question_ref=None if view_context is None else view_context.get("question_ref"),
+            )
             if self._root_workspaces is None:
                 raise OwnerConflict("writing_workspace_unavailable")
             self._collaboration_ladder.ensure_companion_session(scope_ref)
             primary = self._collaboration_ladder.query_companion(scope_ref)
-            workspace = self._root_workspaces.bind_companion_session(scope_ref, str(primary["session_ref"]))
+            self._root_workspaces.bind_companion_session(scope_ref, str(primary["session_ref"]))
+            locked_materials, protected_asset_refs, protected_paths, _ = (
+                validate_and_resolve_writing_materials(
+                    task.materials,
+                    quest_ref=quest_ref,
+                    memory=self._research_memory,
+                    research_graph=self._research_graph,
+                    database=self._database,
+                )
+            )
+            target_ws_root = self._data_root_dir() / "run" / "target-workspaces"
+            prepared_snapshot = build_t0_writing_snapshot(
+                quest_ref=quest_ref,
+                science=science,
+                locked_materials=locked_materials,
+                protected_asset_refs=protected_asset_refs,
+                protected_paths=protected_paths,
+                database=self._database,
+                target_workspace_root=target_ws_root,
+                root_workspaces=self._root_workspaces,
+            )
             default_out = default_writing_output_directory(task.document_type, target_session_ref)
             resolved_out = task.output_directory or default_out
             rendered = writing_message(
@@ -2627,28 +2656,93 @@ class SQLiteHumanCollaboration(WorkMaterialsMixin, HumanResearchInputMixin, Huma
                 message,
                 self._research_memory,
                 science=science,
-                workspace_root=workspace.directory,
-                input_key=idempotency_key,
                 session_ref=target_session_ref,
                 default_output_directory=default_out,
-            )
-            basis_observed_at = (
-                science.get("basis_observed_at")
-                if isinstance(science, dict) and isinstance(science.get("basis_observed_at"), (int, float))
-                else None
+                locked_materials=locked_materials,
+                writing_snapshot=prepared_snapshot.manifest,
             )
             config = sanitize_writing_config(
                 task,
                 output_directory=resolved_out,
-                basis_observed_at=float(basis_observed_at) if basis_observed_at is not None else None,
+                basis_observed_at=prepared_snapshot.observed_at,
+                snapshot_ref=prepared_snapshot.snapshot_ref,
             )
-            return rendered, config
+            return rendered, config, prepared_snapshot
         return self._collaboration_ladder.send_companion_message(
             scope_ref, message, idempotency_key,
             session_ref=session_ref,
             view_context=view_context,
             guidance_options=guidance_options, writing_request=writing_request,
             prepare_writing=prepare_writing if writing_request is not None else None,
+        )
+
+    def refresh_writing_session_snapshot(
+        self,
+        scope_ref: str,
+        session_ref: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        def prepare_refresh(quest_ref: str, existing_materials: list[dict[str, object]], question_ref: str | None):
+            from meta_research.companion_writing import (
+                WritingMaterial,
+                build_t0_writing_snapshot,
+                validate_and_resolve_writing_materials,
+            )
+            from meta_research.research_overview import ResearchOverviewReader
+
+            reader = ResearchOverviewReader(
+                self._research_graph,
+                self._advancement_engine,
+                self._research_memory,
+                self._agent_runtime,
+            )
+            science = reader.writing_context(quest_ref, question_ref=question_ref)
+            parsed_materials = [
+                WritingMaterial(version_ref=str(item["version_ref"]), role=str(item.get("role") or "source"))
+                for item in existing_materials
+                if isinstance(item, dict) and isinstance(item.get("version_ref"), str) and item["version_ref"]
+            ]
+            locked_materials, protected_asset_refs, protected_paths, removed_materials = (
+                validate_and_resolve_writing_materials(
+                    parsed_materials,
+                    quest_ref=quest_ref,
+                    memory=self._research_memory,
+                    research_graph=self._research_graph,
+                    database=self._database,
+                    skip_unavailable=True,
+                )
+            )
+            target_ws_root = self._data_root_dir() / "run" / "target-workspaces"
+            return build_t0_writing_snapshot(
+                quest_ref=quest_ref,
+                science=science,
+                locked_materials=locked_materials,
+                protected_asset_refs=protected_asset_refs,
+                protected_paths=protected_paths,
+                database=self._database,
+                target_workspace_root=target_ws_root,
+                root_workspaces=self._root_workspaces,
+                removed_locked_materials=removed_materials,
+            )
+
+        return self._collaboration_ladder.refresh_writing_session_snapshot(
+            scope_ref,
+            session_ref,
+            idempotency_key,
+            prepare_refresh=prepare_refresh,
+        )
+
+    def is_asset_locked_in_writing_snapshot(
+        self,
+        *,
+        session_ref: str,
+        quest_ref: str,
+        version_ref: str,
+    ) -> bool:
+        return self._collaboration_ladder.is_asset_locked_in_writing_snapshot(
+            session_ref=session_ref,
+            quest_ref=quest_ref,
+            version_ref=version_ref,
         )
 
     def query_companion_writing_model(self, interaction_ref: str) -> dict[str, object] | None:

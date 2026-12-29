@@ -1330,8 +1330,12 @@ def test_writing_material_optional_content_hash_and_zero_hex64_in_message_and_pa
         assert "content_hash" not in mat
         assert "manifest_hash" not in mat
         assert "source_receipt" not in mat
-        assert not _HEX64_RE.search(mat["path"]), f"64-hex leaked in material path: {mat['path']}"
-        assert Path(mat["path"]).read_text(encoding="utf-8") == "Primary result: AUR = 0.4990"
+        assert "path" not in mat
+        assert mat["reader"] == {
+            "operation_id": "research_memory.content.read",
+            "arguments": {"source_ref": asset.version_ref, "version_ref": asset.version_ref},
+        }
+        assert rm.read_asset_content_page(asset.version_ref)["text"] == "Primary result: AUR = 0.4990"
         leaks = _collect_hex64_and_retired(task)
         assert leaks == [], f"64-hex / retired leaks in writing task: {leaks}"
     finally:

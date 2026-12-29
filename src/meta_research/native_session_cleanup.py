@@ -673,8 +673,11 @@ def _pending_intake_paths(connection):
 
 
 def _original_locators(connection):
-    """Stored custody and human selections protect physical originals, even retired ones."""
-    from meta_research.target_workspace_cleanup import _hc_mounted_locators
+    """Stored custody, human selections, and active writing snapshots protect physical originals."""
+    from meta_research.target_workspace_cleanup import (
+        _hc_mounted_locators,
+        _writing_snapshot_protected_locators,
+    )
 
     paths = set()
     for row in connection.execute(text("SELECT source_locator FROM rm_asset_custodies "
@@ -686,6 +689,8 @@ def _original_locators(connection):
             raise OwnerConflict('linked_local_locator_unavailable')
         paths.add(original)
     for locator in _hc_mounted_locators(connection):
+        paths.add(Path(locator))
+    for locator in _writing_snapshot_protected_locators(connection):
         paths.add(Path(locator))
     return tuple(paths)
 

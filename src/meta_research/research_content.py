@@ -181,7 +181,7 @@ def _strip_page_hex_noise(page: dict[str, object]) -> dict[str, object]:
     return out
 
 
-def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True, caller_quest_ref: str | None = None):
+def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, entry_path=None, selection_path=_UNSELECTED, offset=0, limit: int | None = None, human_collaboration=None, page_cache=None, reader_source_quest_ref=None, respect_visibility: bool = True, caller_quest_ref: str | None = None, caller_session_ref: str | None = None):
     byte_limit = DEFAULT_BYTE_PAGE_LIMIT if limit is None else limit
     if selection_path is not _UNSELECTED and not source_ref.startswith(("environment_", "dataset_", "literature_", "asset_version_")):
         raise OwnerConflict("content_selection_unbound")
@@ -425,7 +425,23 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
         return {**page, "source_ref": source_ref}
     if (version_ref is None or source_ref == version_ref) and memory.query_asset_version(source_ref) is not None:
         resolved_version = version_ref or source_ref
-        graph.verify_asset_quest_scope(resolved_version, quest_ref=quest_ref, allow_terminal_diagnostics=True)
+        try:
+            graph.verify_asset_quest_scope(resolved_version, quest_ref=quest_ref, allow_terminal_diagnostics=True)
+        except OwnerConflict as scope_error:
+            if (
+                scope_error.code == "asset_quest_scope_invalid"
+                and human_collaboration is not None
+                and caller_session_ref is not None
+                and hasattr(human_collaboration, "is_asset_locked_in_writing_snapshot")
+                and human_collaboration.is_asset_locked_in_writing_snapshot(
+                    session_ref=caller_session_ref,
+                    quest_ref=quest_ref,
+                    version_ref=resolved_version,
+                )
+            ):
+                pass
+            else:
+                raise
         if selection_path is not _UNSELECTED:
             binding = memory.query_asset_version(resolved_version).as_binding()
             return memory.read_selection_page(binding, selection_path,
@@ -1852,6 +1868,11 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                     caller_quest_ref = _quest(agent_runtime, context)
                 except OwnerConflict:
                     caller_quest_ref = None
+            caller_session_ref = (
+                context.root_session_ref
+                if context.root_kind == "companion" and selected_quest is None
+                else None
+            )
             result = read_content(
                 research_graph,
                 research_memory,
@@ -1860,6 +1881,7 @@ def research_content_operations(*, research_graph, research_memory, agent_runtim
                 page_cache=page_cache,
                 reader_source_quest_ref=selected_quest,
                 caller_quest_ref=caller_quest_ref,
+                caller_session_ref=caller_session_ref,
                 **arguments,
             )
             if selected_quest is not None:

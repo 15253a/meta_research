@@ -85,10 +85,12 @@ import {
   appendBackfillToMainInput,
   clearScopedWritingDraft,
   companionMessageBody,
+  describeSnapshotRefreshOutcome,
   describeWritingModelShort,
   detectAuthFailureInMessage,
   extractReferencedWorkspacePaths,
   formatCompanionTimestamp,
+  formatSnapshotObservedAt,
   formatWritingApiError,
   INITIAL_WRITING_LAUNCH_DRAFT,
   isManagedCredentialRef,
@@ -103,9 +105,9 @@ import {
   REAL_SIDE_CHANNEL_SEAM,
   resolveActiveSessionWritingMeta,
   resolveDefaultSelectedSessionRef,
-  ROUTE_A_SNAPSHOT_SEAM,
   sanitizeDisplayTextNoHex64,
   saveScopedWritingDraft,
+  T0_LIGHTWEIGHT_SNAPSHOT_SEAM,
   upsertScopedSavedCredential,
   validateRelativeOutputDirectory,
   validateTaskEndpointUrl,
@@ -370,7 +372,7 @@ export function WritingStudioView({
   onToast,
   adapter = MULTI_SESSION_WRITING_ADAPTER,
   sideChannelSeam = REAL_SIDE_CHANNEL_SEAM,
-  snapshotSeam = ROUTE_A_SNAPSHOT_SEAM,
+  snapshotSeam = T0_LIGHTWEIGHT_SNAPSHOT_SEAM,
 }: WritingStudioViewProps) {
   const companion = data.snapshot?.human_collaboration?.companion;
   const scopeRef = React.useMemo(() => {
@@ -398,6 +400,14 @@ export function WritingStudioView({
   const [renamingSession, setRenamingSession] = React.useState(false);
   const [renameDraft, setRenameDraft] = React.useState("");
   const [savingRename, setSavingRename] = React.useState(false);
+
+  // ── Real T0 Lightweight Snapshot & Manual Refresh State (#12c-2) ──
+  const [snapshotPopoverOpen, setSnapshotPopoverOpen] = React.useState(false);
+  const [refreshingSnapshotBySession, setRefreshingSnapshotBySession] =
+    React.useState<Record<string, boolean>>({});
+  const [snapshotFeedbackBySession, setSnapshotFeedbackBySession] =
+    React.useState<Record<string, { tone: "ok" | "error"; text: string } | null>>({});
+  const snapshotRefreshGuardRef = React.useRef<Record<string, boolean>>({});
 
   // ── Real `/side` Read-Only Side Thread State (#12c-1) ──
   const [sideOpen, setSideOpen] = React.useState(false);
@@ -980,6 +990,10 @@ export function WritingStudioView({
       setFilesDrawerOpen(false);
       setSeamPopoverOpen(false);
       setRekeyPopoverOpen(false);
+      setSnapshotPopoverOpen(false);
+      setRefreshingSnapshotBySession({});
+      setSnapshotFeedbackBySession({});
+      snapshotRefreshGuardRef.current = {};
       setViewedGeneration(null);
       setOptimisticTurns([]);
       setFollowUpInputBySession({});
@@ -1015,6 +1029,7 @@ export function WritingStudioView({
   // Close and reset the in-place re-key panel whenever quest scope, session, or generation changes
   React.useEffect(() => {
     setRekeyPopoverOpen(false);
+    setSnapshotPopoverOpen(false);
     setRekeyPlaintext("");
     setRekeyEndpoint("");
     setRekeyModel("");
@@ -1022,6 +1037,79 @@ export function WritingStudioView({
     setRekeyError(null);
     setRenamingSession(false);
   }, [scopeRef, effectiveSelectedSessionRef, effectiveGeneration]);
+
+  const activeWritingSnapshot = selectedSessionSummary?.writing_snapshot ?? null;
+  const refreshingSnapshot = Boolean(
+    effectiveSelectedSessionRef && refreshingSnapshotBySession[effectiveSelectedSessionRef],
+  );
+  const activeSnapshotFeedback = effectiveSelectedSessionRef
+    ? (snapshotFeedbackBySession[effectiveSelectedSessionRef] ?? null)
+    : null;
+
+  const handleRefreshSnapshot = React.useCallback(async () => {
+    const targetSessionRef = effectiveSelectedSessionRef;
+    if (
+      !scopeRef ||
+      !targetSessionRef ||
+      !activeWritingSnapshot ||
+      !snapshotSeam.supportsManualRefresh ||
+      !snapshotSeam.refreshSnapshot
+    ) {
+      return;
+    }
+    if (snapshotRefreshGuardRef.current[targetSessionRef]) {
+      return;
+    }
+    snapshotRefreshGuardRef.current[targetSessionRef] = true;
+    setRefreshingSnapshotBySession((prev) => ({ ...prev, [targetSessionRef]: true }));
+    setSnapshotFeedbackBySession((prev) => ({ ...prev, [targetSessionRef]: null }));
+    const nonce =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      const res = await snapshotSeam.refreshSnapshot({
+        scopeRef,
+        sessionRef: targetSessionRef,
+        idempotencyNonce: nonce,
+      });
+      if (res.session) {
+        setFetchedWritingSessions((prev) => {
+          if (prev.length === 0) return [res.session];
+          const found = prev.some((item) => item.session_ref === res.session.session_ref);
+          return found
+            ? prev.map((item) =>
+                item.session_ref === res.session.session_ref ? res.session : item,
+              )
+            : [res.session, ...prev];
+        });
+      }
+      const feedback = describeSnapshotRefreshOutcome(res);
+      setSnapshotFeedbackBySession((prev) => ({
+        ...prev,
+        [targetSessionRef]: { tone: "ok", text: feedback },
+      }));
+      onToast?.(feedback);
+      void data.reloadSnapshot();
+    } catch (error) {
+      const msg = formatWritingApiError(error);
+      setSnapshotFeedbackBySession((prev) => ({
+        ...prev,
+        [targetSessionRef]: { tone: "error", text: msg },
+      }));
+      onToast?.(msg);
+    } finally {
+      snapshotRefreshGuardRef.current[targetSessionRef] = false;
+      setRefreshingSnapshotBySession((prev) => ({ ...prev, [targetSessionRef]: false }));
+    }
+  }, [
+    activeWritingSnapshot,
+    data,
+    effectiveSelectedSessionRef,
+    onToast,
+    scopeRef,
+    snapshotSeam,
+  ]);
 
   // Derive selected writing session's bound model & config (authoritative session metadata first!)
   const activeSessionMeta = React.useMemo(() => {
@@ -2352,11 +2440,85 @@ export function WritingStudioView({
               </button>
             ) : null}
 
+            {activeWritingSnapshot ? (
+              <div className="inline-flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  data-testid="p4-snapshot-badge-btn"
+                  aria-expanded={snapshotPopoverOpen}
+                  onClick={() => {
+                    setSnapshotPopoverOpen((prev) => !prev);
+                    setSeamPopoverOpen(false);
+                    setRekeyPlaintext("");
+                    setRekeyPopoverOpen(false);
+                  }}
+                  title="查看本写作会话绑定的轻量 T0 研究快照清单与锁定材料"
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-[10px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+                    snapshotPopoverOpen
+                      ? "border-mr-accent bg-mr-accent-soft text-mr-accent-fg-soft font-semibold"
+                      : "border-mr-border bg-white text-mr-ink-secondary hover:bg-mr-surface-subtle",
+                  )}
+                >
+                  <History className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="mr-tabular whitespace-nowrap">
+                    T0 基准 {formatSnapshotObservedAt(activeWritingSnapshot.observed_at)}
+                  </span>
+                  {activeWritingSnapshot.locked_materials_count > 0 ? (
+                    <Badge tone="neutral" className="mr-tabular px-1.5 py-0 text-[12px]">
+                      锁定 {activeWritingSnapshot.locked_materials_count}
+                    </Badge>
+                  ) : null}
+                  {activeWritingSnapshot.has_pending_refresh ? (
+                    <span
+                      aria-label="待下一轮写作同步新基准"
+                      className="inline-block h-2 w-2 rounded-full bg-[#159987] shrink-0"
+                    />
+                  ) : null}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="p4-snapshot-refresh-btn"
+                  aria-label="刷新本会话 T0 研究快照"
+                  aria-busy={refreshingSnapshot || undefined}
+                  disabled={
+                    refreshingSnapshot ||
+                    sessionBusy ||
+                    !snapshotSeam.supportsManualRefresh ||
+                    !snapshotSeam.refreshSnapshot
+                  }
+                  onClick={() => {
+                    void handleRefreshSnapshot();
+                  }}
+                  title={
+                    sessionBusy
+                      ? "当前写作会话正在执笔中，完成后可刷新研究快照"
+                      : "手动刷新本写作会话的 T0 研究基准到最新进展（不影响其他并行写作会话）"
+                  }
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-[10px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                    "border-mr-border bg-white text-mr-ink-secondary hover:bg-mr-surface-subtle hover:text-mr-ink",
+                  )}
+                >
+                  <RefreshCw
+                    className={cn(
+                      "h-3.5 w-3.5 shrink-0",
+                      refreshingSnapshot && !stillMotion && "animate-spin",
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span>{refreshingSnapshot ? "刷新中…" : "刷新快照"}</span>
+                </button>
+              </div>
+            ) : null}
+
             <button
               type="button"
               data-testid="p4-model-rekey-btn"
               aria-expanded={rekeyPopoverOpen}
               onClick={() => {
+                setSnapshotPopoverOpen(false);
                 if (rekeyPopoverOpen) {
                   setRekeyPlaintext("");
                   setRekeyPopoverOpen(false);
@@ -2385,6 +2547,7 @@ export function WritingStudioView({
               aria-expanded={seamPopoverOpen}
               onClick={() => {
                 setSeamPopoverOpen((prev) => !prev);
+                setSnapshotPopoverOpen(false);
                 setRekeyPlaintext("");
                 setRekeyPopoverOpen(false);
               }}
@@ -2412,7 +2575,122 @@ export function WritingStudioView({
           />
         ) : null}
 
-        {/* Collapsible Top Popover 1: Honest Route A Capability & Future Backlog Seam Disclosure */}
+        {/* Collapsible Top Popover 0: T0 Lightweight Snapshot Manifest & Single-Session Manual Refresh */}
+        {snapshotPopoverOpen && activeWritingSnapshot ? (
+          <div
+            data-testid="p4-snapshot-popover"
+            className="shrink-0 border-b border-mr-divider bg-mr-surface-subtle/75 px-4 py-3 text-[12px] space-y-2.5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-mr-ink">
+                    本会话 T0 轻快照基准
+                  </span>
+                  <code
+                    data-testid="p4-snapshot-ref"
+                    className="rounded bg-white px-1.5 py-0.5 font-mono text-[12px] text-mr-ink-secondary border border-mr-divider"
+                  >
+                    {activeWritingSnapshot.snapshot_ref}
+                  </code>
+                  <Badge
+                    tone={activeWritingSnapshot.has_pending_refresh ? "accent" : "neutral"}
+                    className="text-[12px]"
+                  >
+                    {activeWritingSnapshot.has_pending_refresh
+                      ? "已刷新 · 待下一轮同步"
+                      : "基准稳定（未漂移）"}
+                  </Badge>
+                </div>
+                <div className="text-mr-ink-secondary mr-tabular">
+                  观测时间：{formatSnapshotObservedAt(activeWritingSnapshot.observed_at)}（
+                  <span className="font-mono text-[12px] text-mr-ink-muted">
+                    {activeWritingSnapshot.observed_at}
+                  </span>
+                  ） · {activeWritingSnapshot.question_count} 个问题 ·{" "}
+                  {activeWritingSnapshot.cycle_count} 轮研究 ·{" "}
+                  {activeWritingSnapshot.visible_work_materials_count} 项可见材料
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={refreshingSnapshot}
+                  loadingText="刷新中…"
+                  disabled={
+                    refreshingSnapshot ||
+                    sessionBusy ||
+                    !snapshotSeam.supportsManualRefresh ||
+                    !snapshotSeam.refreshSnapshot
+                  }
+                  onClick={() => {
+                    void handleRefreshSnapshot();
+                  }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>刷新本会话快照</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label="收起快照清单"
+                  onClick={() => setSnapshotPopoverOpen(false)}
+                  className="h-7 w-7 p-0 shrink-0"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </Button>
+              </div>
+            </div>
+
+            {activeSnapshotFeedback ? (
+              <div
+                data-testid="p4-snapshot-feedback"
+                role={activeSnapshotFeedback.tone === "error" ? "alert" : "status"}
+                className={cn(
+                  "rounded-[10px] border px-3 py-2 text-[12px]",
+                  activeSnapshotFeedback.tone === "error"
+                    ? "border-mr-caution-border bg-mr-caution-bg text-mr-caution-fg"
+                    : "border-mr-accent/30 bg-mr-accent-soft/45 text-mr-ink",
+                )}
+              >
+                {activeSnapshotFeedback.text}
+              </div>
+            ) : null}
+
+            <div className="space-y-1.5">
+              <div className="text-[12px] font-medium text-mr-ink-secondary">
+                显式锁定资产版本（按需零拷贝只读 · 共 {activeWritingSnapshot.locked_materials_count} 项）
+              </div>
+              {activeWritingSnapshot.locked_materials.length === 0 ? (
+                <div className="text-mr-ink-muted">
+                  未额外锁定特定资产版本；写作助手将基于当前 T0 快照按需查阅本项目全部获授权研究资料。
+                </div>
+              ) : (
+                <ul className="m-0 p-0 list-none flex flex-wrap gap-1.5">
+                  {activeWritingSnapshot.locked_materials.map((mat) => (
+                    <li
+                      key={`${mat.version_ref}:${mat.role}`}
+                      className="inline-flex items-center gap-1.5 rounded-[9px] border border-mr-border bg-white px-2.5 py-1 text-[12px]"
+                    >
+                      <Badge tone="accent" className="text-[12px] px-1.5 py-0">
+                        {WRITING_MATERIAL_ROLE_META[mat.role]?.label ?? mat.role}
+                      </Badge>
+                      <span className="font-medium text-mr-ink truncate max-w-[200px]">
+                        {sanitizeDisplayTextNoHex64(mat.display_name)}
+                      </span>
+                      <span className="text-[12px] text-mr-ink-muted">
+                        {mat.custody === "linked_local" ? "本地直连只读" : "按需只读"}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Collapsible Top Popover 1: Honest Capability & Mode Disclosure */}
         {seamPopoverOpen ? (
           <div
             data-testid="p4-route-boundary-panel"
@@ -2832,7 +3110,7 @@ export function WritingStudioView({
                         aria-hidden="true"
                       />
                       <span className="text-[13px] font-semibold text-mr-ink">
-                        挂载模板或指定资产版本（可选 · writing-inputs/）
+                        锁定模板或指定资产版本（可选 · 按需只读取用）
                       </span>
                       {launchDraft.materials.length > 0 ? (
                         <Badge tone="accent" className="mr-tabular">
@@ -2860,9 +3138,7 @@ export function WritingStudioView({
                   {materialsSectionOpen ? (
                     <div className="border-t border-mr-divider p-4 space-y-3 bg-mr-surface-subtle/30">
                       <p className="m-0 text-[12px] leading-[1.55] text-mr-ink-secondary">
-                        选定的精确版本会在发起写作时以只读副本挂载至工作空间{" "}
-                        <code className="font-mono">writing-inputs/</code>{" "}
-                        目录，适用于期刊模板、PPT 母版、前稿、修改反馈与图表/书目依赖。
+                        选定的精确版本会登记到本会话的轻量 T0 快照清单中，写作时由助手按需只读取用，不再预拷贝大目录或文件；适用于期刊模板、PPT 母版、前稿、修改反馈与图表/书目依赖。
                       </p>
 
                       {inventory.items.length === 0 && inventory.total_count === 0 ? (
@@ -3665,12 +3941,15 @@ export function WritingStudioView({
                                   )}
                                 </div>
                                 <div>输出目录：{launchMeta.outputDirectory}/</div>
+                                {launchMeta.snapshotRef ? (
+                                  <div>T0 轻快照：{launchMeta.snapshotRef}</div>
+                                ) : null}
                                 {launchMeta.basisObservedAt ? (
                                   <div>写作开始基准：{launchMeta.basisObservedAt}</div>
                                 ) : null}
                                 {launchMeta.materials.length > 0 ? (
                                   <div>
-                                    手选挂载材料（writing-inputs/）：
+                                    锁定参考材料（按需只读）：
                                     {launchMeta.materials
                                       .map(
                                         (m) =>
@@ -4158,7 +4437,7 @@ export function WritingStudioView({
                       ) : (
                         <ChevronRight className="h-4 w-4 shrink-0" aria-hidden="true" />
                       )}
-                      <span>输入副本与历史记录（{secondaryFiles.length}）</span>
+                      <span>历史会话与辅助文件（{secondaryFiles.length}）</span>
                     </span>
                   </button>
 

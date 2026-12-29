@@ -2253,7 +2253,61 @@ export type CompanionSessionWritingConfig = {
   output_directory?: string | null;
   model?: CompanionWritingRequest["model"];
   materials?: Array<{ version_ref: string; role: CompanionWritingMaterial["role"] }>;
-  basis_observed_at?: number | null;
+  basis_observed_at?: string | number | null;
+  snapshot_ref?: string | null;
+};
+
+export type WritingSnapshotLockedMaterial = {
+  version_ref: string;
+  asset_ref: string | null;
+  role: CompanionWritingMaterial["role"];
+  display_name: string;
+  media_type: string | null;
+  custody: string | null;
+};
+
+export type WritingSnapshotSummary = {
+  snapshot_ref: string;
+  observed_at: string;
+  quest_ref: string;
+  question_ref: string | null;
+  goal_revision_ref: string | null;
+  availability: string;
+  question_count: number;
+  cycle_count: number;
+  locked_materials_count: number;
+  locked_materials: WritingSnapshotLockedMaterial[];
+  visible_work_materials_count: number;
+  has_pending_refresh: boolean;
+};
+
+export type WritingSnapshotDelta = {
+  previous_snapshot_ref: string | null;
+  snapshot_ref: string;
+  previous_observed_at: string | null;
+  observed_at: string;
+  goal_changed: boolean;
+  previous_goal_revision_ref: string | null;
+  goal_revision_ref: string | null;
+  added_questions: Array<Record<string, unknown>>;
+  updated_questions: Array<Record<string, unknown>>;
+  added_cycles: Array<Record<string, unknown>>;
+  updated_cycles: Array<Record<string, unknown>>;
+  added_visible_work_materials: Array<Record<string, unknown>>;
+  removed_visible_work_materials: Array<Record<string, unknown>>;
+  locked_materials_unchanged: boolean;
+  removed_locked_materials: Array<Record<string, unknown>>;
+  has_changes: boolean;
+  research_notes_reader?: Record<string, unknown> | null;
+};
+
+export type WritingSnapshotRefreshResponse = {
+  session: CompanionSessionSummary;
+  snapshot: WritingSnapshotSummary | null;
+  previous_snapshot_ref: string | null;
+  delta: WritingSnapshotDelta | null;
+  refreshed: boolean;
+  replayed?: boolean;
 };
 
 export type CompanionSessionSummary = {
@@ -2274,6 +2328,7 @@ export type CompanionSessionSummary = {
   can_start_new_session: boolean;
   switch_block_reason: string | null;
   writing_config: CompanionSessionWritingConfig | null;
+  writing_snapshot?: WritingSnapshotSummary | null;
   has_auth_error: boolean;
   last_error_code: string | null;
   active_side_session: CompanionSessionSummary | null;
@@ -3490,6 +3545,28 @@ export function forkWritingSideSession(
     {
       scope_ref: scopeRef,
       ...(title && title.trim() ? { title: title.trim() } : {}),
+    },
+  );
+}
+
+export function refreshWritingSessionSnapshot(
+  sessionRef: string,
+  scopeRef: string,
+  idempotencyNonce?: string,
+): Promise<WritingSnapshotRefreshResponse> {
+  const scope =
+    idempotencyNonce ??
+    (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  return writeJson(
+    `/api/v1/companion/sessions/${encodeURIComponent(sessionRef)}/snapshot/refresh`,
+    "POST",
+    { scope_ref: scopeRef },
+    {
+      retainPending: () => false,
+      onRetained: () => undefined,
+      idempotencyScope: `writing-snapshot-refresh:${sessionRef}:${scope}`,
     },
   );
 }
@@ -6128,6 +6205,7 @@ export function followProjection(
     "human_collaboration.manual_question_creation_cancelled",
     "human_collaboration.companion_session_created",
     "human_collaboration.companion_session_updated",
+    "human_collaboration.companion_writing_snapshot_refreshed",
     "human_collaboration.companion_side_cleared",
     "human_collaboration.companion_side_forked",
     "human_collaboration.companion_message_queued",
