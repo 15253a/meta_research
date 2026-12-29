@@ -592,3 +592,226 @@ test("#12c-2 Chrome L1: P4 T0 lightweight snapshot launch, keyboard popover, sin
   expect(consoleErrors, `console errors: ${consoleErrors.join("; ")}`).toEqual([]);
   expect(pageErrors, `page errors: ${pageErrors.join("; ")}`).toEqual([]);
 });
+
+test("#12c-2 Razor #5 Chrome L1: switching Quest mid-refresh aborts stale POST and never contaminates Quest B session list", async ({
+  page,
+  context,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const baseSnapshot = JSON.parse(
+    await readFile(new URL("./snapshot-before.json", import.meta.url), "utf8"),
+  );
+  const questA = "quest_alpha000001";
+  const questB = "quest_beta0000002";
+  const nowSec = Math.floor(Date.now() / 1000);
+  let activeQuest = questA;
+  let releaseDelayedRefresh!: () => void;
+  const refreshInFlight = new Promise<void>((resolveReady) => {
+    releaseDelayedRefresh = resolveReady;
+  });
+  let refreshStartedResolve!: () => void;
+  const refreshStarted = new Promise<void>((r) => {
+    refreshStartedResolve = r;
+  });
+
+  const makeSession = (questRef: string, ref: string, title: string, snapRef: string) => ({
+    session_ref: ref,
+    scope_ref: `quest:${questRef}`,
+    session_kind: "writing" as const,
+    title,
+    status: "open" as const,
+    is_primary: false,
+    parent_session_ref: null,
+    forked_from_session_ref: null,
+    native_session_generation: 1,
+    native_session_ref: `nat-${ref}`,
+    is_busy: false,
+    active_turn_count: 0,
+    turn_count: 1,
+    message_count: 2,
+    can_start_new_session: true,
+    switch_block_reason: null,
+    writing_config: {
+      document_type: "report",
+      include_presentation: false,
+      task_scope: "full_document",
+      output_directory: `deliverables/${ref}`,
+      model: { kind: "current" },
+      materials: [],
+      basis_observed_at: "2026-12-29T10:00:00Z",
+      snapshot_ref: snapRef,
+    },
+    writing_snapshot: {
+      snapshot_ref: snapRef,
+      observed_at: "2026-12-29T10:00:00Z",
+      quest_ref: questRef,
+      question_ref: null,
+      goal_revision_ref: "goal_rev_000000000001",
+      availability: "accepted_scientific_content",
+      question_count: 1,
+      cycle_count: 1,
+      locked_materials_count: 0,
+      locked_materials: [],
+      visible_work_materials_count: 0,
+      has_pending_refresh: false,
+    },
+    has_auth_error: false,
+    last_error_code: null,
+    active_side_session: null,
+    created_at: nowSec - 300,
+    updated_at: nowSec - 10,
+  });
+
+  const sessionA = makeSession(questA, "companion_session_qa1", "Quest A 专属论文", "wsnap_qa0000000001");
+  const sessionB = makeSession(questB, "companion_session_qb1", "Quest B 专属报告", "wsnap_qb0000000002");
+
+  await context.addCookies([
+    { name: "meta_research_csrf", value: "csrf-t12c2-cross", url: "http://r9-t12c2-race.test/" },
+  ]);
+
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    const method = route.request().method();
+    const json = (payload: unknown, status = 200) =>
+      route.fulfill({
+        status,
+        contentType: "application/json; charset=utf-8",
+        body: JSON.stringify(payload),
+      });
+
+    if (url.pathname === "/api/v1/events") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream; charset=utf-8",
+        body: ": keepalive\n\n",
+      });
+    }
+    if (url.pathname === "/api/v1/snapshot") {
+      const snap = structuredClone(baseSnapshot);
+      const curSess = activeQuest === questA ? sessionA : sessionB;
+      snap.research_control.foreground.quest_ref = activeQuest;
+      snap.research_space.current_quest.quest_ref = activeQuest;
+      snap.human_collaboration.companion = {
+        ...(snap.human_collaboration.companion ?? {}),
+        scope_ref: `quest:${activeQuest}`,
+        session_ref: curSess.session_ref,
+        sessions: [curSess],
+        messages: [
+          {
+            message_ref: `${curSess.session_ref}:m1`,
+            interaction_ref: `${curSess.session_ref}:i1`,
+            session_ref: curSess.session_ref,
+            role: "assistant",
+            status: "completed",
+            content: `${curSess.title} 正文`,
+            created_at: nowSec - 10,
+            native_session_generation: 1,
+          },
+        ],
+        workspace_path: `/tmp/${activeQuest}`,
+      };
+      return json(snap);
+    }
+    if (url.pathname === "/api/v1/companion/sessions" && method === "GET") {
+      const reqScope = url.searchParams.get("scope_ref");
+      const list = reqScope === `quest:${questA}` ? [sessionA] : [sessionB];
+      return json({ scope_ref: reqScope, sessions: list });
+    }
+    const msgsMatch = url.pathname.match(/^\/api\/v1\/companion\/sessions\/([^/]+)\/messages$/);
+    if (msgsMatch && method === "GET") {
+      const sref = decodeURIComponent(msgsMatch[1]);
+      const sess = sref === sessionA.session_ref ? sessionA : sessionB;
+      return json({
+        session: sess,
+        turns: [],
+        messages: [
+          {
+            message_ref: `${sref}:m1`,
+            interaction_ref: `${sref}:i1`,
+            session_ref: sref,
+            role: "assistant",
+            status: "completed",
+            content: `${sess.title} 正文`,
+            created_at: nowSec - 10,
+            native_session_generation: 1,
+          },
+        ],
+        has_more: false,
+        next_before_ordinal: null,
+      });
+    }
+    if (url.pathname.endsWith("/side") && method === "GET") {
+      return json({
+        parent_session_ref: sessionA.session_ref,
+        side_session: null,
+        turns: [],
+        messages: [],
+        has_more: false,
+        next_before_ordinal: null,
+      });
+    }
+    if (url.pathname === `/api/v1/companion/sessions/${sessionA.session_ref}/snapshot/refresh` && method === "POST") {
+      refreshStartedResolve();
+      await refreshInFlight;
+      return json({
+        session: {
+          ...sessionA,
+          writing_snapshot: {
+            ...sessionA.writing_snapshot,
+            snapshot_ref: "wsnap_qa_stale0009",
+            observed_at: "2026-12-29T14:00:00Z",
+            has_pending_refresh: true,
+          },
+        },
+        snapshot: {
+          ...sessionA.writing_snapshot,
+          snapshot_ref: "wsnap_qa_stale0009",
+          observed_at: "2026-12-29T14:00:00Z",
+          has_pending_refresh: true,
+        },
+        previous_snapshot_ref: sessionA.writing_snapshot.snapshot_ref,
+        delta: { has_changes: true, goal_changed: true },
+        refreshed: true,
+      });
+    }
+    if (url.pathname === "/api/v1/companion/files") {
+      return json({ files: [], offset: 0, next_offset: null });
+    }
+    if (url.pathname.startsWith("/api/")) {
+      return json({ status: "ready", items: [], sessions: [], cycles: [], nodes: [] });
+    }
+    const file = resolve(WEB_ROOT, url.pathname === "/" ? "index.html" : `.${url.pathname}`);
+    return route.fulfill({ contentType: contentTypeFor(file), body: await readFile(file) });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto("http://r9-t12c2-race.test/?view=questions&panel=question-tree");
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "写作" }).click();
+  await expect(page.getByTestId("p4-session-switcher")).toContainText("Quest A 专属论文");
+
+  // Start refresh in Quest A and wait until the POST is in flight.
+  await page.getByTestId("p4-snapshot-refresh-btn").click();
+  await refreshStarted;
+
+  // Switch backend active Quest to Quest B and trigger snapshot reload while Quest A refresh is still pending!
+  activeQuest = questB;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.getByTestId("p4-session-switcher")).toContainText("Quest B 专属报告");
+
+  // Release Quest A's stale refresh response -> MUST NOT contaminate Quest B!
+  releaseDelayedRefresh();
+  await page.waitForTimeout(250);
+  await expect(page.getByTestId("p4-session-switcher")).toContainText("Quest B 专属报告");
+  await expect(page.getByTestId("p4-session-switcher")).not.toContainText("Quest A 专属论文");
+  await page.getByTestId("p4-snapshot-badge-btn").click();
+  await expect(page.getByTestId("p4-snapshot-ref")).toHaveText("wsnap_qb0000000002");
+
+  expect(consoleErrors, `console errors: ${consoleErrors.join("; ")}`).toEqual([]);
+  expect(pageErrors, `page errors: ${pageErrors.join("; ")}`).toEqual([]);
+});

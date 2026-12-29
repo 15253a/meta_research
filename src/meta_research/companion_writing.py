@@ -224,6 +224,19 @@ def _asset_custody_info(connection, version_ref: str) -> tuple[str, str | None]:
     return mode, locator
 
 
+def is_linked_local_asset_hidden_in_quest(
+    connection, *, quest_ref: str, version_ref: str
+) -> bool:
+    """Return True when `version_ref` is a `linked_local` asset pointing at a hidden Quest work material."""
+    if not quest_ref or not version_ref:
+        return False
+    custody_mode, source_locator = _asset_custody_info(connection, version_ref)
+    if custody_mode != "linked_local" or not source_locator:
+        return False
+    hidden_paths = _hidden_work_material_paths(connection, quest_ref)
+    return _path_is_hidden(source_locator, hidden_paths)
+
+
 def validate_and_resolve_writing_materials(
     materials: list[WritingMaterial] | tuple[WritingMaterial, ...],
     *,

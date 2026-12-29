@@ -242,6 +242,7 @@ export interface WritingSnapshotSeam {
     scopeRef: string;
     sessionRef: string;
     idempotencyNonce?: string;
+    signal?: AbortSignal;
   }) => Promise<WritingSnapshotRefreshResponse>;
 }
 
@@ -330,8 +331,8 @@ export const T0_LIGHTWEIGHT_SNAPSHOT_SEAM: WritingSnapshotSeam = {
   backlogTicketRef: "#12c-2",
   discloseBoundaryNote:
     "发起写作时持久化轻量 T0 研究快照清单（语义短号，零 64 位哈希），锁定材料按需只读取用，不再预拷贝大目录；未手动刷新前基准不漂移，支持单会话按需点击「刷新快照」对齐最新研究进展。",
-  refreshSnapshot({ scopeRef, sessionRef, idempotencyNonce }) {
-    return refreshWritingSessionSnapshot(sessionRef, scopeRef, idempotencyNonce);
+  refreshSnapshot({ scopeRef, sessionRef, idempotencyNonce, signal }) {
+    return refreshWritingSessionSnapshot(sessionRef, scopeRef, idempotencyNonce, signal);
   },
 };
 
@@ -654,6 +655,8 @@ export function formatWritingApiError(error: unknown): string {
         return "仅正式写作会话支持刷新研究快照。";
       case "writing_snapshot_not_initialized":
         return "当前写作会话尚未发起写作基准，开始写作后即可按需手动刷新快照。";
+      case "writing_snapshot_stale":
+        return "本写作会话的快照已被其他操作更新，请刷新页面查看最新基准后再试。";
       case "writing_output_directory_invalid":
         return "输出子目录格式无效，请使用安全相对路径（例如 deliverables）。";
       case "content_model_endpoint_invalid":

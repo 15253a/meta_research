@@ -442,6 +442,20 @@ def _read_content(graph, memory, *, quest_ref, source_ref, version_ref=None, ent
                 pass
             else:
                 raise
+        if (
+            respect_visibility
+            and human_collaboration is not None
+            and caller_session_ref is not None
+        ):
+            from meta_research.companion_writing import is_linked_local_asset_hidden_in_quest
+
+            with memory._database.read() as visibility_conn:
+                if is_linked_local_asset_hidden_in_quest(
+                    visibility_conn,
+                    quest_ref=quest_ref,
+                    version_ref=resolved_version,
+                ):
+                    raise OwnerConflict("content_source_unbound")
         if selection_path is not _UNSELECTED:
             binding = memory.query_asset_version(resolved_version).as_binding()
             return memory.read_selection_page(binding, selection_path,

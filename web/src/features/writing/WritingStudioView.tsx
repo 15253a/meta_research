@@ -408,6 +408,16 @@ export function WritingStudioView({
   const [snapshotFeedbackBySession, setSnapshotFeedbackBySession] =
     React.useState<Record<string, { tone: "ok" | "error"; text: string } | null>>({});
   const snapshotRefreshGuardRef = React.useRef<Record<string, boolean>>({});
+  const snapshotRefreshAbortRef = React.useRef<AbortController | null>(null);
+  const scopeEpochRef = React.useRef(0);
+
+  React.useEffect(() => {
+    return () => {
+      scopeEpochRef.current += 1;
+      snapshotRefreshAbortRef.current?.abort();
+      snapshotRefreshAbortRef.current = null;
+    };
+  }, []);
 
   // ── Real `/side` Read-Only Side Thread State (#12c-1) ──
   const [sideOpen, setSideOpen] = React.useState(false);
@@ -977,6 +987,9 @@ export function WritingStudioView({
     const scopeChanged = prevScopeRef.current !== scopeRef;
     if (scopeChanged) {
       prevScopeRef.current = scopeRef;
+      scopeEpochRef.current += 1;
+      snapshotRefreshAbortRef.current?.abort();
+      snapshotRefreshAbortRef.current = null;
       moreAssetsTokenRef.current += 1;
       setNewApiKeyPlaintext("");
       setRekeyPlaintext("");
@@ -994,6 +1007,7 @@ export function WritingStudioView({
       setRefreshingSnapshotBySession({});
       setSnapshotFeedbackBySession({});
       snapshotRefreshGuardRef.current = {};
+      setFetchedWritingSessions([]);
       setViewedGeneration(null);
       setOptimisticTurns([]);
       setFollowUpInputBySession({});
@@ -1048,8 +1062,9 @@ export function WritingStudioView({
 
   const handleRefreshSnapshot = React.useCallback(async () => {
     const targetSessionRef = effectiveSelectedSessionRef;
+    const reqScope = scopeRef;
     if (
-      !scopeRef ||
+      !reqScope ||
       !targetSessionRef ||
       !activeWritingSnapshot ||
       !snapshotSeam.supportsManualRefresh ||
@@ -1060,6 +1075,10 @@ export function WritingStudioView({
     if (snapshotRefreshGuardRef.current[targetSessionRef]) {
       return;
     }
+    const reqEpoch = scopeEpochRef.current;
+    const controller = new AbortController();
+    snapshotRefreshAbortRef.current?.abort();
+    snapshotRefreshAbortRef.current = controller;
     snapshotRefreshGuardRef.current[targetSessionRef] = true;
     setRefreshingSnapshotBySession((prev) => ({ ...prev, [targetSessionRef]: true }));
     setSnapshotFeedbackBySession((prev) => ({ ...prev, [targetSessionRef]: null }));
@@ -1067,13 +1086,19 @@ export function WritingStudioView({
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const isStale = () =>
+      controller.signal.aborted ||
+      scopeEpochRef.current !== reqEpoch ||
+      prevScopeRef.current !== reqScope;
     try {
       const res = await snapshotSeam.refreshSnapshot({
-        scopeRef,
+        scopeRef: reqScope,
         sessionRef: targetSessionRef,
         idempotencyNonce: nonce,
+        signal: controller.signal,
       });
-      if (res.session) {
+      if (isStale()) return;
+      if (res.session && res.session.scope_ref === reqScope) {
         setFetchedWritingSessions((prev) => {
           if (prev.length === 0) return [res.session];
           const found = prev.some((item) => item.session_ref === res.session.session_ref);
@@ -1092,6 +1117,9 @@ export function WritingStudioView({
       onToast?.(feedback);
       void data.reloadSnapshot();
     } catch (error) {
+      if (isStale() || (error instanceof DOMException && error.name === "AbortError")) {
+        return;
+      }
       const msg = formatWritingApiError(error);
       setSnapshotFeedbackBySession((prev) => ({
         ...prev,
@@ -1099,8 +1127,13 @@ export function WritingStudioView({
       }));
       onToast?.(msg);
     } finally {
+      if (snapshotRefreshAbortRef.current === controller) {
+        snapshotRefreshAbortRef.current = null;
+      }
       snapshotRefreshGuardRef.current[targetSessionRef] = false;
-      setRefreshingSnapshotBySession((prev) => ({ ...prev, [targetSessionRef]: false }));
+      if (!isStale()) {
+        setRefreshingSnapshotBySession((prev) => ({ ...prev, [targetSessionRef]: false }));
+      }
     }
   }, [
     activeWritingSnapshot,

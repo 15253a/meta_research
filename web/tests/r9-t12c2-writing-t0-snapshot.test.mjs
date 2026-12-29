@@ -118,4 +118,10 @@ test("api.ts, writingAdapters.ts, and WritingStudioView.tsx wire real T0 lightwe
     /手选挂载材料（writing-inputs\/）/,
     "Old writing-inputs launch summary label must be removed from WritingStudioView",
   );
+  // Razor P1 #5 regression: cross-Quest scope switch must abort in-flight refresh, clear fetchedWritingSessions,
+  // and guard stale refresh responses with scopeEpochRef.
+  assert.match(studioSource, /scopeEpochRef/);
+  assert.match(studioSource, /snapshotRefreshAbortRef/);
+  assert.match(studioSource, /setFetchedWritingSessions\(\[\]\)/);
+  assert.match(apiSource, /signal\?: AbortSignal/);
 });

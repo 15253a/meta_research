@@ -3553,6 +3553,7 @@ export function refreshWritingSessionSnapshot(
   sessionRef: string,
   scopeRef: string,
   idempotencyNonce?: string,
+  signal?: AbortSignal,
 ): Promise<WritingSnapshotRefreshResponse> {
   const scope =
     idempotencyNonce ??
@@ -3564,6 +3565,7 @@ export function refreshWritingSessionSnapshot(
     "POST",
     { scope_ref: scopeRef },
     {
+      signal,
       retainPending: () => false,
       onRetained: () => undefined,
       idempotencyScope: `writing-snapshot-refresh:${sessionRef}:${scope}`,

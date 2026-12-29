@@ -914,3 +914,185 @@ def test_single_session_manual_refresh_isolation_idempotency_objective_delta_and
     finally:
         client.close()
         runtime.close()
+
+
+def test_revoking_visibility_after_t0_lock_blocks_live_content_read_for_parent_and_side(
+    tmp_path: Path,
+) -> None:
+    """Razor P1 #4 regression: hiding a linked_local material after T0 launch must
+    immediately block on-demand research_memory.content.read for both parent writing and /side.
+    """
+    runtime_box: dict[str, object] = {}
+    read_outcomes: dict[str, dict[str, object]] = {}
+    target_version_box: dict[str, str] = {}
+
+    class LiveCheckProvider(DeterministicDraftingAdapter):
+        def runtime_binding(self):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(as_dict=lambda: {"adapter": "live_vis_check"})
+
+        def reply(self, request):
+            rt = runtime_box["runtime"]
+            ctx = _external_context(request.root_runtime_scope)
+            channel = _channel(rt, ctx)
+            raw = _call(
+                rt,
+                channel,
+                "research_memory.content.read",
+                source_ref=target_version_box["version_ref"],
+                version_ref=target_version_box["version_ref"],
+            )
+            key = f"{'side' if request.read_only else 'parent'}:{len(read_outcomes)}"
+            read_outcomes[key] = raw
+            return IntentTurnResult(
+                reply=f"checked:{key}",
+                native_session_ref=request.native_session_ref or f"nat-vis-{len(read_outcomes)}",
+                adapter_kind="live_vis_check",
+            )
+
+    runtime = _build_runtime(tmp_path / "runtime", drafting=LiveCheckProvider())
+    runtime_box["runtime"] = runtime
+    client, headers = _authenticated_client(runtime)
+    try:
+        quest_ref, _ = _accept_root_question(runtime, "vis-revoke")
+        scope = f"quest:{quest_ref}"
+        memory = runtime.owners.research_memory
+        human = runtime.owners.human_collaboration
+
+        # Mount visible work material dir AND intake it as a linked_local RM asset.
+        mat_dir = tmp_path / "revoke_dir"
+        mat_dir.mkdir()
+        (mat_dir / "notes.txt").write_text("Initially visible notes\n", encoding="utf-8")
+        mat_ref = _add_work_material(client, headers, runtime, quest_ref, mat_dir, "Revoke Dir", "mat-vis-1")
+        linked = memory.submit_asset_intake(
+            AssetIntakeRequest(
+                source_kind="directory",
+                custody_mode="linked_local",
+                display_name="revoke_dir",
+                source_locator=str(mat_dir),
+                origin_quest_ref=quest_ref,
+            ),
+            idempotency_key="intake-revoke-dir",
+        ).asset
+        assert linked is not None
+        target_version_box["version_ref"] = linked.version_ref
+
+        launch = client.post(
+            "/api/v1/companion/messages",
+            headers={**headers, "Idempotency-Key": "launch-vis-revoke"},
+            json={
+                "scope_ref": scope,
+                "message": "Read while visible",
+                "writing_request": {
+                    "requirements": "Read locked linked_local",
+                    "materials": [{"version_ref": linked.version_ref, "role": "source"}],
+                },
+            },
+        )
+        assert launch.status_code == 202, launch.text
+        w_ref = launch.json()["session_ref"]
+        assert human.process_companion_once()
+        first_res = next(iter(read_outcomes.values()))
+        assert not first_res.get("isError"), first_res
+
+        # Now human hides the work material (visible_to_agents = False) WITHOUT refreshing snapshot!
+        hide_resp = client.patch(
+            f"/api/v1/work-materials/{mat_ref}/visibility",
+            headers={**headers, "Idempotency-Key": "hide-after-t0"},
+            json={"visible_to_agents": False},
+        )
+        assert hide_resp.status_code == 200, hide_resp.text
+
+        # Subsequent live content.read from BOTH parent writing session AND /side MUST be rejected!
+        fu = client.post(
+            "/api/v1/companion/messages",
+            headers={**headers, "Idempotency-Key": "parent-after-hide"},
+            json={"scope_ref": scope, "session_ref": w_ref, "message": "Try reading hidden dir"},
+        )
+        assert fu.status_code == 202
+        assert human.process_companion_once()
+
+        side_msg = client.post(
+            f"/api/v1/companion/sessions/{w_ref}/side/messages",
+            headers={**headers, "Idempotency-Key": "side-after-hide"},
+            json={"scope_ref": scope, "message": "Try reading hidden dir in side"},
+        )
+        assert side_msg.status_code == 202
+        assert human.process_companion_once()
+
+        parent_after = read_outcomes["parent:1"]
+        side_after = read_outcomes["side:2"]
+        assert parent_after.get("isError") is True, parent_after
+        assert "content_source_unbound" in json.dumps(parent_after)
+        assert side_after.get("isError") is True, side_after
+        assert "content_source_unbound" in json.dumps(side_after)
+    finally:
+        client.close()
+        runtime.close()
+
+
+def test_concurrent_snapshot_refresh_rejects_stale_cas_without_overwriting_newer_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Razor Bucket-2 #2 regression: if another refresh commits while a slower refresh is
+    preparing outside the write lock, the slower commit must fail with writing_snapshot_stale
+    instead of overwriting the newer snapshot.
+    """
+    runtime = _build_runtime(tmp_path / "runtime", drafting=DeterministicDraftingAdapter())
+    try:
+        quest_ref, _ = _accept_root_question(runtime, "cas-refresh")
+        scope = f"quest:{quest_ref}"
+        human = runtime.owners.human_collaboration
+        ladder = human._collaboration_ladder
+
+        turn = human.send_companion_message(
+            scope,
+            "Launch CAS writing session",
+            "cas-launch",
+            writing_request={"requirements": "CAS test"},
+        )
+        sess_ref = str(turn["session_ref"])
+        assert human.process_companion_once()
+        initial_snap = human.query_companion_session(sess_ref)["writing_snapshot"]["snapshot_ref"]
+
+        interleaved = {"done": False, "newer_ref": None}
+
+        def interleaving_prepare(qref, existing_mats, question_ref):
+            from meta_research.companion_writing import build_t0_writing_snapshot
+            from meta_research.research_overview import ResearchOverviewReader
+
+            # Prepare stale snapshot first, then simulate a faster concurrent refresh committing!
+            reader = ResearchOverviewReader(
+                human._research_graph,
+                human._advancement_engine,
+                human._research_memory,
+                human._agent_runtime,
+            )
+            stale_prepared = build_t0_writing_snapshot(
+                quest_ref=qref,
+                science=reader.writing_context(qref, question_ref=question_ref),
+                locked_materials=[],
+                protected_asset_refs=[],
+                protected_paths=[],
+                database=human._database,
+            )
+            if not interleaved["done"]:
+                interleaved["done"] = True
+                fast = human.refresh_writing_session_snapshot(scope, sess_ref, "fast-refresh-k")
+                interleaved["newer_ref"] = fast["snapshot"]["snapshot_ref"]
+            return stale_prepared
+
+        with pytest.raises(OwnerConflict) as cas_err:
+            ladder.refresh_writing_session_snapshot(
+                scope,
+                sess_ref,
+                "slow-refresh-k",
+                prepare_refresh=interleaving_prepare,
+            )
+        assert cas_err.value.code == "writing_snapshot_stale"
+        assert interleaved["newer_ref"] is not None
+        assert interleaved["newer_ref"] != initial_snap
+        assert human.query_companion_session(sess_ref)["writing_snapshot"]["snapshot_ref"] == interleaved["newer_ref"]
+    finally:
+        runtime.close()

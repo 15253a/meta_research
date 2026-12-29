@@ -903,8 +903,9 @@ class SQLiteHumanCollaborationLadder:
             )
             if pending:
                 raise OwnerConflict("companion_session_busy")
+            expected_snapshot_ref = str(sess_row.writing_snapshot_ref)
             prev_manifest_preview = self._load_writing_snapshot_manifest(
-                connection, sess_row.writing_snapshot_ref
+                connection, expected_snapshot_ref
             )
             existing_cfg = _decode_writing_config(sess_row.writing_config_json) or {}
 
@@ -983,6 +984,8 @@ class SQLiteHumanCollaborationLadder:
             if pending:
                 raise OwnerConflict("companion_session_busy")
             prev_ref = str(sess_row.writing_snapshot_ref)
+            if prev_ref != expected_snapshot_ref:
+                raise OwnerConflict("writing_snapshot_stale")
             prev_manifest = self._load_writing_snapshot_manifest(connection, prev_ref)
             delta = diff_writing_snapshots(
                 prev_manifest,
