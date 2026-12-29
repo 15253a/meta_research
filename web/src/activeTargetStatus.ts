@@ -1,4 +1,4 @@
-import type { RuntimeStatus } from "./StatusHome";
+import type { RuntimeStatus } from "./runtimeStatusApi";
 import type { RootSession, RootSessions } from "./rootSessionsApi";
 
 export const TARGET_OBSERVATION_INTERVAL_MS = 5_000;

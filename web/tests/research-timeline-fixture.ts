@@ -2,7 +2,7 @@ import { expect, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import type { RootSession, RootSessions } from "../src/rootSessionsApi.js";
-import type { ResearchOverviewData } from "../src/ResearchOverview.js";
+import type { ResearchOverviewData } from "../src/researchOverviewApi.js";
 import type { TimelineSummaries, TimelineSummaryNode } from "../src/timelineSummaries.js";
 
 type JsonRecord = Record<string, any>;

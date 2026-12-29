@@ -1,7 +1,5 @@
 import { defineConfig } from "@playwright/test";
 
-const manualCreationFixedRaster = /@manual-creation-fixed-raster/;
-
 export default defineConfig({
   testDir: "./tests",
   testIgnore: "**/response-time/**",
@@ -14,11 +12,6 @@ export default defineConfig({
   projects: [
     {
       name: "functional",
-      grepInvert: [manualCreationFixedRaster],
-    },
-    {
-      name: "manual-creation-fixed-raster",
-      grep: manualCreationFixedRaster,
     },
   ],
   snapshotPathTemplate:

@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
-import type { HostResourceSample } from "../src/HostResources";
+import type { HostResourceSample } from "../src/hostResourcesTypes";
 
 const sample = (): HostResourceSample => ({
   schema_ref: "meta-research/runtime-resources/v1", scope: "execution_host", host: { hostname: "compute-test" },

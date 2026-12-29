@@ -4,14 +4,14 @@ import { resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import type { PublicSnapshot } from "../src/api.js";
-import type { useResearchOverview } from "../src/ResearchOverview.js";
+import type { useResearchOverview } from "../src/researchOverviewApi.js";
 
 // Execute the real hook, including its dependency arrays and cleanup, without
 // a browser or HTTP server. Deferred responses reproduce reads slower than
 // same-scope snapshot updates; the scheduler supplies only React's hook seam.
-const sourcePath = resolve(process.cwd(), "src/ResearchOverview.tsx");
+const sourcePath = resolve(process.cwd(), "src/researchOverviewApi.ts");
 const source = readFileSync(sourcePath, "utf8");
-const parsed = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const parsed = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node)
   && ["overviewQuestRef", "useResearchOverview"].includes(node.name?.text ?? ""));
 expect(functions).toHaveLength(2);

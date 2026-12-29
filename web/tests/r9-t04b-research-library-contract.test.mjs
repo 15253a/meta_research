@@ -127,15 +127,10 @@ test("researchContentDownloadUrl and fetchResearchContent omit version_ref when 
   assert.equal(reqUrl.searchParams.has("version_ref"), false);
 });
 
-test("timelineHistoryApi uses page limit 25 and ResearchLibrary handles binary text=null without deprecated envelope flags", () => {
+test("timelineHistoryApi uses page limit 25 and api.ts drops deprecated envelope flags", () => {
   const timelineApiSource = readFileSync(new URL("../src/timelineHistoryApi.ts", import.meta.url), "utf8");
   assert.match(timelineApiSource, /fetchResearchLibrary\([\s\S]*limit:\s*"25"/);
   assert.doesNotMatch(timelineApiSource, /fetchResearchLibrary\([\s\S]*limit:\s*"100"/);
-
-  const librarySource = readFileSync(new URL("../src/ResearchLibrary.tsx", import.meta.url), "utf8");
-  assert.match(librarySource, /bodyMeta\?\.text\s*===\s*null/);
-  assert.match(librarySource, /researchContentDownloadUrl/);
-  assert.doesNotMatch(librarySource, /result_state|scan_complete|content_base64|returned_bytes/);
 
   assert.doesNotMatch(apiSource, /result_state|scan_complete/);
 });

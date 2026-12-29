@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { fetchSnapshot, SnapshotReadError, type PublicSnapshot } from "./api";
-import type { RuntimeStatus } from "./StatusHome";
+import type { RuntimeStatus } from "./runtimeStatusApi";
 
 type Sections = { includeAssets: boolean; includeHistory: boolean };
 

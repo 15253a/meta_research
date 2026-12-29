@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import type { ResearchOverviewData } from "../src/ResearchOverview.js";
+import type { ResearchOverviewData } from "../src/researchOverviewApi.js";
 import type { TimelineSummaries, TimelineSummaryNode } from "../src/timelineSummaries.js";
 import { openTimeline, QUEST_REF, CYCLE_REF, QUESTION_REF, SOURCE_TIME, CURRENT_QUESTION_SUMMARY, CURRENT_PLAN_SUMMARY, CURRENT_BUNDLE_SUMMARY, CURRENT_TARGET_SUMMARY, timelineSession, recorderNode } from "./research-timeline-fixture.js";
 
