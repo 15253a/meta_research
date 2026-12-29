@@ -10,7 +10,6 @@ from meta_research.external_mcp import (
 )
 from meta_research.harness import HarnessAdmissionError, HarnessRuntime
 from meta_research.harness_adapters import (
-    CODEX_LOCKED_VERSION,
     CodexHarnessAdapter,
     HarnessAdapterUnavailable,
     HarnessSupervisorTransport,
@@ -40,7 +39,7 @@ class _ExternalCallRunner:
         del prompt, timeout
         if "--version" in argv:
             return subprocess.CompletedProcess(
-                argv, 0, f"codex-cli {CODEX_LOCKED_VERSION}\n", ""
+                argv, 0, "codex-cli 0.180.0\n", ""
             )
         if argv[-2:] == ["features", "list"]:
             return subprocess.CompletedProcess(

@@ -28,7 +28,7 @@ class _StoppedWithLostReply(_StoppedProvider):
         assert not prompt
         if "--version" in argv:
             return subprocess.CompletedProcess(
-                argv, 0, f"codex-cli {CodexHarnessAdapter.locked_version}\n", ""
+                argv, 0, "codex-cli 0.180.0\n", ""
             )
         assert argv[-2:] == ["features", "list"]
         return subprocess.CompletedProcess(

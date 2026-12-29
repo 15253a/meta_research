@@ -25,7 +25,7 @@ description: Idea 阶段形成供 Plan 选择的研究构想，或供 Reasoning 
 | **可写** | RG 资源写口（`research_graph.{datasets,environments,literature}.{register,reference}`）、`research_graph.quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁创建 Question、Plan、Run、正式 selected Idea 或 StageCommit；严禁调外部写作模型/立项复制接口；严禁改写挂载原件、读写内部库，或以故障冒充 `NoViableCandidate`。 |
 
-除 MCP 业务工具外，可按需使用 Codex 原生 Shell、脚本/文件工具与联网（`web_search`），同时遵守只读原件不可修改与本角色写权边界。
+除 MCP 业务工具外，可按需使用当前执行引擎原生 Shell、脚本/文件工具与联网（`web_search`），同时遵守只读原件不可修改与本角色写权边界。
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 

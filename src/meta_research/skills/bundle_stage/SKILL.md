@@ -23,7 +23,7 @@ description: 在已接纳 FormalPlan 内组织并滚动启用 Target，开展探
 | **可写** | `research_graph.candidates.promote`（`commit_ref`+短号一键转正）、`research_memory.assets.intake`、RG 6 写口（`datasets.*`/`environments.*`/`literature.*` 各 `register`/`reference`）、`quest_goal.evolve`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁替未安排 gap 虚构 Target、把工作区临时路径当冻结输入、在途未结时封口、篡改 Plan/Commit，或调外部写作模型、Target 进度观察与立项复制接口。 |
 
-除 MCP 工具外，可按需使用 Codex 原生 Shell、文件工具与联网（`web_search`），须遵守只读原件不可原位修改与本角色写权边界。
+除 MCP 工具外，可按需使用当前执行引擎原生 Shell、文件工具与联网（`web_search`），须遵守只读原件不可原位修改与本角色写权边界。
 
 ## 3. 本阶段核心科研判断（Agent 判断 vs 系统判断）
 

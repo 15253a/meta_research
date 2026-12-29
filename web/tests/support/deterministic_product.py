@@ -51,11 +51,11 @@ from meta_research.idea_skill import (
 )
 from meta_research.harness import FullConformanceRequest
 from meta_research.harness_adapters import (
-    CODEX_LOCKED_VERSION,
     HARNESS_CAPABILITIES,
     HarnessInvocation,
     HarnessTurnEvidence,
 )
+_MOCK_CLI_VERSION = "0.180.0"
 from meta_research.owners.agent_runtime import (
     BundleRuntimeBinding,
     IdeaRuntimeBinding,
@@ -192,13 +192,13 @@ class DeterministicFullConformanceAdapter:
 
     def __init__(self, family: str) -> None:
         self.family = family
-        self.locked_version = CODEX_LOCKED_VERSION
+        self.observed_version = _MOCK_CLI_VERSION
 
     def installation_profile(self) -> dict[str, object]:
         return {
             "harness_family": self.family,
-            "locked_version": self.locked_version,
-            "provider_version": self.locked_version,
+            "provider_version": self.observed_version,
+            "observed_version": self.observed_version,
             "status": "ready",
         }
 
@@ -235,8 +235,8 @@ class DeterministicFullConformanceAdapter:
             profile={
                 "schema_ref": "meta-research/harness-capability-profile/v1",
                 "harness_family": self.family,
-                "locked_version": self.locked_version,
-                "provider_version": self.locked_version,
+                "provider_version": self.observed_version,
+                "observed_version": self.observed_version,
                 "native_session_ref": native_session_ref,
                 "capabilities": capabilities,
             },

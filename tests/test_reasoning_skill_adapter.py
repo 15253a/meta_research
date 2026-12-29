@@ -1001,7 +1001,7 @@ def test_production_adapter_uses_one_session_and_scoped_resident_mcp(
     assert result.reviewer_agent_ref is None
     assert binding.model_ref == "gpt-6-sol"
     assert (
-        "codex-effective:reasoning.effort=max"
+        "codex-effective:reasoning.effort=high"
         in binding.resource_bindings
     )
     assert any(
@@ -1017,7 +1017,7 @@ def test_production_adapter_uses_one_session_and_scoped_resident_mcp(
     assert "graph_binding.reader" in primary_prompt
     assert "Bundle notes" in primary_prompt
     assert "reuse_idea_set_ref" in primary_prompt
-    assert 'model_reasoning_effort="ultra"' in runner.calls[0][0]
+    assert 'model_reasoning_effort="high"' in runner.calls[0][0]
     assert len(authority.issued) == 1
     assert len(authority.revoked) == 1
     assert all(

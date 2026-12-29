@@ -4035,9 +4035,9 @@ class BundleStageWorker:
     def provider_transition(self, *, request_ref: str, model_ref: str,
                             authorization_receipt_ref: str | None = None) -> dict[str, object]:
         from meta_research.bundle_runtime_refresh import refresh_bundle_runtime
-        from meta_research.codex_runtime import SUPPORTED_CODEX_MODEL_REFS
+        from meta_research.execution_engine import is_valid_model_id
         run = self._agent_runtime.query_bundle_stage_run(request_ref)
-        if run is None or model_ref not in SUPPORTED_CODEX_MODEL_REFS:
+        if run is None or not is_valid_model_id(model_ref):
             raise OwnerConflict("bundle_provider_transition_not_ready")
         provider = stage_provider(self._provider, model_ref=model_ref)
         binding = self._current_runtime_binding(provider)

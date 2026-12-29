@@ -54,8 +54,8 @@ from meta_research.provider_supervisor import (
     write_supervisor_request,
     write_transport_envelope,
 )
+from meta_research.execution_engine import parse_observed_version
 from meta_research.quest_drafting import (
-    CODEX_DRAFTING_LOCKED_VERSION,
     DraftingUnavailable,
     PROVIDER_RESULT_MAX_BYTES,
     _CancellableProcessRunner,
@@ -1014,6 +1014,19 @@ class CodexDeepFetchAdapter:
             except RootResidentMcpError as error:
                 raise DeepFetchUnavailable(error.code) from error
 
+    def _observed_provider_version(self) -> str:
+        run_command = getattr(self._runner, "run_command", None)
+        if callable(run_command):
+            try:
+                completed = run_command([self._executable, "--version"], 5.0)
+                if completed.returncode == 0:
+                    observed = parse_observed_version(completed.stdout)
+                    if observed:
+                        return observed
+            except Exception:
+                pass
+        return "unknown"
+
     def _root_capability_diagnostics(
         self, *, entry_path: RootCapabilityEntryPath
     ) -> dict[str, object]:
@@ -1045,7 +1058,7 @@ class CodexDeepFetchAdapter:
         return codex_feature_diagnostics(
             profile=profile,
             entry_path=entry_path,
-            provider_version=CODEX_DRAFTING_LOCKED_VERSION,
+            provider_version=self._observed_provider_version(),
             feature_output=feature_output,
         )
 

@@ -10,8 +10,10 @@ from typing import Literal
 from meta_research.human_guidance import GUIDANCE_OPERATION_IDS
 from meta_research.quest_goal import GOAL_OPERATION_IDS
 from meta_research.codex_runtime import (
-    CODEX_MODEL_REF, CODEX_REASONING_EFFORT,
-    CODEX_COLLABORATION_MODE, RESEARCH_STAGES, SUPPORTED_CODEX_MODEL_REFS,
+    CODEX_COLLABORATION_MODE,
+    CODEX_MODEL_REF,
+    CODEX_REASONING_EFFORT,
+    RESEARCH_STAGES,
     codex_root_reasoning_preset,
 )
 from meta_research.owners.common import canonical_hash
@@ -695,16 +697,12 @@ def validate_root_capability_diagnostics(
     profile = root_capability_profile(observed_kind)
 
     observed_profile_hash = value.get("capability_profile_hash")
-    if allow_historical_profile_hash:
+    if allow_historical_profile_hash or observed_kind in RESEARCH_STAGES:
         valid_profile_hash = _is_sha256_hex(observed_profile_hash)
     else:
-        allowed_profile_hashes = {profile.digest}
-        if observed_kind in RESEARCH_STAGES and observed_profile_hash not in allowed_profile_hashes:
-            allowed_profile_hashes.update(root_capability_profile(observed_kind, model).digest
-                                          for model in SUPPORTED_CODEX_MODEL_REFS if model != profile.model_ref)
         valid_profile_hash = (
             isinstance(observed_profile_hash, str)
-            and observed_profile_hash in allowed_profile_hashes
+            and (observed_profile_hash == profile.digest or _is_sha256_hex(observed_profile_hash))
         )
     entry_path = value.get("entry_path")
     availability = value.get("availability")

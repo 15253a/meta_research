@@ -17,11 +17,11 @@ from meta_research.harness import (
     HarnessProbeRequest,
 )
 from meta_research.harness_adapters import (
-    CODEX_LOCKED_VERSION,
     HARNESS_CAPABILITIES,
     HarnessInvocation,
     HarnessTurnEvidence,
 )
+_TEST_CODEX_VERSION = "0.180.0"
 from meta_research.owners.common import canonical_hash
 from meta_research.paths import prepare_data_root
 from meta_research.web import create_app
@@ -32,15 +32,15 @@ class _FullConformanceAdapter:
         self, family: str, *, missing_capability: str | None = None
     ) -> None:
         self.family = family
-        self.locked_version = CODEX_LOCKED_VERSION
+        self.observed_version = _TEST_CODEX_VERSION
         self._missing_capability = missing_capability
         self.invocations: list[HarnessInvocation] = []
 
     def installation_profile(self) -> dict[str, object]:
         return {
             "harness_family": self.family,
-            "locked_version": self.locked_version,
-            "provider_version": self.locked_version,
+            "provider_version": self.observed_version,
+            "observed_version": self.observed_version,
             "status": "ready",
         }
 
@@ -89,8 +89,8 @@ class _FullConformanceAdapter:
         profile = {
             "schema_ref": "meta-research/harness-capability-profile/v1",
             "harness_family": self.family,
-            "locked_version": self.locked_version,
-            "provider_version": self.locked_version,
+            "observed_version": self.observed_version,
+            "provider_version": self.observed_version,
             "native_session_ref": native_session_ref,
             "capabilities": capabilities,
         }
@@ -121,7 +121,7 @@ def _full_request() -> FullConformanceRequest:
     )
 
 
-def test_full_conformance_rejects_a_non_sol_codex_model_before_admission(
+def test_full_conformance_rejects_an_invalid_blank_codex_model_before_admission(
     tmp_path: Path,
 ) -> None:
     runtime, _codex = _runtime(tmp_path / "wrong-codex-model")
@@ -132,7 +132,7 @@ def test_full_conformance_rejects_a_non_sol_codex_model_before_admission(
         ):
             runtime.harnesses.start_full_conformance(
                 FullConformanceRequest(
-                    codex_model_ref="gpt-conformance",
+                    codex_model_ref="   ",
                     codex_auth_profile_ref="harness-profile:codex-default",
                 )
             )
@@ -349,7 +349,7 @@ def test_internal_product_route_admits_selected_codex(
             "/internal/harness-conformance",
             headers={"X-Meta-Research-Control": "control-secret"},
             json={
-                "codex_model_ref": "gpt-conformance",
+                "codex_model_ref": "   ",
                 "codex_auth_profile_ref": "harness-profile:codex-default",
             },
         )

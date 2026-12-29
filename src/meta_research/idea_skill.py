@@ -84,12 +84,12 @@ from meta_research.runtime_conditions import (
 )
 from meta_research.codex_runtime import (
     CODEX_MODEL_REF,
-    CODEX_LOCKED_VERSION,
     CODEX_REASONING_EFFORT_BINDING,
     CODEX_REASONING_SUMMARY_CONFIG,
     codex_root_reasoning_preset_config,
     codex_service_tier_arguments,
 )
+from meta_research.execution_engine import parse_observed_version
 from meta_research.idea_contract import (
     DISPOSITION_ACTIONS,
     IDEA_REVIEW_SCHEMA_REF,
@@ -143,7 +143,6 @@ from meta_research.root_resident_mcp import (
     RootResidentMcpRuntimeFacts,
 )
 from meta_research.quest_drafting import (
-    CODEX_DRAFTING_LOCKED_VERSION,
     PROVIDER_RESULT_MAX_BYTES,
     PROVIDER_STREAM_MAX_BYTES,
     _CancellableProcessRunner,
@@ -1573,6 +1572,19 @@ class CodexIdeaSkillAdapter:
             self._timeout_seconds, ".17g"
         )
 
+    def _observed_provider_version(self) -> str:
+        run_command = getattr(self._runner, "run_command", None)
+        if callable(run_command):
+            try:
+                completed = run_command([self._executable, "--version"], 5.0)
+                if completed.returncode == 0:
+                    observed = parse_observed_version(completed.stdout)
+                    if observed:
+                        return observed
+            except Exception:
+                pass
+        return "unknown"
+
     def _root_capability_diagnostics(
         self,
         *,
@@ -1611,7 +1623,7 @@ class CodexIdeaSkillAdapter:
         return codex_feature_diagnostics(
             profile=profile,
             entry_path=entry_path,
-            provider_version=CODEX_DRAFTING_LOCKED_VERSION,
+            provider_version=self._observed_provider_version(),
             feature_output=feature_output,
             authorized_operation_ids=authorized_operation_ids,
             semantic_mcp_available=semantic_mcp_available,
@@ -3322,7 +3334,7 @@ class CodexIdeaSkillAdapter:
         return (*result, diagnostics_for_projection)
 
     def _reasoning_preset_config(self, model_ref: str) -> str:
-        return codex_root_reasoning_preset_config(model_ref)
+        return codex_root_reasoning_preset_config(model_ref, workspace=self._workspace)
 
     def _invoke_once(
         self,

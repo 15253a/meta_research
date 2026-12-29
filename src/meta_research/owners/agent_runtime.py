@@ -139,7 +139,8 @@ from meta_research.deepfetch import (
     validate_deepfetch_activity_events,
     validate_runtime_binding,
 )
-from meta_research.codex_runtime import CODEX_MODEL_REF, CODEX_REASONING_EFFORT_BINDING, SUPPORTED_CODEX_MODEL_REFS
+from meta_research.codex_runtime import CODEX_MODEL_REF, CODEX_REASONING_EFFORT_BINDING
+from meta_research.execution_engine import is_valid_model_id
 from meta_research.feed import DurableFeed
 from meta_research.idea_contract import (
     IDEA_REVIEW_SCHEMA_REF,
@@ -359,8 +360,11 @@ _IDEA_SAFE_RESOURCE_PREFIXES = (
     "adapter-source:",
     "child-review-evidence-mode:",
     "codex-config:",
+    "codex-effective:",
     "disabled-codex-config:",
     "disabled-codex-features:",
+    "engine-config:",
+    "engine-effective:",
     "harness-artifact:",
     "output-route:",
     "output-schema:",
@@ -26414,8 +26418,10 @@ def _validated_runtime_binding(
             and not operation_binding_resources
         )
     )
-    profile = root_capability_profile(cast(RootAgentKind, stage),
-        binding.model_ref if binding.model_ref in SUPPORTED_CODEX_MODEL_REFS else CODEX_MODEL_REF)
+    profile = root_capability_profile(
+        cast(RootAgentKind, stage),
+        binding.model_ref if is_valid_model_id(binding.model_ref) else CODEX_MODEL_REF,
+    )
     allowed_root_bindings = set(profile.runtime_bindings())
     if accepted_profile_hash is not None:
         if not _is_sha256(accepted_profile_hash):
@@ -26428,11 +26434,13 @@ def _validated_runtime_binding(
         or (stage == "reasoning" and not reasoning_binding_valid)
         or (stage in {"idea", "plan"} and not idea_or_plan_binding_valid)
         or any(
-            capability
-            not in (
-                _IDEA_SAFE_CAPABILITIES
-                | allowed_root_bindings
-            )
+            capability not in (_IDEA_SAFE_CAPABILITIES | allowed_root_bindings)
+            and not capability.startswith((
+                "codex-config:model_reasoning_effort=",
+                "codex-effective:reasoning.effort=",
+                "engine-config:",
+                "engine-effective:",
+            ))
             for capability in binding.capability_bindings
         )
         or any(

@@ -356,9 +356,7 @@ def test_doctor_json_reports_locked_harness_versions_and_missing_reasons(
     assert [item["harness_family"] for item in doctor["adapters"]] == [
         "codex",
     ]
-    assert [item["locked_version"] for item in doctor["adapters"]] == [
-        "0.159.0",
-    ]
+    assert all("locked_version" not in item for item in doctor["adapters"])
     for item in doctor["adapters"]:
         if item["capability_profile"] is not None:
             continue

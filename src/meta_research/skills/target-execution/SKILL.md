@@ -27,7 +27,7 @@ description: 实施或修订由 Bundle 启用的 Target，完成材料获取、�
 | **可写** | `human_request.open`、`human_guidance.feedback`、`research_graph.quest_goal.evolve`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁直接写 RG 资产或入库；严禁改写冻结输入；严禁在 `outputs/result.json` 写 `origin`、`name`（候选）、`formal_` 旧字段或命中忽略集的 `implementation/` 路径。 |
 
-除 MCP 正式业务工具外，可按需使用 Codex 原生 Shell、脚本/文件工具与联网（`web_search`），同时遵守只读原件不可原位修改。
+除 MCP 正式业务工具外，可按需使用当前执行引擎原生 Shell、脚本/文件工具与联网（`web_search`），同时遵守只读原件不可原位修改。
 
 ## 3. Agent 判断 vs 系统判断
 

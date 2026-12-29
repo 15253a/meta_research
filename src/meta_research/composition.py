@@ -138,6 +138,10 @@ from meta_research.recorder_sources import RecorderChannels
 from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
 from meta_research.root_workspace import RootWorkspaces
 from meta_research.external_mcp import ExternalMcpRuntime
+from meta_research.execution_engine import (
+    ExecutionEngineRuntime,
+    execution_engine_for_root,
+)
 from meta_research.search_sources import SearchSourceRegistry
 
 
@@ -313,6 +317,7 @@ class ProductionRuntime:
     goal_work_reconciler: GoalWorkReconciler
     target_run_finalizer: TargetRunFinalizer
     target_root_readiness: dict[str, object]
+    execution_engine: ExecutionEngineRuntime
     runtime_protection: RuntimeProtection
     root_operation_diagnostics: RootOperationDiagnosticStore
     stage_root_observations: StageRootObservationReader
@@ -572,6 +577,7 @@ def build_production_runtime(
     deepfetch_provider: DeepFetchProvider | None = None,
     acquisition_provider: AcquisitionProvider | None = None,
     harness_adapters: tuple[HarnessAdapter, ...] | None = None,
+    execution_engine: ExecutionEngineRuntime | None = None,
     target_root_timeout_seconds: float | None = (
         TARGET_ROOT_DEFAULT_TIMEOUT_SECONDS
     ),
@@ -1251,6 +1257,7 @@ def build_production_runtime(
             "name": "target_root_lifecycle",
             "status": "ready",
         },
+        execution_engine=execution_engine or execution_engine_for_root(data_root),
         runtime_protection=runtime_protection,
         root_operation_diagnostics=root_operation_diagnostics,
         root_workspaces=root_workspaces,

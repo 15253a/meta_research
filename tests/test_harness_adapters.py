@@ -17,7 +17,6 @@ from sqlalchemy import text
 from meta_research.composition import build_production_runtime
 from meta_research.harness import HarnessAdmissionError, HarnessProbeRequest
 from meta_research.harness_adapters import (
-    CODEX_LOCKED_VERSION,
     CodexHarnessAdapter,
     HARNESS_PROVIDER_STREAM_MAX_BYTES,
     HarnessAdapterUnavailable,
@@ -25,6 +24,7 @@ from meta_research.harness_adapters import (
     HarnessSupervisorTransport,
     _codex_turn_insufficient_balance,
 )
+CODEX_LOCKED_VERSION = "0.180.0"
 from meta_research.owners.common import canonical_hash
 from meta_research.paths import prepare_data_root
 from meta_research.runtime_protection import InhibitorLease
@@ -831,7 +831,7 @@ def test_codex_adapter_derives_native_identity_and_capabilities_from_jsonl(
         for index, value in enumerate(argv)
         if value == "--config"
     ]
-    assert 'model_reasoning_effort="ultra"' in config_values
+    assert 'model_reasoning_effort="high"' in config_values
     assert "mcp_servers.meta_research.required=true" in config_values
     assert (
         'mcp_servers.meta_research.default_tools_approval_mode="approve"'
@@ -858,7 +858,6 @@ def test_installation_profile_is_a_pure_read_of_durable_provider_capability(
 
     assert adapter.installation_profile() == {
         "harness_family": "codex",
-        "locked_version": CODEX_LOCKED_VERSION,
         "status": "capability_unavailable",
         "reason": {"code": "provider_capability_unverified"},
     }
@@ -872,8 +871,8 @@ def test_installation_profile_is_a_pure_read_of_durable_provider_capability(
     restarted = CodexHarnessAdapter(workspace, runner=runner)
     assert restarted.installation_profile() == {
         "harness_family": "codex",
-        "locked_version": CODEX_LOCKED_VERSION,
         "provider_version": CODEX_LOCKED_VERSION,
+        "observed_version": CODEX_LOCKED_VERSION,
         "status": "ready",
     }
     assert len(runner.calls) == calls_after_protected_probe
@@ -2476,17 +2475,21 @@ def test_subagent_rejects_noncausal_but_ignores_failed_other_spawn(
 
 
 
-def test_adapter_fails_closed_on_locked_version_drift(tmp_path: Path) -> None:
-    class DriftRunner(_RecordedRunner):
+def test_adapter_accepts_upgraded_cli_version_and_records_observed_version(tmp_path: Path) -> None:
+    events = (
+        {"type": "thread.started", "thread_id": "codex-thread-999"},
+        {"type": "turn.completed"},
+    )
+    class UpgradedRunner(_RecordedRunner):
         def __call__(self, argv, prompt, timeout, environment):
             if "--version" in argv:
                 return subprocess.CompletedProcess(argv, 0, "codex-cli 9.9.9\n", "")
             return super().__call__(argv, prompt, timeout, environment)
 
-    with pytest.raises(HarnessAdapterUnavailable, match="provider_version_drift"):
-        CodexHarnessAdapter(tmp_path, runner=DriftRunner("codex", ())).invoke(
-            _invocation("codex")
-        )
+    result = CodexHarnessAdapter(tmp_path, runner=UpgradedRunner("codex", events)).invoke(
+        _invocation("codex")
+    )
+    assert result.profile["provider_version"] == "9.9.9"
 
 
 
@@ -4044,7 +4047,7 @@ def test_unknown_provider_outcome_reconciles_receipt_before_any_replay(
 
     class DurableCodexAdapter(CodexHarnessAdapter):
         def _provider_version(self) -> str:
-            return self.locked_version
+            return CODEX_LOCKED_VERSION
 
         def _argv(self, invocation: HarnessInvocation) -> list[str]:
             return [sys.executable, str(provider)]
@@ -4135,7 +4138,7 @@ def test_signed_supervisor_ceiling_fences_attempt_until_explicit_recovery(
 
     class CeilingCodexAdapter(CodexHarnessAdapter):
         def _provider_version(self) -> str:
-            return self.locked_version
+            return CODEX_LOCKED_VERSION
 
         def _argv(self, invocation: HarnessInvocation) -> list[str]:
             return [sys.executable, str(provider)]
@@ -4296,7 +4299,7 @@ def test_codex_completes_short_runs_through_typed_admission(
             "streamable_http"
         )
         assert [
-            item["locked_version"]
+            item["provider_version"]
             for item in snapshot["harnesses"]["adapters"]
         ] == [CODEX_LOCKED_VERSION]
         assert snapshot["harnesses"]["status"] == "capability_unavailable"

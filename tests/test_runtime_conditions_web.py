@@ -96,11 +96,12 @@ def test_edit_conditions_through_authenticated_api_keeps_research_facts(tmp_path
             "target": "gpt-6.2-sol",
             "reasoning": "gpt-6.2-astra",
         }
-        assert {"gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"} <= set(value["available_stage_models"])
-        selected = {**value["stage_models"], "plan": "gpt-5.6-sol", "target": "gpt-6.1-sol"}
+        assert isinstance(value["available_stage_models"], list)
+        assert isinstance(value.get("model_catalog"), dict)
+        selected = {**value["stage_models"], "plan": "gpt-5.6-sol", "target": "gpt-9.0-custom-preview"}
         payload = {"stage_models": selected, "text": "仅使用 GPU-test-1；优先完成 CPU 核验，再按需训练。", "expected_revision": value["revision"]}
         assert client.put(url, json=payload).status_code == 403
-        for invalid in ({**selected, "companion": "gpt-5.6-sol"}, {**selected, "idea": "unknown"}, {"idea": "gpt-5.6-sol"}):
+        for invalid in ({**selected, "companion": "gpt-5.6-sol"}, {**selected, "idea": "   "}, {"idea": "gpt-5.6-sol"}):
             assert client.put(url, json={**payload, "stage_models": invalid}, headers=headers).status_code == 409
         saved = client.put(url, json=payload, headers=headers)
         assert saved.status_code == 200

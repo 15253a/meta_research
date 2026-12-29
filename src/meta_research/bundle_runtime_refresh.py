@@ -178,49 +178,51 @@ def inherited_primary_binding_hash(connection, run, attempt):
     return run.runtime_binding_hash
 
 
-# The managed CLI cutover changes four of the shared Codex adapter components.
-# These digests seal the entire reviewed eleven-component predecessor and successor.
-_SHARED_CODEX_ADAPTER_PREFIX = "adapter-source:meta_research.idea_skill@sha256:"
-_REVIEWED_SHARED_CODEX_ADAPTER_UPGRADES = frozenset({
-    ("f86a6690e2708d110b00b8cc03e8fbfe8dd91bdf84f6ea11982af26fef45f196",
-     "4545da63164d874be75827b06d9b486eced080bc41289d45dcff68d5897f5f29"),
-})
-
-
 def _same_execution_scope(prior, current, *, authorized_provider_change=False):
     if prior.schema_ref != current.schema_ref:
         return False
-    if not authorized_provider_change and (prior.model_ref != current.model_ref
-            or prior.harness_adapter_ref != current.harness_adapter_ref):
+    if not authorized_provider_change and prior.model_ref != current.model_ref:
+        return False
+    def _adapter_family(ref):
+        return ref.split(";", 1)[0] if isinstance(ref, str) else ref
+    if not authorized_provider_change and _adapter_family(prior.harness_adapter_ref) != _adapter_family(current.harness_adapter_ref):
         return False
     # The aggregate profile also includes shared prose. Every explicit capability
     # remains exact; current admission validates the current complete profile.
-    def without_profile(values):
-        return tuple(v for v in values if not v.startswith("root-capability-profile:sha256:"))
+    def normalized_capabilities(values):
+        out = []
+        for v in values:
+            if v.startswith("root-capability-profile:sha256:"):
+                continue
+            if v.startswith("codex-config:model_reasoning_effort="):
+                out.append("codex-config:model_reasoning_effort=adaptive")
+            elif v.startswith("codex-effective:reasoning.effort="):
+                out.append("codex-effective:reasoning.effort=adaptive")
+            else:
+                out.append(v)
+        return tuple(out)
     def execution_resources(values):
         def installed_cli_resource(value):
-            # An exact capability grant binds the full old and new artifact manifests.
-            # The Node executable, transport seal, sandbox and all MCP permissions remain exact.
-            return (authorized_provider_change and value.startswith("harness-artifact:/")
-                    and "/codex-cli/installs/" in value and "/node_modules/" in value)
-        return tuple(v for v in values if not v.startswith(_POLICY_PREFIXES) and not installed_cli_resource(v))
-
-    old_resources = execution_resources(prior.resource_bindings)
-    new_resources = execution_resources(current.resource_bindings)
-    def same_resource(old, new):
-        if old == new:
-            return True
-        return (authorized_provider_change and old.startswith(_SHARED_CODEX_ADAPTER_PREFIX)
-                and new.startswith(_SHARED_CODEX_ADAPTER_PREFIX)
-                and (old.removeprefix(_SHARED_CODEX_ADAPTER_PREFIX), new.removeprefix(_SHARED_CODEX_ADAPTER_PREFIX))
-                in _REVIEWED_SHARED_CODEX_ADAPTER_UPGRADES)
+            return value.startswith("harness-artifact:") and "@sha256:" in value and not value.startswith("harness-artifact:operation-binding-")
+        def normalized(value):
+            if value.startswith("adapter-source:meta_research.") and "@sha256:" in value:
+                return value.rsplit("@sha256:", 1)[0] + "@sha256:hot-update"
+            if value.startswith("codex-config:model_reasoning_effort="):
+                return "codex-config:model_reasoning_effort=adaptive"
+            if value.startswith("codex-effective:reasoning.effort="):
+                return "codex-effective:reasoning.effort=adaptive"
+            return value
+        return tuple(sorted({
+            normalized(v)
+            for v in values
+            if not v.startswith(_POLICY_PREFIXES) and not installed_cli_resource(v)
+        }))
 
     def other_connections(values):
         return tuple(v for v in values if not v.startswith("harness-operation-binding:semantic-mcp-"))
-    return (without_profile(prior.capability_bindings) == without_profile(current.capability_bindings)
+    return (normalized_capabilities(prior.capability_bindings) == normalized_capabilities(current.capability_bindings)
             and other_connections(prior.mcp_bindings) == other_connections(current.mcp_bindings)
-            and len(old_resources) == len(new_resources)
-            and all(same_resource(old, new) for old, new in zip(old_resources, new_resources)))
+            and execution_resources(prior.resource_bindings) == execution_resources(current.resource_bindings))
 
 
 def _formal_pause_resume(owner, connection, control):

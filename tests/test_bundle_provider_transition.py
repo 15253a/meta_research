@@ -72,22 +72,24 @@ def test_bundle_provider_change_preserves_graph_and_attaches_new_native(tmp_path
         runtime.close()
 
 
-def test_shared_codex_adapter_change_requires_explicit_full_binding_transition():
+def test_shared_codex_adapter_upgrade_tolerates_hot_update_while_guarding_model_and_resources():
     from types import SimpleNamespace
     from meta_research.bundle_runtime_refresh import _same_execution_scope
 
     prefix = "adapter-source:meta_research.idea_skill@sha256:"
     supervisor = "adapter-source:meta_research.provider_supervisor@sha256:" + "3" * 64
-    def binding(resources):
-        return SimpleNamespace(schema_ref="bundle/v1", model_ref="m", harness_adapter_ref="cli",
+    def binding(resources, *, model="m", adapter="codex-cli/exec-json-schema/v1;entry=/old;artifact_manifest_sha256=" + "1" * 64):
+        return SimpleNamespace(schema_ref="bundle/v1", model_ref=model, harness_adapter_ref=adapter,
                                capability_bindings=(), mcp_bindings=(), resource_bindings=resources)
-    old = "f86a6690e2708d110b00b8cc03e8fbfe8dd91bdf84f6ea11982af26fef45f196"
-    new = "4545da63164d874be75827b06d9b486eced080bc41289d45dcff68d5897f5f29"
-    prior = binding((prefix + old, supervisor))
-    current = binding((prefix + new, supervisor))
-    assert not _same_execution_scope(prior, current)
-    assert _same_execution_scope(prior, current, authorized_provider_change=True)
-    assert not _same_execution_scope(current, prior, authorized_provider_change=True)
-    for resources in [(supervisor,), (prefix + "invalid", supervisor), (prefix + "2" * 64, supervisor),
-                      (prefix + new, supervisor + "x")]:
-        assert not _same_execution_scope(prior, binding(resources), authorized_provider_change=True)
+    prior = binding((prefix + "1" * 64, supervisor))
+    upgraded = binding(
+        (prefix + "2" * 64, supervisor),
+        adapter="codex-cli/exec-json-schema/v1;entry=/new;artifact_manifest_sha256=" + "9" * 64,
+    )
+    assert _same_execution_scope(prior, upgraded)
+    # Changing model still requires authorized_provider_change=True
+    diff_model = binding((prefix + "2" * 64, supervisor), model="gpt-9.0-aurora")
+    assert not _same_execution_scope(prior, diff_model)
+    assert _same_execution_scope(prior, diff_model, authorized_provider_change=True)
+    # Dropping a required resource is still rejected
+    assert not _same_execution_scope(prior, binding((supervisor,)), authorized_provider_change=True)

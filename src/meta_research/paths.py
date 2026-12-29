@@ -244,10 +244,11 @@ class DataRoot:
     ) -> list[tuple[Path, Path]]:
         """Managed installs to try, most specific first: (executable, install root).
 
-        The data-root install keeps precedence for roots that manage their own
-        CLI; the deployment-level shared install (versioned, then plain) is the
-        fallback so a fresh data root reuses the one CLI provisioned with the
-        release instead of needing its own copy.
+        Resolution order (version-unlocked):
+        1. Data-root managed install (``provider-tools/codex-cli``);
+        2. Shared deployment plain install (``<shared>/codex-cli``);
+        3. Shared deployment versioned installs under ``<shared>/codex-cli/installs/*``
+           (matching optional hint first if given, then highest semver directory).
         """
 
         executable = "codex.cmd" if os.name == "nt" else "codex"
@@ -259,20 +260,55 @@ class DataRoot:
         if shared is not None:
             shared_cli = shared / "codex-cli"
             if version:
-                install_root = shared_cli / "installs" / version
-                candidates.append((install_root / relative, install_root))
+                hinted_root = shared_cli / "installs" / version
+                candidates.append((hinted_root / relative, hinted_root))
             candidates.append((shared_cli / relative, shared_cli))
+            installs_dir = shared_cli / "installs"
+            if installs_dir.is_dir():
+                def _version_sort_key(path: Path) -> tuple[tuple[int, ...], str]:
+                    parts: list[int] = []
+                    for token in path.name.replace("-", ".").split("."):
+                        if token.isdigit():
+                            parts.append(int(token))
+                        else:
+                            break
+                    return (tuple(parts), path.name)
+
+                for child in sorted(installs_dir.iterdir(), key=_version_sort_key, reverse=True):
+                    if child.is_dir() and not child.is_symlink() and child.name != version:
+                        candidates.append((child / relative, child))
         return candidates
 
     def validated_codex_cli_executable(self, version: str | None = None) -> Path:
-        """Return the managed CLI path, rejecting an installed link that escapes it.
+        """Return the active Codex CLI executable without fixed-version blocking.
 
-        A missing install returns the data-root default path unchanged:
-        capability probing owns the normal "not installed" result, and the
-        absolute managed path prevents a fallback to global PATH.
+        Supports optional ``META_RESEARCH_CODEX_EXECUTABLE`` override for
+        operator-managed upgrades, then data-root and shared managed installs
+        (keeping symlink-escape & execute-bit checks, without fixed-version
+        whitelists or full-install SHA-256 re-hashing). A missing install
+        returns the data-root default path so capability probing owns the
+        clean "unavailable" status.
         """
 
-        mismatched_installs = []
+        override = os.environ.get("META_RESEARCH_CODEX_EXECUTABLE", "").strip()
+        if override:
+            candidate = Path(override).expanduser().absolute()
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError as error:
+                raise DataRootError(
+                    f"cannot resolve configured Codex executable: {candidate}"
+                ) from error
+            if not resolved.is_file():
+                raise DataRootError(
+                    f"configured Codex executable is not a file: {candidate}"
+                )
+            if os.name == "posix" and not os.access(resolved, os.X_OK):
+                raise DataRootError(
+                    f"configured Codex executable is not executable: {candidate}"
+                )
+            return candidate
+
         for candidate, install_root in self._codex_cli_install_candidates(version):
             executable = candidate.absolute()
             try:
@@ -300,52 +336,12 @@ class DataRoot:
                 raise DataRootError(
                     f"managed Codex executable is not executable: {executable}"
                 )
-            if version:
-                package = install_root / "node_modules/@openai/codex/package.json"
-                try:
-                    actual_version = json.loads(package.read_text())["version"]
-                except (OSError, ValueError, KeyError, TypeError) as error:
-                    raise DataRootError("managed Codex package metadata is invalid") from error
-                if actual_version != version:
-                    mismatched_installs.append(str(install_root))
-                    continue
-                manifest_path = install_root / "codex-install-manifest.json"
-                if manifest_path.exists():
-                    try:
-                        manifest = json.loads(manifest_path.read_text())
-                        if (manifest["schema"] != "meta-research/codex-cli-install/v1"
-                            or manifest["version"] != version
-                            or not manifest["files"]):
-                            raise ValueError("invalid manifest")
-                        for relative, expected_hash in manifest["files"].items():
-                            path = (install_root / relative).resolve(strict=True)
-                            if not path.is_relative_to(resolved_install_root):
-                                raise ValueError("manifest path escapes install")
-                            with path.open("rb") as stream:
-                                actual_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-                            if actual_hash != expected_hash:
-                                raise ValueError("manifest file hash mismatch")
-                    except (OSError, ValueError, KeyError, TypeError) as error:
-                        raise DataRootError("managed Codex install manifest mismatch") from error
             return executable
-        if mismatched_installs:
-            raise DataRootError(f"requested Codex version {version} is not installed")
         return self.codex_cli_executable.absolute()
 
     def deployment_codex_cli_executable(self) -> Path:
-        """An explicitly upgraded deployment must run the selected binary before opening its database."""
-        from meta_research.codex_runtime import CODEX_LOCKED_VERSION, DEFAULT_CODEX_CLI_VERSION
-
-        executable = self.validated_codex_cli_executable(CODEX_LOCKED_VERSION)
-        if CODEX_LOCKED_VERSION != DEFAULT_CODEX_CLI_VERSION:
-            try:
-                result = subprocess.run([str(executable), "--version"], capture_output=True, text=True,
-                                        env={**os.environ, **self.codex_environment}, timeout=10, check=False)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                raise DataRootError("managed Codex executable version unavailable") from error
-            if result.returncode != 0 or result.stdout.strip() != f"codex-cli {CODEX_LOCKED_VERSION}":
-                raise DataRootError("managed Codex executable version mismatch")
-        return executable
+        """Locate the active Codex CLI executable without blocking on fixed versions."""
+        return self.validated_codex_cli_executable()
 
     @property
     def codex_environment(self) -> dict[str, str]:

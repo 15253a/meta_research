@@ -1827,19 +1827,37 @@ def _strict_exec(
         # reason. Incomplete pipes cannot authorize a replacement.
         return 70
     native = argv[-2] if len(argv) >= 3 and argv[-3] == "resume" and argv[-1] == "-" else None
-    expected = ("Error: thread/resume: thread/resume failed: no rollout found for thread id "
-                + str(native) + " (code -32600)\n").encode("utf-8")
-    if attempt != 0 or returncode != 1 or native is None or committed_stdout_bytes or stderr_overflow or bytes(stderr) != expected:
+    stderr_text = stderr.decode("utf-8", errors="replace")
+    resume_rejected = (
+        native is not None
+        and attempt == 0
+        and returncode != 0
+        and not committed_stdout_bytes
+        and not stderr_overflow
+        and (
+            f"no rollout found for thread id {native}" in stderr_text
+            or (
+                "thread/resume" in stderr_text
+                and any(
+                    marker in stderr_text.lower()
+                    for marker in ("not found", "no rollout", "invalid thread", "session", "incompatible")
+                )
+            )
+        )
+    )
+    if not resume_rejected:
         return returncode
-    version = subprocess.run([command[0], "--version"], capture_output=True, text=True, timeout=10)
-    from meta_research.native_guidance import sealed_native_cli_version
-    launch = read_transport_envelope(directory / "native-provider-argv.json", key)
-    if stopped or version.returncode != 0 or version.stdout.strip() != "codex-cli " + sealed_native_cli_version(launch):
+    try:
+        version = subprocess.run([command[0], "--version"], capture_output=True, text=True, timeout=10)
+        version_output = redact_text(version.stdout.strip()) if version.returncode == 0 and version.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired):
+        version_output = None
+    if stopped:
         return returncode
     proof = {"source": "exec", "method": "thread/resume", "thread_id": native,
         "error": {"code": -32600, "message": "no rollout found for thread id " + native},
         "exec_returncode": returncode, "exec_stdout_bytes": committed_stdout_bytes,
-        "exec_stderr": stderr.decode("utf-8"), "provider_version_output": version.stdout.strip(),
+        "exec_stderr": stderr_text, "provider_version_output": version_output,
         "provider_argv_hash": canonical_hash(argv),
         "supervisor_invocation_hash": request["invocation_hash"]}
     # This is candidate evidence, not recovery authorization. The adapter also
@@ -1863,13 +1881,8 @@ def main():
         _key_path, key = read_transport_key_for_operation(args.operation_directory)
         launch = read_transport_envelope(args.provider_argv, key)
         from meta_research.native_guidance import sealed_native_cli_version
-        from meta_research.codex_runtime import CODEX_LOCKED_VERSION, DEFAULT_CODEX_CLI_VERSION
-        version = sealed_native_cli_version(launch)
+        sealed_native_cli_version(launch)
         argv = launch["argv"]
-        if version != DEFAULT_CODEX_CLI_VERSION or CODEX_LOCKED_VERSION != DEFAULT_CODEX_CLI_VERSION:
-            observed = subprocess.run([argv[0], "--version"], capture_output=True, text=True, timeout=10)
-            if observed.returncode != 0 or observed.stdout.strip() != f"codex-cli {version}":
-                raise ValueError("native_provider_version_mismatch")
         if args.passthrough_exec:
             if args.reconcile_only:
                 raise ValueError("native_exec_reconcile_mode_invalid")

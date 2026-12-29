@@ -9866,7 +9866,7 @@ class SQLiteTargetRunAgentAuthority:
             run is None
             or workspace is None
             or expected_cwd is None
-            or profile.get("harness_family") != "codex"
+            or profile.get("harness_family") not in {"codex", "claude"}
             or profile.get("status") != "executed"
             or profile.get("run_ref") != handle.target_run_ref
             or profile.get("attempt_ref") != handle.execution_attempt_ref
@@ -9875,7 +9875,6 @@ class SQLiteTargetRunAgentAuthority:
             or profile.get("native_session_ref") != run.native_session_ref
             or not isinstance(provider_version, str)
             or not provider_version
-            or profile.get("locked_version") != provider_version
             or not isinstance(child_session_ref, str)
             or not child_session_ref
             or parent_session_ref != run.native_session_ref
@@ -10065,13 +10064,20 @@ class SQLiteTargetRunAgentAuthority:
             lineage_sandbox = (
                 lineage.get("sandbox_mode") if isinstance(lineage, dict) else None
             )
+            lineage_cli_version = (
+                lineage.get("cli_version")
+                if isinstance(lineage, dict)
+                and isinstance(lineage.get("cli_version"), str)
+                and lineage.get("cli_version")
+                else profile.get("provider_version")
+            )
             expected_lineage = {
                 "session_id": child_session_ref,
                 "parent_session_id": run.native_session_ref,
                 "thread_source": "subagent",
                 "cwd": expected_cwd,
                 "originator": "codex_exec",
-                "cli_version": profile.get("provider_version"),
+                "cli_version": lineage_cli_version,
                 "sandbox_mode": lineage_sandbox,
             }
             valid_hashes = all(
