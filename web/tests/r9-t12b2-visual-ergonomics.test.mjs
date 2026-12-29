@@ -408,3 +408,22 @@ test("Razor review regressions: hidden material isolation, multi-cycle target bi
   const dataHookSrc = readSrc("app/useWorkbenchData.ts");
   assert.match(dataHookSrc, /route\.nav === "overview" \? activeQuestRef : null/);
 });
+
+test("R2-1 regression: AppShell syncs mobile companion drawer on popstate and clears companionFocused on close without collapsing desktop rail", () => {
+  const shellSrc = readSrc("app/AppShell.tsx");
+  assert.match(
+    shellSrc,
+    /const onPopState = \(\) => \{[\s\S]*?setMobileCompanionOpen\(next\.companionFocused\)[\s\S]*?if \(next\.companionFocused\)\s*\{\s*setCompanionOpen\(true\);\s*\}/,
+    "onPopState must sync mobileCompanionOpen and only expand desktop companionOpen when companionFocused is true",
+  );
+  assert.doesNotMatch(
+    shellSrc,
+    /setCompanionOpen\(\s*next\.companionFocused\s*\)/,
+    "onPopState must never collapse desktop companionOpen via setCompanionOpen(next.companionFocused)",
+  );
+  assert.match(
+    shellSrc,
+    /const closeMobileCompanion = React\.useCallback\(\(\) => \{[\s\S]*?companionFocused:\s*false[\s\S]*?"replace"[\s\S]*?\},\s*\[updateRoute\]\);/,
+    "closeMobileCompanion must clear companionFocused with history replace",
+  );
+});

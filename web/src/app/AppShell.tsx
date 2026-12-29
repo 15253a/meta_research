@@ -137,7 +137,12 @@ export function AppShell() {
   // Sync browser back/forward navigation.
   React.useEffect(() => {
     const onPopState = () => {
-      setRoute(parseRouteFromLocation(window.location.search));
+      const next = parseRouteFromLocation(window.location.search);
+      setRoute(next);
+      setMobileCompanionOpen(next.companionFocused);
+      if (next.companionFocused) {
+        setCompanionOpen(true);
+      }
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -247,12 +252,16 @@ export function AppShell() {
 
   const closeMobileCompanion = React.useCallback(() => {
     setMobileCompanionOpen(false);
+    updateRoute(
+      (prev) => (prev.companionFocused ? { ...prev, companionFocused: false } : prev),
+      "replace",
+    );
     const prevEl = mobileCompanionReturnFocusRef.current;
     mobileCompanionReturnFocusRef.current = null;
     if (prevEl && prevEl.isConnected) {
       window.requestAnimationFrame(() => prevEl.focus());
     }
-  }, []);
+  }, [updateRoute]);
 
   const openCompanionSurface = React.useCallback(() => {
     if (isDesktopLg) {

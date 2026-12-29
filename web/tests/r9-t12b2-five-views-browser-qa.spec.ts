@@ -1454,5 +1454,52 @@ test("View 6: QuestionTree, P4 Wide-Screen Writing (Route A honest single sessio
   await expect(mobileDrawer).toBeHidden();
   await expect(openCompanionBtn).toBeFocused();
 
+  // 5. R2-1 regression: ?companion=1 drawer close clears URL & survives reload; popstate back/forward syncs mobile drawer
+  await page.goto("http://r9-qa.test/?variant=A&view=questions&panel=question-tree&companion=1");
+  await expect(page.getByTestId("question-tree")).toBeVisible();
+  await expect(mobileDrawer).toBeVisible();
+  await mobileDrawer.getByRole("button", { name: "隐藏研究助手" }).click();
+  await expect(mobileDrawer).toBeHidden();
+  expect(new URL(page.url()).searchParams.has("companion")).toBe(false);
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.getByTestId("question-tree")).toBeVisible();
+  await expect(mobileDrawer).toHaveCount(0);
+  expect(new URL(page.url()).searchParams.has("companion")).toBe(false);
+
+  // Build same-document history entries: library (no companion=1) -> question-tree with companion=1
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "研究资料" }).click();
+  await expect(page.getByTestId("research-library-workspace")).toBeVisible();
+  expect(new URL(page.url()).searchParams.has("companion")).toBe(false);
+
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "问题树" }).click();
+  await expect(page.getByTestId("question-tree")).toBeVisible();
+  await page.getByRole("button", { name: "与助手讨论此题" }).first().click();
+  await expect(mobileDrawer).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("companion")).toBe("1");
+
+  // Browser Back (popstate) back to library without companion=1 auto-closes mobile drawer
+  await page.goBack();
+  await expect(page.getByTestId("research-library-workspace")).toBeVisible();
+  expect(new URL(page.url()).searchParams.has("companion")).toBe(false);
+  await expect(mobileDrawer).toBeHidden();
+
+  // Browser Forward (popstate) back to question-tree with companion=1 auto-reopens mobile drawer
+  await page.goForward();
+  await expect(page.getByTestId("question-tree")).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("companion")).toBe("1");
+  await expect(mobileDrawer).toBeVisible();
+
+  // Close drawer, reopen via floating/header button (does not write companion=1), then browser Back still closes drawer
+  await page.keyboard.press("Escape");
+  await expect(mobileDrawer).toBeHidden();
+  expect(new URL(page.url()).searchParams.has("companion")).toBe(false);
+  await page.getByRole("button", { name: "展开研究助手" }).first().click();
+  await expect(mobileDrawer).toBeVisible();
+  expect(new URL(page.url()).searchParams.has("companion")).toBe(false);
+  await page.goBack();
+  await expect(page.getByTestId("research-library-workspace")).toBeVisible();
+  await expect(mobileDrawer).toBeHidden();
+
   errors.assertClean("View 6 Tree + Writing + Companion");
 });
