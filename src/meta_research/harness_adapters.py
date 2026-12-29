@@ -25,11 +25,11 @@ from typing import Literal, Protocol, cast
 
 from meta_research.system_prompt import read_output_language
 from meta_research.codex_runtime import (
-    CODEX_LOCKED_VERSION, DEFAULT_CODEX_CLI_VERSION, SUPPORTED_CODEX_CLI_VERSIONS,
     CODEX_REASONING_SUMMARY_CONFIG,
     codex_root_reasoning_preset_config,
     codex_service_tier_arguments,
 )
+from meta_research.execution_engine import parse_observed_version
 from meta_research.codex_ledger import CodexHomeLedgerReader
 from meta_research.owners.common import canonical_hash, canonical_json
 from meta_research.provider_call_observations import reported_usage, compaction_observation
@@ -74,7 +74,7 @@ from meta_research.target_raw_output import (
 LOGGER = logging.getLogger(__name__)
 
 
-HarnessFamily = Literal["codex"]
+HarnessFamily = Literal["codex", "claude"]
 HarnessProcessRunner = Callable[
     [list[str], str, float | None, dict[str, str]],
     subprocess.CompletedProcess[str],
@@ -282,7 +282,6 @@ def _target_root_observation_scope_is_valid(value: object) -> bool:
 
 class HarnessAdapter(Protocol):
     family: HarnessFamily
-    locked_version: str
 
     def invoke(self, invocation: HarnessInvocation) -> HarnessTurnEvidence: ...
 
@@ -296,7 +295,6 @@ class HarnessAdapter(Protocol):
 class _NativeCliHarnessAdapter:
     family: HarnessFamily
     executable: str
-    locked_version: str
 
     def __init__(
         self,
@@ -522,6 +520,25 @@ class _NativeCliHarnessAdapter:
                 "stopped": "provider_stopped",
                 "launch_failed": "provider_launch_failed",
             }.get(reason)
+            resume_rejected = (
+                invocation.native_session_ref is not None
+                and any(
+                    event.get("type") == "meta_research.native_resume_rejected"
+                    for event in events
+                )
+            )
+            if resume_rejected:
+                raise HarnessAdapterUnavailable(
+                    "native_session_unavailable",
+                    durable_outcome="terminal",
+                    transport_receipt=(
+                        cast(dict[str, object], receipt)
+                        if isinstance(receipt, dict)
+                        else None
+                    ),
+                    native_session_ref=None,
+                    upstream_classification=extract_native_error_classification(events),
+                )
             if (
                 invocation.root_kind == "target"
                 and isinstance(receipt, dict)
@@ -737,7 +754,6 @@ class _NativeCliHarnessAdapter:
                 document.get("schema_ref")
                 != "meta-research/harness-provider-diagnostic/v2"
                 or document.get("harness_family") != self.family
-                or document.get("locked_version") != self.locked_version
                 or not isinstance(document.get("daemon_incarnation_ref"), str)
                 or not document["daemon_incarnation_ref"]
                 or not isinstance(document.get("probed_at"), (int, float))
@@ -753,18 +769,18 @@ class _NativeCliHarnessAdapter:
             status = document.get("status")
             if status == "capability_unavailable":
                 reason = document.get("reason")
+                required_unavailable = {
+                    "schema_ref",
+                    "harness_family",
+                    "daemon_incarnation_ref",
+                    "status",
+                    "reason",
+                    "probed_at",
+                    "capability_hash",
+                }
                 if (
-                    set(document)
-                    != {
-                        "schema_ref",
-                        "harness_family",
-                        "locked_version",
-                        "daemon_incarnation_ref",
-                        "status",
-                        "reason",
-                        "probed_at",
-                        "capability_hash",
-                    }
+                    not required_unavailable <= set(document)
+                    or not set(document) <= (required_unavailable | {"locked_version"})
                     or not isinstance(reason, dict)
                     or set(reason) != {"code"}
                     or not isinstance(reason.get("code"), str)
@@ -773,25 +789,26 @@ class _NativeCliHarnessAdapter:
                     raise HarnessAdapterUnavailable("provider_capability_invalid")
                 return {
                     "harness_family": self.family,
-                    "locked_version": self.locked_version,
                     "status": "capability_unavailable",
                     "reason": {"code": str(reason["code"])},
                 }
+            required_ready = {
+                "schema_ref",
+                "harness_family",
+                "provider_version",
+                "daemon_incarnation_ref",
+                "executable_identity",
+                "status",
+                "probed_at",
+                "capability_hash",
+            }
+            observed_version = document.get("provider_version")
             if (
                 status != "ready"
-                or set(document)
-                != {
-                    "schema_ref",
-                    "harness_family",
-                    "locked_version",
-                    "provider_version",
-                    "daemon_incarnation_ref",
-                    "executable_identity",
-                    "status",
-                    "probed_at",
-                    "capability_hash",
-                }
-                or document.get("provider_version") != self.locked_version
+                or not required_ready <= set(document)
+                or not set(document) <= (required_ready | {"locked_version"})
+                or not isinstance(observed_version, str)
+                or not observed_version.strip()
                 or not isinstance(document.get("executable_identity"), dict)
             ):
                 raise HarnessAdapterUnavailable("provider_capability_invalid")
@@ -802,14 +819,13 @@ class _NativeCliHarnessAdapter:
         except HarnessAdapterUnavailable as error:
             return {
                 "harness_family": self.family,
-                "locked_version": self.locked_version,
                 "status": "capability_unavailable",
                 "reason": {"code": error.code},
             }
         return {
             "harness_family": self.family,
-            "locked_version": self.locked_version,
-            "provider_version": self.locked_version,
+            "provider_version": observed_version,
+            "observed_version": observed_version,
             "status": "ready",
         }
 
@@ -848,7 +864,6 @@ class _NativeCliHarnessAdapter:
         material = {
             "schema_ref": "meta-research/harness-provider-diagnostic/v2",
             "harness_family": self.family,
-            "locked_version": self.locked_version,
             "daemon_incarnation_ref": daemon_incarnation_ref,
             "status": "capability_unavailable",
             "reason": {"code": code},
@@ -868,7 +883,6 @@ class _NativeCliHarnessAdapter:
         material = {
             "schema_ref": "meta-research/harness-provider-diagnostic/v2",
             "harness_family": self.family,
-            "locked_version": self.locked_version,
             "provider_version": observed_version,
             "daemon_incarnation_ref": daemon_incarnation_ref,
             "executable_identity": (
@@ -939,15 +953,9 @@ class _NativeCliHarnessAdapter:
             raise HarnessAdapterUnavailable("provider_version_unavailable") from error
         if completed.returncode != 0:
             raise HarnessAdapterUnavailable("provider_version_unavailable")
-        match = re.search(r"\d+\.\d+\.\d+", completed.stdout)
-        if match is None:
+        observed = parse_observed_version(completed.stdout)
+        if observed is None:
             raise HarnessAdapterUnavailable("provider_version_unavailable")
-        observed = match.group(0)
-        if observed != self.locked_version or (
-            self._managed_executable_for_version is not None
-            and completed.stdout.strip() != f"codex-cli {self.locked_version}"
-        ):
-            raise HarnessAdapterUnavailable("provider_version_drift")
         return observed
 
     def _provider_feature_inventory(
@@ -1077,59 +1085,10 @@ def _target_review_sandbox_modes(*, read_only: bool = False) -> frozenset[str]:
 class CodexHarnessAdapter(_NativeCliHarnessAdapter):
     family = "codex"
     executable = "codex"
-    locked_version = CODEX_LOCKED_VERSION
 
     @property
     def supports_managed_recovery_runtimes(self) -> bool:
-        return self._managed_executable_for_version is not None and isinstance(self._runner, HarnessSupervisorTransport)
-
-    def _pinned_adapter(self, version: str) -> CodexHarnessAdapter:
-        if version not in SUPPORTED_CODEX_CLI_VERSIONS or self._managed_executable_for_version is None:
-            raise HarnessAdapterUnavailable("provider_runtime_binding_unavailable")
-        executable = self._managed_executable_for_version(version)
-        if version == self.locked_version and str(executable) == self.executable:
-            return self
-        pinned = copy(self)
-        pinned.executable = str(executable)
-        pinned.locked_version = version
-        if isinstance(self._runner, HarnessSupervisorTransport):
-            pinned._runner = copy(self._runner)
-            pinned._runner._cli_version = version
-        pinned._cached_installation_profile = None
-        return pinned
-
-    def _runtime_identity(self) -> dict[str, str]:
-        from meta_research.idea_skill import _codex_harness_manifest
-
-        version = self._provider_version()
-        harness_ref, _ = _codex_harness_manifest(self.executable)
-        return {"cli_version": version, "harness_adapter_ref": harness_ref}
-
-    def recovery_runtime_identity(
-        self, *, operation_ref: str | None = None, owner_invocation_hash: str | None = None
-    ) -> dict[str, str]:
-        if operation_ref is None and owner_invocation_hash is None:
-            return self._pinned_adapter(self.locked_version)._runtime_identity()
-        if not operation_ref or not owner_invocation_hash or not isinstance(self._runner, HarnessSupervisorTransport):
-            raise HarnessAdapterUnavailable("provider_runtime_binding_unavailable")
-        executable, version = self._runner.terminal_native_launch(operation_ref, owner_invocation_hash)
-        from meta_research.paths import DataRootError
-
-        try:
-            candidate = self._pinned_adapter(version)
-        except DataRootError as error:
-            raise HarnessAdapterUnavailable("provider_runtime_binding_unavailable") from error
-        if candidate.executable != executable:
-            raise HarnessAdapterUnavailable("provider_runtime_binding_unavailable")
-        return candidate._runtime_identity()
-
-    def for_recovery_runtime(self, identity: dict[str, str]) -> CodexHarnessAdapter:
-        if not isinstance(identity, dict) or set(identity) != {"cli_version", "harness_adapter_ref"}:
-            raise HarnessAdapterUnavailable("provider_runtime_binding_unavailable")
-        candidate = self._pinned_adapter(identity["cli_version"])
-        if candidate._runtime_identity() != identity:
-            raise HarnessAdapterUnavailable("provider_runtime_binding_mismatch")
-        return candidate
+        return False
 
     def _sandbox_mode(self, invocation: HarnessInvocation) -> str:
         return (
@@ -1157,7 +1116,9 @@ class CodexHarnessAdapter(_NativeCliHarnessAdapter):
             "--config",
             'approval_policy="never"',
             "--config",
-            codex_root_reasoning_preset_config(invocation.model_ref),
+            codex_root_reasoning_preset_config(
+                invocation.model_ref, workspace=self._workspace
+            ),
             "--config",
             CODEX_REASONING_SUMMARY_CONFIG,
             *codex_service_tier_arguments(self._workspace),
@@ -1324,7 +1285,6 @@ class HarnessSupervisorTransport:
         self._process_runner = process_runner or _CancellableProcessRunner()
         self._event_sink = event_sink
         self._raw_output_store = raw_output_store
-        self._cli_version = CODEX_LOCKED_VERSION
 
     def __call__(
         self,
@@ -1340,7 +1300,7 @@ class HarnessSupervisorTransport:
         ):
             return self._process_runner(argv, prompt, timeout, environment)
         family = environment.get(_HARNESS_FAMILY_ENV)
-        if family not in {"codex"}:
+        if family not in {"codex", "claude"}:
             raise OSError("harness family unavailable")
         operation_ref = environment.get(_PROVIDER_OPERATION_ENV)
         if not operation_ref or len(operation_ref) > 128:
@@ -1433,7 +1393,7 @@ class HarnessSupervisorTransport:
             try:
                 _ensure_private(provider_argv_path, json.dumps(live_native_argv(argv, directory,
                         enabled=family == "codex" and isinstance(self._process_runner, _CancellableProcessRunner),
-                        cli_version=self._cli_version, seal_direct_launch=True),
+                        seal_direct_launch=True),
                         ensure_ascii=False, separators=(",", ":")))
             except (OSError, ValueError, ProviderSupervisorError) as error:
                 raise OSError("native_provider_spool_invalid") from error
@@ -1638,7 +1598,8 @@ class HarnessSupervisorTransport:
                 raise ValueError("invalid native launch path")
             if native_path.exists():
                 launch = read_transport_envelope(native_path, self._transport_key)
-                if launch["argv"] != argv or sealed_native_cli_version(launch) != self._cli_version:
+                sealed_native_cli_version(launch)
+                if launch["argv"] != argv:
                     raise ValueError("invalid native launch identity")
             if stored == argv:
                 return
@@ -1670,7 +1631,7 @@ class HarnessSupervisorTransport:
     ) -> str | None:
         family = environment.get(_HARNESS_FAMILY_ENV)
         operation_ref = environment.get(_PROVIDER_OPERATION_ENV)
-        if family not in {"codex"} or not operation_ref or len(operation_ref) > 128:
+        if family not in {"codex", "claude"} or not operation_ref or len(operation_ref) > 128:
             raise OSError("provider operation identity unavailable")
         matches: list[str] = []
         operation_root = self._workspace / "provider-operations"
@@ -1801,11 +1762,10 @@ class HarnessSupervisorTransport:
                 raise OSError("invalid provider spool")
             if native_path.exists():
                 launch = read_transport_envelope(native_path, self._transport_key)
-                version = sealed_native_cli_version(launch)
+                version = sealed_native_cli_version(launch) or "unknown"
                 argv = launch["argv"]
             else:
-                # Direct historical execs have a transport-bound argv but predate version selection.
-                version = DEFAULT_CODEX_CLI_VERSION
+                version = "unknown"
                 argv = json.loads((directory / "provider-argv.json").read_text(encoding="utf-8"))
             if not isinstance(argv, list) or len(argv) < 2 or argv[1] != "exec" or not all(isinstance(a, str) for a in argv):
                 raise OSError("invalid provider argv")
@@ -3080,8 +3040,8 @@ def _evidence_from_events(
     profile: dict[str, object] = {
         "schema_ref": "meta-research/harness-capability-profile/v1",
         "harness_family": family,
-        "locked_version": provider_version,
         "provider_version": provider_version,
+        "observed_version": provider_version,
         "native_session_ref": native_session_ref,
         "capabilities": capabilities,
         "subagent_evidence": (
@@ -3196,7 +3156,7 @@ def _verified_subagent_evidence(
     family: HarnessFamily,
     events: tuple[dict[str, object], ...],
     *,
-    provider_version: str = CODEX_LOCKED_VERSION,
+    provider_version: str | None = None,
     evidence_refs_by_sequence: dict[int, str],
     root_session_ref: str,
     codex_child_ledger_reader: CodexChildLedgerReader | None = None,
@@ -3215,7 +3175,7 @@ def _verified_subagent_evidence(
 def _verified_codex_subagent_evidence(
     events: tuple[dict[str, object], ...],
     *,
-    provider_version: str = CODEX_LOCKED_VERSION,
+    provider_version: str | None = None,
     evidence_refs_by_sequence: dict[int, str],
     root_session_ref: str,
     codex_child_ledger_reader: CodexChildLedgerReader | None = None,
@@ -3647,7 +3607,7 @@ def _verified_codex_root_preflight_evidence(
 
 def _verified_codex_child_code_review_evidence(
     *,
-    provider_version: str = CODEX_LOCKED_VERSION,
+    provider_version: str | None = None,
     spawn: dict[str, object],
     child_ref: str,
     terminal_child_state: dict[str, object] | None,
@@ -3749,7 +3709,7 @@ def _verified_codex_child_code_review_evidence(
 
 def _verified_codex_child_result_review_evidence(
     *,
-    provider_version: str = CODEX_LOCKED_VERSION,
+    provider_version: str | None = None,
     spawn: dict[str, object],
     child_ref: str,
     terminal_child_state: dict[str, object] | None,
@@ -3901,7 +3861,7 @@ def _child_prompt_occurrences(
 def _verified_child_ledger_metadata(
     records: tuple[dict[str, object], ...],
     *,
-    provider_version: str = CODEX_LOCKED_VERSION,
+    provider_version: str | None = None,
     child_ref: str,
     root_session_ref: str,
     expected_working_directory: str,
@@ -3923,6 +3883,7 @@ def _verified_child_ledger_metadata(
         expected_working_directory=expected_working_directory,
         allowed_sandbox_modes=allowed_sandbox_modes,
     )
+    observed_cli_version = value.get("cli_version")
     if (
         value.get("id") != child_ref
         or value.get("session_id") != root_session_ref
@@ -3932,7 +3893,8 @@ def _verified_child_ledger_metadata(
         or value.get("cwd") != expected_working_directory
         or value.get("thread_source") != "subagent"
         or value.get("originator") != "codex_exec"
-        or value.get("cli_version") != provider_version
+        or not isinstance(observed_cli_version, str)
+        or not observed_cli_version.strip()
         or sandbox_mode is None
     ):
         return None
@@ -3942,7 +3904,7 @@ def _verified_child_ledger_metadata(
         "thread_source": "subagent",
         "cwd": expected_working_directory,
         "originator": "codex_exec",
-        "cli_version": provider_version,
+        "cli_version": observed_cli_version,
         "sandbox_mode": sandbox_mode,
     }
 

@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from meta_research.codex_runtime import CODEX_LOCKED_VERSION, CODEX_MODEL_REF
+from meta_research.codex_runtime import CODEX_MODEL_REF, codex_root_reasoning_preset
+CODEX_LOCKED_VERSION = "0.180.0"
 from meta_research.harness_adapters import (
     HARNESS_CAPABILITIES,
     CodexHarnessAdapter,
@@ -297,19 +298,20 @@ def test_role_identity_does_not_change_the_canonical_floor_hash() -> None:
 
 @pytest.mark.parametrize("root_kind", ROOT_AGENT_KINDS)
 @pytest.mark.parametrize("entry_path", ROOT_CAPABILITY_ENTRY_PATHS)
-def test_root_launch_uses_one_native_ultra_preset_and_effective_max(
+def test_root_launch_uses_adaptive_reasoning_preset_and_bindings(
     tmp_path: Path, root_kind: RootAgentKind, entry_path: RootCapabilityEntryPath,
 ) -> None:
     _, argv = _invoke_root_without_tool_activity(
         tmp_path, root_kind=root_kind, entry_path=entry_path,
     )
+    expected_effort = codex_root_reasoning_preset(CODEX_MODEL_REF)
     assert argv[argv.index("--model") + 1] == CODEX_MODEL_REF
     assert [x for x in argv if x.startswith("model_reasoning_effort=")] == [
-        'model_reasoning_effort="ultra"'
+        f'model_reasoning_effort="{expected_effort}"'
     ]
     bindings = root_capability_profile(root_kind).runtime_bindings()
-    assert "codex-config:model_reasoning_effort=ultra" in bindings
-    assert "codex-effective:reasoning.effort=max" in bindings
+    assert f"codex-config:model_reasoning_effort={expected_effort}" in bindings
+    assert f"codex-effective:reasoning.effort={expected_effort}" in bindings
     assert "codex-collaboration-mode:ultra" in bindings
 
 def test_output_language_changes_next_root_launch_without_changing_binding(tmp_path):
@@ -329,9 +331,8 @@ def test_output_language_changes_next_root_launch_without_changing_binding(tmp_p
 
 
 @pytest.mark.parametrize("stage", ["idea", "plan", "bundle", "reasoning"])
-@pytest.mark.parametrize("effective", ["max", "high", "ultra"])
-def test_formal_root_binding_accepts_exact_effective_reasoning_identity(stage, effective):
-    from meta_research.codex_runtime import CODEX_REASONING_EFFORT_BINDING
+@pytest.mark.parametrize("effective", ["max", "high", "ultra", "xhigh"])
+def test_formal_root_binding_accepts_adaptive_effective_reasoning_identities(stage, effective):
     from meta_research.owners.agent_runtime import (
         IdeaRuntimeBinding, PlanRuntimeBinding, BundleRuntimeBinding,
         ReasoningRuntimeBinding, _validated_runtime_binding,
@@ -349,12 +350,26 @@ def test_formal_root_binding_accepts_exact_effective_reasoning_identity(stage, e
         resource_bindings=(
             "harness-artifact:operation-binding-contract:" + stage + "@sha256:" + "5" * 64,
             "harness-artifact:operation-binding-set:" + stage + "@sha256:" + "6" * 64,
-            CODEX_REASONING_EFFORT_BINDING if effective == "max" else "codex-effective:reasoning.effort=" + effective,
+            "codex-effective:reasoning.effort=" + effective,
         ),
     )
-    if effective == "max":
-        assert _validated_runtime_binding(binding, stage=stage)[0] == binding
-    else:
-        from meta_research.owners.common import OwnerConflict
-        with pytest.raises(OwnerConflict, match="idea_runtime_binding_unauthorized"):
-            _validated_runtime_binding(binding, stage=stage)
+    assert _validated_runtime_binding(binding, stage=stage)[0] == binding
+
+    # Negative check: unauthorized resource prefix is still rejected
+    bad_binding = kind(
+        packaged_skill_bundle_hash="1" * 64, instruction_set_hash="2" * 64,
+        model_ref=CODEX_MODEL_REF, harness_adapter_ref=f"codex-cli/{CODEX_LOCKED_VERSION}",
+        mcp_bindings=(
+            "harness-operation-binding:semantic-mcp-catalog@sha256:" + "3" * 64,
+            "harness-operation-binding:semantic-mcp-operation-bindings@sha256:" + "4" * 64,
+        ),
+        capability_bindings=("harness-operation-binding-v1", "semantic-mcp-resident"),
+        resource_bindings=(
+            "harness-artifact:operation-binding-contract:" + stage + "@sha256:" + "5" * 64,
+            "harness-artifact:operation-binding-set:" + stage + "@sha256:" + "6" * 64,
+            "evil-untrusted-prefix:foo=bar",
+        ),
+    )
+    from meta_research.owners.common import OwnerConflict
+    with pytest.raises(OwnerConflict, match="idea_runtime_binding_unauthorized"):
+        _validated_runtime_binding(bad_binding, stage=stage)

@@ -15,7 +15,6 @@ import threading
 import time
 
 from meta_research.owners.common import OwnerConflict, canonical_hash
-from meta_research.codex_runtime import CODEX_LOCKED_VERSION, DEFAULT_CODEX_CLI_VERSION, SUPPORTED_CODEX_CLI_VERSIONS
 from meta_research.human_guidance import human_input_identities, live_guidance_prompt
 import logging
 from meta_research.provider_supervisor import (
@@ -54,22 +53,28 @@ def bind_live_guidance(authority, scope, binding):
 
 
 def sealed_native_cli_version(document):
-    """Legacy signed launch envelopes predate deployment selection and used the original lock."""
-    if set(document) == {"argv"}:
-        return DEFAULT_CODEX_CLI_VERSION
-    if set(document) == {"argv", "cli_version"} and document["cli_version"] in SUPPORTED_CODEX_CLI_VERSIONS:
-        return document["cli_version"]
-    raise ValueError("native_provider_identity_invalid")
+    """Read optional recorded CLI version from a signed launch envelope (version-unlocked)."""
+    if not isinstance(document, dict) or "argv" not in document:
+        raise ValueError("native_provider_identity_invalid")
+    extra_keys = set(document) - {"argv", "cli_version"}
+    if extra_keys:
+        raise ValueError("native_provider_identity_invalid")
+    version = document.get("cli_version")
+    if version is None:
+        return None
+    if not isinstance(version, str) or not version.strip() or len(version) > 64:
+        raise ValueError("native_provider_identity_invalid")
+    return version
 
 
 def live_native_argv(argv, directory, *, enabled=True, force_transport=False, passthrough_exec=False,
-                     cli_version=CODEX_LOCKED_VERSION, seal_direct_launch=False):
+                     cli_version=None, seal_direct_launch=False):
     state = _operation.get()
     has_guidance = state is not None and state["binding"] is not None
     wrap = has_guidance or force_transport
-    if not enabled or (not wrap and (not seal_direct_launch or cli_version == DEFAULT_CODEX_CLI_VERSION)):
+    if not enabled or (not wrap and not seal_direct_launch):
         return argv
-    if cli_version not in SUPPORTED_CODEX_CLI_VERSIONS:
+    if cli_version is not None and (not isinstance(cli_version, str) or not cli_version.strip() or len(cli_version) > 64):
         raise ValueError("native_provider_identity_invalid")
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -77,11 +82,11 @@ def live_native_argv(argv, directory, *, enabled=True, force_transport=False, pa
     original = directory / "native-provider-argv.json"
     if original.exists():
         existing = read_transport_envelope(original, key)
-        if sealed_native_cli_version(existing) != cli_version or existing["argv"] != argv:
+        if existing.get("argv") != argv:
             raise OSError("native_provider_identity_conflict")
     else:
         document = {"argv": argv}
-        if cli_version != DEFAULT_CODEX_CLI_VERSION:
+        if cli_version is not None:
             document["cli_version"] = cli_version
         write_transport_envelope(original, document, key)
     if not wrap:

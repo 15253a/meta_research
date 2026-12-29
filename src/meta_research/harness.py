@@ -16,15 +16,15 @@ import re
 import secrets
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Literal, Protocol
+from typing import Callable, Literal, Protocol, cast
 from urllib.parse import urlsplit
 
 from meta_research.bundle_protocol import TargetWorkHandle
 from meta_research.codex_runtime import (
     CODEX_MODEL_REF,
     CODEX_REASONING_EFFORT,
-    SUPPORTED_CODEX_MODEL_REFS,
 )
+from meta_research.execution_engine import is_valid_model_id
 from meta_research.harness_control import HarnessCancellationError
 from meta_research.harness_adapters import (
     HARNESS_CAPABILITIES,
@@ -528,16 +528,15 @@ class HarnessRuntime:
         self._gateway = gateway
         self._adapters = {adapter.family: adapter for adapter in adapters}
         adapter_families = set(self._adapters)
-        if (
-            "codex" not in adapter_families
-            or not adapter_families <= {"codex"}
-        ):
+        if not adapter_families or not adapter_families <= {"codex", "claude"}:
             raise HarnessAdmissionError("harness_adapter_catalog_invalid")
-        bind_retry_runtime = getattr(owner, "bind_target_recovery_runtime_identity", None)
-        runtime_identity = getattr(self._adapters["codex"], "recovery_runtime_identity", None)
-        if (bind_retry_runtime is not None and runtime_identity is not None
-                and getattr(self._adapters["codex"], "supports_managed_recovery_runtimes", False)):
-            bind_retry_runtime(runtime_identity)
+        self._registered_families: tuple[HarnessFamily, ...] = tuple(self._adapters)
+        if "codex" in self._adapters:
+            bind_retry_runtime = getattr(owner, "bind_target_recovery_runtime_identity", None)
+            runtime_identity = getattr(self._adapters["codex"], "recovery_runtime_identity", None)
+            if (bind_retry_runtime is not None and runtime_identity is not None
+                    and getattr(self._adapters["codex"], "supports_managed_recovery_runtimes", False)):
+                bind_retry_runtime(runtime_identity)
         try:
             self._full_conformance_operation_bindings = (
                 self._gateway.required_bindings(
@@ -557,11 +556,7 @@ class HarnessRuntime:
         self._full_conformance_contract_hash = canonical_hash(
             {
                 "contract_ref": FULL_CONFORMANCE_V2,
-                "harness_families": list(FULL_CONFORMANCE_FAMILIES),
-                "locked_versions": {
-                    family: self._adapters[family].locked_version
-                    for family in FULL_CONFORMANCE_FAMILIES
-                },
+                "harness_families": list(self._registered_families),
                 "required_capabilities": list(HARNESS_CAPABILITIES),
                 "required_operation_bindings": list(
                     self._full_conformance_operation_bindings
@@ -624,7 +619,7 @@ class HarnessRuntime:
             and isinstance(capability.get("reason"), dict)
             else None
         )
-        for family in FULL_CONFORMANCE_FAMILIES:
+        for family in self._registered_families:
             adapter = self._adapters[family]
             prepare = getattr(adapter, "prepare_installation_diagnostic", None)
             probe = getattr(adapter, "run_installation_diagnostic", None)
@@ -987,12 +982,12 @@ class HarnessRuntime:
     ) -> FullConformanceRunSet:
         """Admit one fixed full-contract Run for each production Adapter."""
 
-        if request.codex_model_ref not in SUPPORTED_CODEX_MODEL_REFS:
+        if not is_valid_model_id(request.codex_model_ref):
             raise HarnessAdmissionError("codex_model_not_allowed")
         token = secrets.token_hex(8)
         conformance_ref = f"hfc_{token}"
         probe_requests: list[HarnessProbeRequest] = []
-        for family in FULL_CONFORMANCE_FAMILIES:
+        for family in self._registered_families:
             model_ref, auth_profile_ref = request.provider_configuration(family)
             request_ref = self._full_conformance_request_ref(token, family)
             probe_request = ConformanceHarnessRequest(
@@ -1031,7 +1026,7 @@ class HarnessRuntime:
         current_ref, runs, operations = self._current_full_conformance()
         if current_ref is None:
             return False
-        for family in FULL_CONFORMANCE_FAMILIES:
+        for family in self._registered_families:
             run = runs.get(family)
             if run is None or run.status == "failed":
                 continue
@@ -1230,16 +1225,16 @@ class HarnessRuntime:
         target_scope_binding: dict[str, object],
         model_ref: str = CODEX_MODEL_REF,
     ) -> HarnessAdmission:
-        """Admit production Target work from the selected live Codex binding."""
+        """Admit production Target work from the active registered Harness binding."""
 
-        if harness_family != "codex":
+        if harness_family not in self._adapters:
             raise HarnessAdmissionError("research_harness_family_not_selected")
         return self.admit_target_run(
             target_ref=target_ref,
             target_run_ref=target_run_ref,
             harness_family=harness_family,
             model_ref=model_ref,
-            auth_profile_ref="harness-profile:codex-default",
+            auth_profile_ref=f"harness-profile:{harness_family}-default",
             target_scope_binding=target_scope_binding,
         )
 
@@ -1529,9 +1524,6 @@ class HarnessRuntime:
             {
                 "contract_ref": current.contract_ref,
                 "harness_family": current.required_families[0]
-                if current.required_families
-                else None,
-                "locked_version": self._adapters[current.required_families[0]].locked_version
                 if current.required_families
                 else None,
                 "required_capabilities": list(stored_capabilities),
@@ -2886,7 +2878,6 @@ class HarnessRuntime:
             if not terminal_ceiling and reconciling and code in {
                 "provider_unavailable",
                 "provider_version_unavailable",
-                "provider_version_drift",
                 "provider_timeout",
                 "provider_io_unavailable",
                 "provider_outcome_unknown",
@@ -2922,6 +2913,19 @@ class HarnessRuntime:
                         raise HarnessAdmissionError(deferred_error.code) from deferred_error
                     raise
             else:
+                if (
+                    code == "native_session_unavailable"
+                    and admission.run.native_session_ref is not None
+                ):
+                    reset = getattr(
+                        self._owner, "reset_native_session_on_resume_rejection", None
+                    )
+                    if callable(reset):
+                        reset(
+                            run_ref=admission.run.run_ref,
+                            expected_native_session_ref=admission.run.native_session_ref,
+                        )
+                    self._admissions_by_request.pop(request.request_ref, None)
                 retry = self._record_operation_failure(operation_ref, code,
                     durable_outcome=("unknown" if reconciling and error.durable_outcome == "not_started" else error.durable_outcome),
                     transport_receipt=error.transport_receipt)
@@ -3204,7 +3208,7 @@ class HarnessRuntime:
             latest_operations_by_run.setdefault(row.run_ref, row)
         conformance_ref, conformance_runs = self._full_conformance_group(rows)
         adapters = []
-        for family in FULL_CONFORMANCE_FAMILIES:
+        for family in self._registered_families:
             installation = self._adapters[family].installation_profile()
             conformance_run = conformance_runs.get(family)
             diagnostic_run = conformance_run or latest_runs.get(family)
@@ -3282,7 +3286,7 @@ class HarnessRuntime:
                 "contract_ref": FULL_CONFORMANCE_V2,
                 "contract_hash": self._full_conformance_contract_hash,
                 "conformance_ref": conformance_ref,
-                "required_families": list(FULL_CONFORMANCE_FAMILIES),
+                "required_families": list(self._registered_families),
                 "required_capabilities": list(HARNESS_CAPABILITIES),
                 "required_operation_ids": list(
                     FULL_CONFORMANCE_OPERATION_IDS
@@ -3333,7 +3337,6 @@ class HarnessRuntime:
         material = {
             "contract_ref": OPERATION_BINDING_V1,
             "harness_family": harness_family,
-            "locked_version": self._adapters[harness_family].locked_version,
             "required_capabilities": list(required_capabilities),
             "required_operation_bindings": list(operation_bindings),
             "semantic_mcp_catalog_hash": catalog_hash,
@@ -3377,13 +3380,13 @@ class HarnessRuntime:
             != self._full_conformance_contract_hash
             or not isinstance(conformance.get("conformance_ref"), str)
             or conformance.get("required_families")
-            != list(FULL_CONFORMANCE_FAMILIES)
+            != list(self._registered_families)
             or conformance.get("required_capabilities")
             != list(HARNESS_CAPABILITIES)
             or conformance.get("required_operation_ids")
             != list(FULL_CONFORMANCE_OPERATION_IDS)
             or not isinstance(adapters, list)
-            or len(adapters) != len(FULL_CONFORMANCE_FAMILIES)
+            or len(adapters) != len(self._registered_families)
             or not isinstance(gateway, dict)
             or gateway.get("status") != "ready"
             or gateway.get("catalog_hash")
@@ -3395,16 +3398,14 @@ class HarnessRuntime:
 
         profile_receipts: list[str] = []
         for family, adapter_status in zip(
-            FULL_CONFORMANCE_FAMILIES, adapters, strict=True
+            self._registered_families, adapters, strict=True
         ):
             if (
                 not isinstance(adapter_status, dict)
                 or adapter_status.get("harness_family") != family
                 or adapter_status.get("status") != "ready"
-                or adapter_status.get("locked_version")
-                != self._adapters[family].locked_version
-                or adapter_status.get("provider_version")
-                != self._adapters[family].locked_version
+                or not isinstance(adapter_status.get("provider_version"), str)
+                or not adapter_status["provider_version"].strip()
             ):
                 raise HarnessAdmissionError(
                     "bundle_harness_full_conformance_unavailable"
@@ -3432,7 +3433,7 @@ class HarnessRuntime:
             semantic_mcp_operation_bindings_hash=canonical_hash(
                 list(self._full_conformance_operation_bindings)
             ),
-            required_families=tuple(FULL_CONFORMANCE_FAMILIES),
+            required_families=tuple(self._registered_families),
             required_capabilities=tuple(HARNESS_CAPABILITIES),
             required_operation_ids=tuple(FULL_CONFORMANCE_OPERATION_IDS),
             profile_receipts=tuple(profile_receipts),
@@ -3484,11 +3485,11 @@ class HarnessRuntime:
         if (
             contract_hash != self._full_conformance_contract_hash
             or _CONFORMANCE_TOKEN.fullmatch(token) is None
-            or family_value not in FULL_CONFORMANCE_FAMILIES
+            or family_value not in self._registered_families
             or row.idempotency_key != row.request_ref
         ):
             return None
-        family: HarnessFamily = "codex"
+        family: HarnessFamily = cast(HarnessFamily, family_value)
         request = self._request_from_value(
             row.request, row.idempotency_key, row
         )
@@ -3521,10 +3522,8 @@ class HarnessRuntime:
             or profile.get("fence_ref") != run.fence_ref
             or profile.get("native_session_ref") != run.native_session_ref
             or profile.get("harness_family") != run.harness_family
-            or profile.get("locked_version")
-            != self._adapters[run.harness_family].locked_version
-            or profile.get("provider_version")
-            != self._adapters[run.harness_family].locked_version
+            or not isinstance(profile.get("provider_version"), str)
+            or not str(profile.get("provider_version")).strip()
             or run.mcp_binding is None
             or run.mcp_binding.get("catalog_hash")
             != self._full_conformance_catalog_hash
@@ -4299,8 +4298,6 @@ def _merge_capability_profiles(
     for identity_field in (
         "schema_ref",
         "harness_family",
-        "locked_version",
-        "provider_version",
         "native_session_ref",
         "run_ref",
         "attempt_ref",

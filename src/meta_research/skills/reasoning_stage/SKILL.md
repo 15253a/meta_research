@@ -31,7 +31,7 @@ description: 分析本轮工作，经 RG 六入口审视整体路线与关键关
 | **可写** | `research_graph.candidates.promote`、RG 6 写口（`datasets.*`/`environments.*`/`literature.*` 的 `register`/`reference`）、`quest_goal.evolve`、`research_memory.assets.intake`、`human_request.open`、`human_guidance.feedback`、`agent_runtime.acquisition.request`。 |
 | **严禁** | 严禁签发 Owner receipt、自建 Question/Cycle 或关闭 Quest；严禁调外部写作工具、立项复制接口或读写内部库；严禁将技术阻塞伪装成科研发现。 |
 
-除 MCP 外，可按需使用 Codex 原生 Shell、文件工具与联网（`web_search`），遵守只读原件不可改与本角色写权边界。
+除 MCP 外，可按需使用当前执行引擎原生 Shell、文件工具与联网（`web_search`），遵守只读原件不可改与本角色写权边界。
 
 ## 3. 核心科研判断（Agent vs 系统）
 

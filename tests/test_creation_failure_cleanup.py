@@ -18,12 +18,11 @@ from test_root_workspace import _make
 
 
 def _make_fake_codex(path: Path) -> Path:
-    from meta_research.codex_runtime import CODEX_LOCKED_VERSION
     script = (
         f"#!{sys.executable}\n"
         "import json, pathlib, sys\n"
         "if '--version' in sys.argv:\n"
-        f"    print('codex-cli {CODEX_LOCKED_VERSION}'); raise SystemExit(0)\n"
+        "    print('codex-cli 0.180.0'); raise SystemExit(0)\n"
         "if sys.argv[-2:] == ['features', 'list']:\n"
         "    print('hooks stable true\\nmulti_agent stable true\\nplugins stable true\\nremote_plugin stable true\\nshell_tool stable true\\nskill_search stable true\\nunified_exec stable true'); raise SystemExit(0)\n"
         "_ = sys.stdin.read()\n"

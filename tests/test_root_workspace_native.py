@@ -7,7 +7,7 @@ import pytest
 
 from meta_research.companion import CodexCompanionAdapter
 from meta_research.composition import build_production_runtime
-from meta_research.codex_runtime import CODEX_LOCKED_VERSION
+_TEST_CODEX_VERSION = "0.180.0"
 from meta_research.harness_adapters import CodexHarnessAdapter, HarnessAdapterUnavailable, HarnessSupervisorTransport
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.common import canonical_hash
@@ -31,7 +31,7 @@ def _native_executable(path, *, workspace_thread=False):
         "from pathlib import Path\n"
         f"thread_id = Path.cwd().name if {workspace_thread!r} else 'local-native-root'\n"
         "if '--version' in sys.argv:\n"
-        f"    print('codex-cli {CODEX_LOCKED_VERSION}')\n"
+        f"    print('codex-cli {_TEST_CODEX_VERSION}')\n"
         "    raise SystemExit(0)\n"
         "if sys.argv[-2:] == ['features', 'list']:\n"
         "    print('hooks stable true\\nmulti_agent stable true\\nplugins stable true\\nremote_plugin stable true\\nshell_tool stable true\\nskill_search stable true\\nunified_exec stable true')\n"

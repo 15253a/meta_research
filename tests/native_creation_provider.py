@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import sys
 
-from meta_research.codex_runtime import CODEX_LOCKED_VERSION
+_TEST_CODEX_VERSION = "0.180.0"
 from meta_research.companion import CodexCompanionAdapter
 
 
@@ -72,7 +72,7 @@ else:
 Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
 print(json.dumps({'type': 'thread.started', 'thread_id': 'local-native-root'}))
 print(json.dumps({'type': 'turn.completed'}))
-""".replace('VERSION', CODEX_LOCKED_VERSION).replace('QUESTION', repr(QUESTION))
+""".replace('VERSION', _TEST_CODEX_VERSION).replace('QUESTION', repr(QUESTION))
     if program_transform is not None:
         code = program_transform(code)
     source = path.with_suffix('.c')

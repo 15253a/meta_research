@@ -491,6 +491,10 @@ class AgentRuntimeHarnessInterface(Protocol):
 
     def begin_reconciliation(self, operation_ref: str) -> int: ...
 
+    def reset_native_session_on_resume_rejection(
+        self, *, run_ref: str, expected_native_session_ref: str
+    ) -> bool: ...
+
     def record_operation_failure(
         self,
         operation_ref: str,
@@ -3264,7 +3268,7 @@ class SQLiteAgentRuntimeHarness:
         if row is None or latest is None:
             raise AgentRuntimeHarnessError("target_stopped_session_scope_invalid")
         run = _run_from_row(row)
-        if (run.harness_family != "codex" or run.status != "running" or latest.status != "running"
+        if (run.harness_family not in {"codex", "claude"} or run.status != "running" or latest.status != "running"
             or latest.operation_ref != operation_ref or operation_ref != provider_operation_ref(run_ref, "harness_turn", int(latest.generation))
             or run.native_session_ref not in {None, native_session_ref}
             or row.launch_target_run_ref != run_ref or row.launch_status not in {"admitted", "active"}):
@@ -3294,6 +3298,26 @@ class SQLiteAgentRuntimeHarness:
             count += 1
         if count == 0:
             raise AgentRuntimeHarnessError("target_stopped_session_scope_invalid")
+
+    def reset_native_session_on_resume_rejection(
+        self, *, run_ref: str, expected_native_session_ref: str
+    ) -> bool:
+        """Clear a stale native_session_ref after cross-version/engine resume rejection."""
+        now = time.time()
+        with self._database.fenced_write() as connection:
+            updated = connection.execute(
+                text(
+                    "UPDATE ar_harness_runs "
+                    "SET native_session_ref = NULL, updated_at = :now "
+                    "WHERE run_ref = :run_ref AND native_session_ref = :expected"
+                ),
+                {
+                    "now": now,
+                    "run_ref": run_ref,
+                    "expected": expected_native_session_ref,
+                },
+            ).rowcount
+        return updated == 1
 
     def record_operation_failure(
         self,

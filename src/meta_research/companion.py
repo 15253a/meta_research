@@ -1135,7 +1135,12 @@ class CodexCompanionAdapter(
             )
         return instruction + "\ndrafting_response_schema=" + _canonical_json(reply_schema)
 
-    def reply(self, request: IntentTurnRequest) -> IntentTurnResult:
+    def reply(
+        self,
+        request: IntentTurnRequest,
+        *,
+        _operation_name: str = "companion-turn",
+    ) -> IntentTurnResult:
         companion = (
             request.creation_context_kind != "manual_question_creation"
             and request.draft.get("interaction_kind") == "conversation"
@@ -1340,11 +1345,11 @@ class CodexCompanionAdapter(
                 invocation_path=(
                     self._workspace / "provider-operations"
                     / canonical_hash({"job_ref": request.job_ref})
-                    / "companion-turn" / "invocation.json"
+                    / _operation_name / "invocation.json"
                 ),
                 job_ref=request.job_ref,
                 hash_prompt=canonical_hash,
-                operation_name="companion-turn",
+                operation_name=_operation_name,
             )
         try:
             identity, work = None, None
@@ -1408,7 +1413,7 @@ class CodexCompanionAdapter(
                     reply_validator = _validate_reply_with_revision
                 raw, native_session_ref, _stdout, identity, work = self._protected_creation_invoke(
                     request,
-                    operation_name="companion-turn",
+                    operation_name=_operation_name,
                     prompt=prompt,
                     schema=reply_schema,
                     native_session_ref=request.native_session_ref,
@@ -1420,7 +1425,7 @@ class CodexCompanionAdapter(
             else:
                 raw, native_session_ref, _stdout = (
                     self._invoke_optional_root_task_operation(
-                        operation_name="companion-turn",
+                        operation_name=_operation_name,
                         prompt=prompt,
                         schema=reply_schema,
                         native_session_ref=request.native_session_ref,
@@ -1433,6 +1438,19 @@ class CodexCompanionAdapter(
                     )
                 )
         except IdeaSkillUnavailable as error:
+            if (
+                error.code == "codex_native_session_unavailable"
+                and request.native_session_ref is not None
+                and _operation_name == "companion-turn"
+            ):
+                return self.reply(
+                    replace(
+                        request,
+                        native_session_ref=None,
+                        is_initial_generation_turn=True,
+                    ),
+                    _operation_name="companion-turn-replacement",
+                )
             raise DraftingUnavailable(
                 error.code, native_session_ref=error.native_session_ref
             ) from error

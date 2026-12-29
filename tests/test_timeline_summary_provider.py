@@ -12,7 +12,7 @@ import pytest
 from meta_research.codex_runtime import CODEX_MODEL_REF
 from meta_research.owners.common import OwnerConflict
 from meta_research.paths import DataRoot
-from meta_research.quest_drafting import CODEX_DRAFTING_LOCKED_VERSION, DraftingUnavailable
+from meta_research.quest_drafting import DraftingUnavailable
 from meta_research.recorder_sources import RecorderChannels, READ_SOURCE
 from meta_research.semantic_mcp import SemanticMcpGateway
 from meta_research.timeline_summary_provider import CodexTimelineSummaryAdapter
@@ -118,7 +118,7 @@ class RecorderRunner:
 
     def run_command(self, argv, timeout):
         return subprocess.CompletedProcess(
-            argv, 0, stdout=f"codex-cli {CODEX_DRAFTING_LOCKED_VERSION}\n", stderr=""
+            argv, 0, stdout="codex-cli 0.180.0\n", stderr=""
         )
 
     def call(self, op, arguments):
@@ -212,14 +212,9 @@ def test_native_recorder_uses_managed_codex_home_config_without_leaking_secrets_
         assert "mcp_servers={}" in configs
         assert 'model_reasoning_effort="medium"' in configs
         assert 'model_reasoning_effort="max"' not in configs
-        catalog_configs = [c for c in configs if c.startswith("model_catalog_json=")]
-        assert len(catalog_configs) == 1
-        catalog_path = Path(json.loads(catalog_configs[0].split("=", 1)[1]))
-        catalog_model = json.loads(catalog_path.read_text(encoding="utf-8"))["models"][0]
-        assert catalog_model["supports_parallel_tool_calls"] is True
-        assert any(tier["id"] == "priority" for tier in catalog_model["service_tiers"])
-        assert "fast" in catalog_model["additional_speed_tiers"]
-        assert "do not request or invoke tools" not in catalog_model["model_messages"]["instructions_template"]
+        assert not [c for c in configs if c.startswith("model_catalog_json=")]
+        assert any(c.startswith("model_instructions_file=") for c in configs)
+        assert any(c.startswith("developer_instructions=") for c in configs)
         assert f'mcp_servers.meta_research.url="{runner.channels.url}"' in configs
         assert all(value not in repr((argv, prompt)) for value in
                    ("test-secret-value", "private-marker", "other-model", "unrelated.test"))

@@ -208,7 +208,7 @@ def test_repeated_unknown_reconciliation_never_admits_next_turn(tmp_path, monkey
         event_sink=owner.append_target_root_events, raw_output_store=raw_store,
     )
     adapter = CodexHarnessAdapter(tmp_path / 'adapter', runner=transport)
-    monkeypatch.setattr(adapter, '_provider_version', lambda: adapter.locked_version)
+    monkeypatch.setattr(adapter, '_provider_version', lambda: '0.180.0')
     monkeypatch.setattr(adapter, '_record_provider_capability', lambda _: None)
     monkeypatch.setattr(adapter, '_provider_feature_inventory', lambda *a, **kw: {})
     from meta_research.feed import DurableFeed

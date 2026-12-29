@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import text
 
 from meta_research.harness import HarnessAdmissionError
-from meta_research.harness_adapters import CODEX_LOCKED_VERSION, CodexHarnessAdapter
+from meta_research.harness_adapters import CodexHarnessAdapter
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.owners.research_memory import AssetIntakeRequest
 from meta_research.provider_supervisor import (
@@ -51,7 +51,7 @@ class _SignedCeilingRunner:
 
     def __call__(self, argv, prompt, timeout, environment):
         if "--version" in argv:
-            return subprocess.CompletedProcess(argv, 0, CODEX_LOCKED_VERSION, "")
+            return subprocess.CompletedProcess(argv, 0, "0.180.0", "")
         if argv[-2:] == ["features", "list"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
         assert self.runtime is not None

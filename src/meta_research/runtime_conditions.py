@@ -9,7 +9,13 @@ import time
 
 from sqlalchemy import text as sql_text
 
-from meta_research.codex_runtime import DEFAULT_STAGE_MODELS, RESEARCH_STAGES, SUPPORTED_CODEX_MODEL_REFS
+from meta_research.codex_runtime import configured_default_stage_models
+from meta_research.execution_engine import (
+    ExecutionEngineRuntime,
+    RESEARCH_STAGES,
+    execution_engine_for_root,
+    is_valid_model_id,
+)
 from meta_research.owners.common import OwnerConflict, canonical_hash
 from meta_research.research_style import validate_research_style, render_research_style
 from meta_research.quest_research_time import read_quest_research_time_in_transaction
@@ -197,11 +203,18 @@ def _literature_configuration(value):
     return {**value, "library_entry_url": _validated_library_entry_url(value["library_entry_url"])}
 
 
-def _stage_models(value):
+def _stage_models(
+    value,
+    *,
+    defaults: dict[str, str] | None = None,
+):
     if value is None:
-        return dict(DEFAULT_STAGE_MODELS)
-    if (not isinstance(value, dict) or set(value) != set(RESEARCH_STAGES)
-            or any(model not in SUPPORTED_CODEX_MODEL_REFS for model in value.values())):
+        return dict(defaults if defaults is not None else configured_default_stage_models())
+    if (
+        not isinstance(value, dict)
+        or set(value) != set(RESEARCH_STAGES)
+        or any(not is_valid_model_id(model) for model in value.values())
+    ):
         raise OwnerConflict("stage_models_invalid")
     return {stage: value[stage] for stage in RESEARCH_STAGES}
 
@@ -213,11 +226,17 @@ def selected_stage_model(workspace: Path, stage: str, *, quest_ref=None, run_ref
     root = _data_root(workspace)
     if root is None or not any((quest_ref, run_ref, target_ref)):
         return default
+    default_models = execution_engine_for_root(root).resolve_default_stage_models(
+        workspace=root
+    )
     with _conditions_database(root) as database, database.read_snapshot() as connection:
         initial = _initial_conditions(connection, quest_ref=quest_ref, run_ref=run_ref, target_ref=target_ref)
         if initial is None:
             return default
-        return _stage_models(_read(connection, *initial).get("stage_models"))[stage]
+        return _stage_models(
+            _read(connection, *initial, default_stage_models=default_models).get("stage_models"),
+            defaults=default_models,
+        )[stage]
 
 
 def _value(quest_ref: str, text: str, research_style: str = 'balanced', literature_configuration=None, stage_models=None) -> dict[str, object]:
@@ -253,7 +272,8 @@ def _stored_value(scope: str, encoded: str, revision: str) -> dict[str, str]:
 
 
 def _read(connection, scope: str, default_text: str, default_style: str,
-          default_literature, draft_revision: int, draft_hash: str):
+          default_literature, draft_revision: int, draft_hash: str, *,
+          default_stage_models: dict[str, str] | None = None):
     row = connection.execute(sql_text(
         "SELECT v.value_json,v.revision FROM hc_runtime_condition_heads h "
         "JOIN hc_runtime_condition_versions v ON v.scope_ref=h.scope_ref "
@@ -263,7 +283,13 @@ def _read(connection, scope: str, default_text: str, default_style: str,
         return _stored_value(scope, row.value_json, row.revision)
     if not scope.startswith(_INIT_PREFIX):
         raise OwnerConflict("runtime_conditions_unseeded")
-    value = _value(scope, default_text, default_style, default_literature, _stage_models(None))
+    value = _value(
+        scope,
+        default_text,
+        default_style,
+        default_literature,
+        _stage_models(None, defaults=default_stage_models),
+    )
     # A default belongs to this exact editable draft even when its effective
     # resource text happens to be unchanged. It is never persisted by a read.
     value["revision"] = canonical_hash({**value, "draft_revision": draft_revision,
@@ -272,11 +298,12 @@ def _read(connection, scope: str, default_text: str, default_style: str,
 
 
 def materialize_quest_conditions(connection, *, initialization_id: str,
-                                 quest_ref: str, draft_revision: int, draft_hash: str):
+                                 quest_ref: str, draft_revision: int, draft_hash: str,
+                                 default_stage_models: dict[str, str] | None = None):
     initial = _initial_conditions(connection, initialization_id=initialization_id)
     if initial is None or initial[0] != _INIT_PREFIX + initialization_id or initial[-2:] != (draft_revision, draft_hash):
         raise OwnerConflict("quest_draft_stale")
-    current = _read(connection, *initial)
+    current = _read(connection, *initial, default_stage_models=default_stage_models)
     saved = _value(quest_ref, current["text"], current["research_style"],
                    current.get("literature_configuration"), current.get("stage_models"))
     now = time.time()
@@ -319,15 +346,39 @@ def read_runtime_conditions_in_transaction(
     return _stored_value(quest_ref, row.value_json, row.revision)
 
 
-def read_runtime_conditions(workspace: Path, quest_ref: str, *, database=None) -> dict[str, object]:
+def read_runtime_conditions(
+    workspace: Path,
+    quest_ref: str,
+    *,
+    database=None,
+    execution_engine: ExecutionEngineRuntime | None = None,
+    refresh_models: bool = False,
+) -> dict[str, object]:
     root = _data_root(workspace)
     if root is None:
         raise OwnerConflict("runtime_conditions_unavailable")
+    engine = (
+        execution_engine
+        if execution_engine is not None
+        else execution_engine_for_root(root)
+    )
+    catalog, catalog_view = engine.resolve_catalog_and_view(
+        force_refresh=refresh_models, workspace=root
+    )
+    defaults = engine.resolve_default_stage_models(catalog=catalog, workspace=root)
     with _conditions_database(root, database) as database, database.read_snapshot() as connection:
         initial = _initial_conditions(connection, quest_ref=quest_ref)
         if initial is None:
             raise OwnerConflict("runtime_conditions_quest_not_found")
-        return _editable_conditions(_read(connection, *initial))
+        value = _read(connection, *initial, default_stage_models=defaults)
+    return _editable_conditions(
+        value,
+        workspace=root,
+        execution_engine=engine,
+        refresh_models=refresh_models,
+        catalog_view=catalog_view,
+        defaults=defaults,
+    )
 
 
 def _with_research_time(connection, value):
@@ -338,30 +389,69 @@ def _with_research_time(connection, value):
     return {**value, "research_time": read_quest_research_time_in_transaction(connection, value["quest_ref"])}
 
 
-def _editable_conditions(value):
-    return {**value, "stage_models": _stage_models(value.get("stage_models")),
-            "available_stage_models": list(SUPPORTED_CODEX_MODEL_REFS)}
+def _editable_conditions(
+    value,
+    *,
+    workspace: Path | None = None,
+    execution_engine: ExecutionEngineRuntime | None = None,
+    refresh_models: bool = False,
+    catalog_view: dict[str, object] | None = None,
+    defaults: dict[str, str] | None = None,
+):
+    engine = execution_engine if execution_engine is not None else execution_engine_for_root(workspace)
+    if catalog_view is None or defaults is None:
+        catalog, resolved_view = engine.resolve_catalog_and_view(
+            force_refresh=refresh_models, workspace=workspace
+        )
+        if catalog_view is None:
+            catalog_view = resolved_view
+        if defaults is None:
+            defaults = engine.resolve_default_stage_models(
+                catalog=catalog, workspace=workspace
+            )
+    available = [
+        str(item["model_id"])
+        for item in (catalog_view.get("models") or ())
+        if isinstance(item, dict) and isinstance(item.get("model_id"), str)
+    ]
+    return {
+        **value,
+        "stage_models": _stage_models(value.get("stage_models"), defaults=defaults),
+        "available_stage_models": available,
+        "model_catalog": catalog_view,
+    }
 
 
 def save_runtime_conditions(workspace: Path, quest_ref: str, *, text: str,
                             expected_revision: str, research_style: str | None = None,
                             literature_configuration=None, stage_models=None,
-                            time_budget_change=None, database=None) -> dict[str, object]:
+                            time_budget_change=None, database=None,
+                            execution_engine: ExecutionEngineRuntime | None = None) -> dict[str, object]:
     if not isinstance(text, str) or not text.strip() or len(text) > _LIMIT:
         raise OwnerConflict("runtime_conditions_text_invalid")
     root = _data_root(workspace)
     if root is None:
         raise OwnerConflict("runtime_conditions_unavailable")
+    engine = (
+        execution_engine
+        if execution_engine is not None
+        else execution_engine_for_root(root)
+    )
+    default_models = engine.resolve_default_stage_models(workspace=root)
+    replay_recorded = None
     with _conditions_database(root, database) as database:
         with database.fenced_write() as db:
             initial = _initial_conditions(db, quest_ref=quest_ref)
             if initial is None:
                 raise OwnerConflict("runtime_conditions_quest_not_found")
-            current = _editable_conditions(_read(db, *initial))
-            scope = current["quest_ref"]
-            saved = _value(scope, text, current['research_style'] if research_style is None else research_style,
-                           current.get("literature_configuration") if literature_configuration is None else literature_configuration,
-                           current["stage_models"] if stage_models is None else stage_models)
+            current_raw = _read(db, *initial, default_stage_models=default_models)
+            scope = current_raw["quest_ref"]
+            current_stage_models = _stage_models(
+                current_raw.get("stage_models"), defaults=default_models
+            )
+            saved = _value(scope, text, current_raw['research_style'] if research_style is None else research_style,
+                           current_raw.get("literature_configuration") if literature_configuration is None else literature_configuration,
+                           current_stage_models if stage_models is None else stage_models)
             approval_ref = None
             if time_budget_change is not None:
                 if (not isinstance(time_budget_change, dict)
@@ -380,39 +470,43 @@ def save_runtime_conditions(workspace: Path, quest_ref: str, *, text: str,
                     "SELECT response_ref FROM ae_quest_time_budget_approvals WHERE approval_ref=:ref"
                 ), {"ref": approval_ref}).first()
                 if replay is not None:
-                    recorded = read_runtime_conditions_in_transaction(db, scope, revision=replay.response_ref)
-                    return _editable_conditions(recorded)
-            head = db.execute(sql_text(
-                "SELECT current_revision FROM hc_runtime_condition_heads WHERE scope_ref=:scope"
-            ), {"scope": scope}).first()
-            if current["revision"] != expected_revision:
-                raise OwnerConflict("runtime_conditions_stale")
-            if approval_ref is not None:
-                from meta_research.quest_research_time import apply_quest_time_budget
-                apply_quest_time_budget(db, quest_ref=scope,
-                    expected_revision=time_budget_change["expected_revision"],
-                    approval_ref=approval_ref, request_ref="human-runtime-conditions",
-                    response_ref=saved["revision"], new_total_seconds=time_budget_change["total_seconds"])
-            now = time.time()
-            db.execute(sql_text(
-                "INSERT OR IGNORE INTO hc_runtime_condition_versions "
-                "(scope_ref,revision,value_json,source_kind,created_at) "
-                "VALUES (:scope,:revision,:value,'human_update',:now)"
-            ), {"scope": scope, "revision": saved["revision"], "value": json.dumps(
-                saved, ensure_ascii=False, sort_keys=True, separators=(",", ":")), "now": now})
-            if head is None:
-                changed = db.execute(sql_text(
-                    "INSERT INTO hc_runtime_condition_heads (scope_ref,current_revision,updated_at) "
-                    "VALUES (:scope,:revision,:now)"
-                ), {"scope": scope, "revision": saved["revision"], "now": now}).rowcount
-            else:
-                changed = db.execute(sql_text(
-                    "UPDATE hc_runtime_condition_heads SET current_revision=:revision,updated_at=:now "
-                    "WHERE scope_ref=:scope AND current_revision=:prior"
-                ), {"revision": saved["revision"], "now": now, "scope": scope, "prior": expected_revision}).rowcount
-            if changed != 1:
-                raise OwnerConflict("runtime_conditions_stale")
-        return _editable_conditions(saved)
+                    replay_recorded = read_runtime_conditions_in_transaction(db, scope, revision=replay.response_ref)
+            if replay_recorded is None:
+                head = db.execute(sql_text(
+                    "SELECT current_revision FROM hc_runtime_condition_heads WHERE scope_ref=:scope"
+                ), {"scope": scope}).first()
+                if current_raw["revision"] != expected_revision:
+                    raise OwnerConflict("runtime_conditions_stale")
+                if approval_ref is not None:
+                    from meta_research.quest_research_time import apply_quest_time_budget
+                    apply_quest_time_budget(db, quest_ref=scope,
+                        expected_revision=time_budget_change["expected_revision"],
+                        approval_ref=approval_ref, request_ref="human-runtime-conditions",
+                        response_ref=saved["revision"], new_total_seconds=time_budget_change["total_seconds"])
+                now = time.time()
+                db.execute(sql_text(
+                    "INSERT OR IGNORE INTO hc_runtime_condition_versions "
+                    "(scope_ref,revision,value_json,source_kind,created_at) "
+                    "VALUES (:scope,:revision,:value,'human_update',:now)"
+                ), {"scope": scope, "revision": saved["revision"], "value": json.dumps(
+                    saved, ensure_ascii=False, sort_keys=True, separators=(",", ":")), "now": now})
+                if head is None:
+                    changed = db.execute(sql_text(
+                        "INSERT INTO hc_runtime_condition_heads (scope_ref,current_revision,updated_at) "
+                        "VALUES (:scope,:revision,:now)"
+                    ), {"scope": scope, "revision": saved["revision"], "now": now}).rowcount
+                else:
+                    changed = db.execute(sql_text(
+                        "UPDATE hc_runtime_condition_heads SET current_revision=:revision,updated_at=:now "
+                        "WHERE scope_ref=:scope AND current_revision=:prior"
+                    ), {"revision": saved["revision"], "now": now, "scope": scope, "prior": expected_revision}).rowcount
+                if changed != 1:
+                    raise OwnerConflict("runtime_conditions_stale")
+        return _editable_conditions(
+            replay_recorded if replay_recorded is not None else saved,
+            workspace=root,
+            execution_engine=engine,
+        )
 
 
 def render_runtime_conditions(workspace: Path, *, quest_ref=None, run_ref=None,

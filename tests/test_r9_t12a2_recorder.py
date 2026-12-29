@@ -47,7 +47,7 @@ from meta_research.bundle_protocol import (
 )
 from meta_research.bundle_skill import _escalation_schema
 from meta_research.owners.common import OwnerConflict, canonical_hash, canonical_json
-from meta_research.quest_drafting import CODEX_DRAFTING_LOCKED_VERSION, DraftingUnavailable
+from meta_research.quest_drafting import DraftingUnavailable
 from meta_research.recorder_sources import READ_SOURCE, RecorderChannels
 from meta_research.semantic_mcp import SemanticMcpGateway
 from meta_research.timeline_summaries import (
@@ -165,7 +165,7 @@ class _HashlessRecorderRunner:
 
     def run_command(self, argv, timeout):
         return subprocess.CompletedProcess(
-            argv, 0, stdout=f"codex-cli {CODEX_DRAFTING_LOCKED_VERSION}\n", stderr=""
+            argv, 0, stdout="codex-cli 0.180.0\n", stderr=""
         )
 
     def call(self, op, arguments):

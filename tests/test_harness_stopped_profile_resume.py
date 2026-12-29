@@ -294,7 +294,7 @@ def test_native_resume_with_no_previous_profile_remains_unavailable(harness_case
 
 
 @pytest.mark.parametrize("identity", (
-    "schema_ref", "harness_family", "locked_version", "provider_version", "native_session_ref",
+    "schema_ref", "harness_family", "native_session_ref",
     "run_ref", "attempt_ref", "attempt_generation", "root_session_ref", "fence_ref",
 ))
 def test_complete_profile_identity_comparison_remains_strict(harness_case, identity):

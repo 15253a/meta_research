@@ -18,8 +18,8 @@ def sha256(path: Path) -> str:
 
 
 def provision(install_parent: Path, version: str) -> Path:
-    if not re.fullmatch(r"0\.\d+\.\d+", version):
-        raise ValueError("an exact stable Codex version is required")
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version):
+        raise ValueError("a valid semver Codex version is required")
     install_parent.mkdir(parents=True, exist_ok=True)
     destination = install_parent / version
     if destination.exists():

@@ -21,6 +21,7 @@ from meta_research.acquisition_fastpath import try_deterministic_oa_fast_path
 from meta_research.codex_runtime import (
     CODEX_ACQUISITION_REASONING_EFFORT_CONFIG,
     CODEX_MODEL_REF,
+    codex_reasoning_effort,
 )
 from meta_research.idea_skill import CodexIdeaSkillAdapter, IdeaSkillUnavailable
 from meta_research.owners.common import canonical_hash, canonical_json
@@ -501,8 +502,10 @@ class _AcquisitionCodexAdapter(CodexIdeaSkillAdapter):
     _root_agent_kind = "acquisition"
 
     def _reasoning_preset_config(self, model_ref: str) -> str:
-        del model_ref
-        return CODEX_ACQUISITION_REASONING_EFFORT_CONFIG
+        effort = codex_reasoning_effort(
+            model_ref, intent="medium", workspace=self._workspace
+        )
+        return f'model_reasoning_effort="{effort}"'
 
     def _session_workspace(self, session_ref):
         if self._workspaces is None:

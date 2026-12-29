@@ -1422,7 +1422,7 @@ def test_production_adapter_runs_packaged_skill_with_canonical_capabilities(
         if value == "--config"
     }
     assert 'approval_policy="never"' in config_values
-    assert 'model_reasoning_effort="ultra"' in config_values
+    assert 'model_reasoning_effort="high"' in config_values
     assert 'web_search="live"' in config_values
     assert primary_argv[primary_argv.index("--sandbox") + 1] == "danger-full-access"
     agent_workspace = Path(primary_argv[primary_argv.index("--cd") + 1])
@@ -1431,7 +1431,7 @@ def test_production_adapter_runs_packaged_skill_with_canonical_capabilities(
     assert not schema_path.is_relative_to(agent_workspace)
     assert primary_argv[primary_argv.index("--model") + 1] == "test-model"
     assert (
-        "codex-effective:reasoning.effort=max"
+        "codex-effective:reasoning.effort=high"
         in request.runtime_binding.resource_bindings
     )
     disabled = {

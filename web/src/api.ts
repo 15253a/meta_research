@@ -1766,7 +1766,8 @@ export type HarnessCapabilityState = {
 export type HarnessCapabilityProfile = {
   schema_ref: "meta-research/harness-capability-profile/v1";
   harness_family: "codex" | "claude";
-  locked_version: string;
+  locked_version?: string;
+  observed_version?: string;
   provider_version: string;
   native_session_ref: string;
   capabilities: Record<string, HarnessCapabilityState>;
@@ -1790,7 +1791,8 @@ export type HarnessCapabilityProfile = {
 
 export type HarnessAdapterStatus = {
   harness_family: "codex" | "claude";
-  locked_version: string;
+  locked_version?: string;
+  observed_version?: string;
   provider_version?: string;
   status: "ready" | "capability_unavailable";
   installation_status: "ready" | "capability_unavailable";
@@ -2691,9 +2693,35 @@ export class ProductError extends Error {
 export type LiteratureConfiguration = { mode: "oa_then_institution" | "oa_only" | "provided_only"; library_entry_url: string; institution_required: boolean };
 export const researchStages = ["idea", "plan", "bundle", "target", "reasoning"] as const;
 export type StageModels = Record<typeof researchStages[number], string>;
+export type EngineModelOption = {
+  model_id: string;
+  display_name?: string;
+  description?: string | null;
+  supported_reasoning_levels?: string[];
+  default_reasoning_level?: string | null;
+  is_default?: boolean;
+};
+export type RuntimeModelCatalog = {
+  engine_id: string;
+  engine_display_name: string;
+  engine_status: "ready" | "unavailable";
+  observed_version: string | null;
+  source: "live" | "cache" | "fallback";
+  degraded: boolean;
+  degraded_reason: string | null;
+  observed_at: number | null;
+  default_model: string | null;
+  models: EngineModelOption[];
+};
 export type QuestRuntimeConditions = {
-  quest_ref: string; text: string; revision: string; research_style?: ResearchStyle;
-  literature_configuration?: LiteratureConfiguration; stage_models: StageModels; available_stage_models: string[];
+  quest_ref: string;
+  text: string;
+  revision: string;
+  research_style?: ResearchStyle;
+  literature_configuration?: LiteratureConfiguration;
+  stage_models: StageModels;
+  available_stage_models: string[];
+  model_catalog?: RuntimeModelCatalog;
 };
 
 export type QuestResearchTime = {
@@ -2740,8 +2768,21 @@ export function fetchQuestGoalHistory(questRef: string, offset: number): Promise
   return readJson(`/api/v1/quests/${encodeURIComponent(questRef)}/goal/history?offset=${offset}&limit=20`);
 }
 
-export function fetchQuestRuntimeConditions(questRef: string, signal?: AbortSignal): Promise<QuestRuntimeConditions> {
-  return readJson(`/api/v1/quests/${encodeURIComponent(questRef)}/runtime-conditions`, signal);
+export function fetchRuntimeModels(
+  refresh = false,
+  signal?: AbortSignal,
+): Promise<RuntimeModelCatalog> {
+  const suffix = refresh ? "?refresh=true" : "";
+  return readJson(`/api/v1/runtime/models${suffix}`, signal);
+}
+
+export function fetchQuestRuntimeConditions(
+  questRef: string,
+  signal?: AbortSignal,
+  options?: { refresh?: boolean },
+): Promise<QuestRuntimeConditions> {
+  const suffix = options?.refresh ? "?refresh=true" : "";
+  return readJson(`/api/v1/quests/${encodeURIComponent(questRef)}/runtime-conditions${suffix}`, signal);
 }
 
 export function saveQuestRuntimeConditions(questRef: string, text: string, expectedRevision: string, researchStyle?: ResearchStyle, literatureConfiguration?: LiteratureConfiguration, stageModels?: StageModels, timeBudgetChange?: { expected_revision: string; total_seconds: number | null }): Promise<QuestRuntimeConditions> {

@@ -25,7 +25,7 @@ Writing Skill 由普通助手或研究 Agent 在其任务中使用。本文件�
 
 ## 模型、产物与后续修改
 
-人类独立入口默认由当前 Codex 助手写作。人选用自带 API 时，同一助手依据传入的地址、模型、协议和调用说明取得模型内容，再核对、修订和生成文件；任务携带凭据引用，实际凭据由普通会话可用的环境或配置提供。模型调用错误如实返回给人，不悄悄换成另一模型后声称按指定模型完成。
+人类独立入口默认由当前内置研究助手写作。人选用自带 API 时，同一助手依据传入的地址、模型、协议和调用说明取得模型内容，再核对、修订和生成文件；任务携带凭据引用，实际凭据由普通会话可用的环境或配置提供。模型调用错误如实返回给人，不悄悄换成另一模型后声称按指定模型完成。
 
 外部内容通过 `assistant.content.generate` 调用（仅面向绑定了外部写作模型的 Companion 会话，以及已配置凭据文件或内容模型环境变量的 Target 开放；未配置或 Companion 处于默认对话/`kind="current"` 时由目录自动隐藏并返回 `writing_model_unconfigured`，上游研究阶段不持有该操作）；按当前用途目录发现操作并取得合同。界面 Writing 的模型选择已绑定普通会话，Companion 调用只传本次需要的 `messages:[{role,content}]`，同根修订沿原选择继续。Target 任务合同没有结构化 `model` 槽位；当 Target 显式获授且已配置时，直接传入非密钥 `config_ref`，或完整 `task_api` `model` 对象（`kind:task_api`、完整 `endpoint`、`model` 名、`protocol`、`api_key_ref` 与可选 `instructions`）。支持 `openai_chat_completions`、`openai_responses`、`anthropic_messages` 三种非流式文本协议（自动跳过 Anthropic `thinking` / `redacted_thinking` 块）；调用说明是非秘密内容要求，不是任意 HTTP 参数、代码或新协议。密钥通过界面独立保存（`writing-*.json`）或受限环境变量（`META_RESEARCH_CONTENT_MODELS` / `META_RESEARCH_CONTENT_CREDENTIALS`）提供，不能读取密钥文件、在原生 shell 重建请求或把密钥放进消息与文件。主文和修订内容均由所选内容模型承担，助手保留核对、排版和文件制作职责。
 

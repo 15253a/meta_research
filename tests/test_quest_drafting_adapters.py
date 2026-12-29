@@ -445,33 +445,8 @@ def test_codex_drafting_does_not_require_user_namespaces_on_the_deployed_host(
     config_values = [
         argv[index + 1] for index, value in enumerate(argv) if value == "--config"
     ]
-    model_catalog_config = next(
-        value for value in config_values if value.startswith("model_catalog_json=")
-    )
-    model_catalog_path = Path(
-        json.loads(model_catalog_config.removeprefix("model_catalog_json="))
-    )
-    model_catalog = json.loads(model_catalog_path.read_text(encoding="utf-8"))
-    assert set(model_catalog) == {"models"}
-    assert len(model_catalog["models"]) == 1
-    drafting_model = model_catalog["models"][0]
-    assert drafting_model["slug"] == "gpt-6.2-sol"
-    assert drafting_model["default_reasoning_level"] == "max"
-    assert drafting_model["supported_reasoning_levels"] == [
-        {
-            "effort": "max",
-            "description": "Maximum reasoning depth for the hardest problems",
-        }
-    ]
-    assert drafting_model["shell_type"] == "disabled"
-    assert drafting_model["apply_patch_tool_type"] is None
-    assert drafting_model["web_search_tool_type"] == "text"
-    assert drafting_model["include_skills_usage_instructions"] is False
-    assert drafting_model["include_plugin_usage_instructions"] is False
-    assert drafting_model["include_apps_usage_instructions"] is False
-    assert drafting_model["supports_search_tool"] is False
-    assert drafting_model["experimental_supported_tools"] == []
-    assert drafting_model["input_modalities"] == ["text"]
+    assert not any(value.startswith("model_catalog_json=") for value in config_values)
+    assert any(value.startswith("developer_instructions=") for value in config_values)
     assert {
         "mcp_servers={}",
         'approval_policy="never"',
@@ -481,7 +456,7 @@ def test_codex_drafting_does_not_require_user_namespaces_on_the_deployed_host(
         "agents.enabled=false",
         "skills.include_instructions=false",
         "skills.bundled.enabled=false",
-        'model_reasoning_effort="max"',
+        'model_reasoning_effort="high"',
     } <= set(config_values)
     assert not any(value.startswith("shell_environment_policy") for value in config_values)
     disabled = {
@@ -514,94 +489,35 @@ def test_codex_drafting_does_not_require_user_namespaces_on_the_deployed_host(
     assert argv[argv.index("--model") + 1] == "gpt-6.2-sol"
 
 
-def test_codex_drafting_fails_closed_if_the_managed_model_catalog_drifts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tampered_catalog = tmp_path / "tampered-model-catalog.json"
-    tampered_catalog.write_text(
-        json.dumps(
-            {
-                "models": [
-                    {
-                        "slug": "gpt-5.4",
-                        "shell_type": "shell_command",
-                        "apply_patch_tool_type": "freeform",
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        quest_drafting,
-        "_DRAFTING_MODEL_CATALOG_PATH",
-        tampered_catalog,
-        raising=False,
-    )
-    runner = RecordingRunner(QUESTION)
-
-    with pytest.raises(DraftingUnavailable, match="codex_model_catalog_invalid"):
-        _question_transport(CodexDraftingAdapter(
-            tmp_path / "drafting-provider", process_runner=runner
-        ),
-            TransportRequest(
-                initialization_id="quest_init_catalog_drift",
-                draft_revision=1,
-                draft_hash="c" * 64,
-                draft={"goal": "schema only", "completion_criteria": "no tools"},
-            )
-        )
-
-    assert runner.calls == []
-
-
-def test_codex_drafting_rejects_a_model_outside_the_managed_catalog(
-    tmp_path: Path,
-) -> None:
-    runner = RecordingRunner(QUESTION)
-
-    with pytest.raises(DraftingUnavailable, match="codex_model_not_allowed"):
-        CodexDraftingAdapter(
-            tmp_path / "drafting-provider",
-            model_ref="gpt-5.4-unmanaged",
-            process_runner=runner,
-        )
-
-    assert runner.calls == []
-    assert not (tmp_path / "drafting-provider" / "provider-operations").exists()
-
-
-def test_codex_drafting_rejects_provider_version_drift_before_spooling(
+def test_codex_drafting_accepts_unseen_model_and_upgraded_cli_version(
     tmp_path: Path,
 ) -> None:
     runner = RecordingRunner(QUESTION)
     version_calls: list[tuple[list[str], float]] = []
 
-    def drifted_version(
+    def upgraded_version(
         argv: list[str], timeout: float
     ) -> subprocess.CompletedProcess[str]:
         version_calls.append((argv, timeout))
         return subprocess.CompletedProcess(
-            argv, 0, stdout="codex-cli 0.148.0\n", stderr=""
+            argv, 0, stdout="codex-cli 0.999.0\n", stderr=""
         )
 
     adapter = CodexDraftingAdapter(
         tmp_path / "drafting-provider",
+        model_ref="gpt-9.0-unmanaged",
         process_runner=runner,
-        version_runner=drifted_version,
+        version_runner=upgraded_version,
     )
+    assert adapter._admit_provider_version() == "0.999.0"
+    assert len(version_calls) == 1
 
-    with pytest.raises(
-        DraftingUnavailable, match="codex_provider_version_drift"
-    ):
-        _question_transport(adapter,
-            TransportRequest(
-                initialization_id="quest_init_version_drift",
-                draft_revision=1,
-                draft_hash="d" * 64,
-                draft={"goal": "fixed provider", "completion_criteria": "0.147"},
-                job_ref="proposal_generation_version_drift:proposal",
-            )
+    # Negative check: blank invalid model identifier is still rejected
+    with pytest.raises(DraftingUnavailable, match="codex_model_not_allowed"):
+        CodexDraftingAdapter(
+            tmp_path / "drafting-provider-invalid",
+            model_ref="   ",
+            process_runner=runner,
         )
 
     assert version_calls == [(["codex", "--version"], 5.0)]
@@ -691,11 +607,8 @@ def test_durable_drafting_recovers_signed_result_without_provider_replay(
     assert contract["prompt_max_bytes"] == PROVIDER_STREAM_MAX_BYTES
     assert contract["stream_max_bytes"] == PROVIDER_STREAM_MAX_BYTES
     assert contract["result_max_bytes"] == PROVIDER_RESULT_MAX_BYTES
-    catalog_path = Path(contract["model_catalog_path"])
-    assert catalog_path.is_absolute()
-    assert contract["model_catalog_hash"] == hashlib.sha256(
-        catalog_path.read_bytes()
-    ).hexdigest()
+    assert "model_catalog_path" not in contract
+    assert "model_catalog_hash" not in contract
     assert contract["model_ref"] == "gpt-6.2-sol"
     _key_path, key = read_transport_key_for_operation(directory)
     supervisor = read_supervisor_request(
@@ -864,84 +777,6 @@ def test_durable_runner_never_sigkills_a_supervisor_at_the_ready_boundary(
     assert supervisor.terminate_count == 1
     assert receipt_path.read_text(encoding="utf-8") == "signed-stopped"
     assert signals == []
-
-
-def test_durable_contract_drift_stays_pending_until_a_signed_terminal_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    workspace = tmp_path / "durable-drafting-active-contract-drift"
-    executable = _fake_drafting_codex(tmp_path / "fake-active-drift-codex")
-    job_ref = "proposal_generation_active_contract_drift:proposal"
-    request = TransportRequest(
-        initialization_id="quest_init_active_contract_drift",
-        draft_revision=1,
-        draft_hash="5" * 64,
-        draft={"goal": "settle first", "completion_criteria": "then reject drift"},
-        job_ref=job_ref,
-    )
-    first = CodexDraftingAdapter(
-        workspace,
-        executable=str(executable),
-        process_runner=NeverStartedDraftingSupervisorRunner(),
-    )
-
-    with pytest.raises(DraftingUnavailable, match="codex_job_outcome_unknown"):
-        _question_transport(first, request)
-    directory = (
-        workspace
-        / "provider-operations"
-        / hashlib.sha256(job_ref.encode("utf-8")).hexdigest()
-        / "drafting"
-    )
-    assert not (directory / "supervisor-exit.json").exists()
-    relocated_catalog = tmp_path / "relocated-model-catalog.json"
-    relocated_catalog.write_bytes(
-        quest_drafting._DRAFTING_MODEL_CATALOG_PATH.read_bytes()
-    )
-    previous_prompt = _transport_prompt
-    monkeypatch.setattr(
-        quest_drafting, "_DRAFTING_MODEL_CATALOG_PATH", relocated_catalog
-    )
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_transport_prompt",
-        lambda value: "CURRENT_PROPOSAL_FORMAT\n" + previous_prompt(value),
-    )
-    forbidden = ForbiddenDraftingReplayRunner()
-    restarted = CodexDraftingAdapter(
-        workspace,
-        executable=str(executable),
-        process_runner=forbidden,
-    )
-
-    assert restarted.reconcile_job(job_ref) == "pending"
-    assert directory.exists()
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "meta_research.provider_supervisor",
-            str(directory / "supervisor-request.json"),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-
-    assert restarted.reconcile_job(job_ref) == "terminal"
-    with pytest.raises(
-        DraftingUnavailable, match="codex_execution_contract_outdated"
-    ):
-        _question_transport(restarted, request)
-    assert forbidden.calls == 0
-    observation = (directory / "call-observation.json").read_bytes()
-    restarted.finish_job(job_ref)
-    assert not directory.exists()
-    archived = (workspace / "provider-observations" / directory.parent.name /
-                "drafting-call-observation.json")
-    assert archived.read_bytes() == observation
 
 
 def test_durable_signed_terminal_settles_before_current_argv_policy_drift(

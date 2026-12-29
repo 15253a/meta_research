@@ -36,14 +36,13 @@ jobs:
           export META_RESEARCH_PROVIDER_TOOLS="$RUNNER_TEMP/issue296-provider-tools"
           echo "META_RESEARCH_PROVIDER_TOOLS=$META_RESEARCH_PROVIDER_TOOLS" >> "$GITHUB_ENV"
           uv sync --frozen
-          version=$(uv run python -c 'from meta_research.codex_runtime import CODEX_LOCKED_VERSION; print(CODEX_LOCKED_VERSION)')
-          npm install --ignore-scripts --prefix "$META_RESEARCH_PROVIDER_TOOLS/codex-cli/installs/$version" "@openai/codex@$version"
+          version="${CODEX_CLI_VERSION:-latest}"
+          npm install --ignore-scripts --prefix "$META_RESEARCH_PROVIDER_TOOLS/codex-cli" "@openai/codex@$version"
       - name: Verify Linux process ownership and stable Target recovery
         run: |
           uv run python - <<'PY'
           import hashlib, json, os, pathlib, platform, subprocess
-          from meta_research.codex_runtime import CODEX_LOCKED_VERSION
-          executable = pathlib.Path(os.environ['META_RESEARCH_PROVIDER_TOOLS']) / 'codex-cli/installs' / CODEX_LOCKED_VERSION / 'node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex'
+          executable = pathlib.Path(os.environ['META_RESEARCH_PROVIDER_TOOLS']) / 'codex-cli/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex'
           directory = pathlib.Path('target-recovery-results')
           directory.mkdir()
           environment = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), 'tree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(), 'platform': platform.platform(), 'python': platform.python_version(), 'codex': subprocess.check_output([str(executable), '--version'], text=True).strip(), 'codex_sha256': hashlib.sha256(executable.read_bytes()).hexdigest()}

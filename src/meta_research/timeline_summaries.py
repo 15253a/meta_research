@@ -571,8 +571,10 @@ class TimelineSummaryStore:
                     WHERE quest_ref=? AND node_key=?""",
                     (failures, retry_at, job['quest_ref'], node['node_key']))
                 retryable_nodes.append(node)
-            if privacy_superseded:
+            if privacy_superseded or code == "codex_native_session_unavailable":
                 effective_native = None
+                if code == "codex_native_session_unavailable":
+                    db.execute("UPDATE quests SET native_session_ref=NULL WHERE quest_ref=?", (job['quest_ref'],))
             elif terminal:
                 effective_native = native_session_ref or job['native_session_ref']
                 self._record_call(db, job['quest_ref'], effective_native)

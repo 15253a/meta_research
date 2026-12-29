@@ -22,7 +22,6 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from meta_research.codex_runtime import CODEX_LOCKED_VERSION
 from meta_research.paths import DataRoot
 
 _REQUEST_TIMEOUT = 10.0
@@ -44,7 +43,7 @@ _AccountError = CodexAccountStateError
 class _Rpc:
     """Bounded native stdio transport; responses and notifications are separate."""
 
-    def __init__(self, executable: Path, root: DataRoot):
+    def __init__(self, executable: Path, root: DataRoot | None):
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._pending: dict[int, queue.Queue] = {}
@@ -53,12 +52,14 @@ class _Rpc:
         self.notifications: queue.Queue = queue.Queue(maxsize=32)
         self._closed = False
         environment = dict(os.environ)
-        environment.update(root.codex_environment)
+        if root is not None:
+            environment.update(root.codex_environment)
+        cwd = str(root.codex_home) if root is not None and root.codex_home.is_dir() else None
         try:
             self.process = subprocess.Popen(
                 [str(executable), "app-server", "--config", 'cli_auth_credentials_store="file"'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                cwd=str(root.codex_home), env=environment, close_fds=True,
+                cwd=cwd, env=environment, close_fds=True,
                 **({"start_new_session": True} if os.name == "posix" else
                    {"creationflags": subprocess.CREATE_NO_WINDOW}),
             )
@@ -168,6 +169,11 @@ class _Rpc:
         for pipe in (self.process.stdin, self.process.stdout):
             if pipe is not None:
                 pipe.close()
+
+
+def codex_app_server_rpc(executable: Path, root: DataRoot | None = None) -> _Rpc:
+    """Open a bounded stdio JSON-RPC session to Codex CLI's ``app-server``."""
+    return _Rpc(executable, root)
 
 
 def _public_account(result: object) -> dict | None:
@@ -413,7 +419,7 @@ class CodexAccountService:
             if error.code == "codex_account_logged_out":
                 return None, None
             raise
-        rpc = _Rpc(self.root.validated_codex_cli_executable(CODEX_LOCKED_VERSION), self.root)
+        rpc = _Rpc(self.root.validated_codex_cli_executable(), self.root)
         try:
             account = _public_account(rpc.request("account/read", {"refreshToken": False}))
             ensure_codex_account_current(self.root.codex_home)
@@ -487,7 +493,7 @@ class CodexAccountService:
                     "generation": secrets.token_hex(16), "logged_out": True}).encode())
                 rpc = None
                 try:
-                    rpc = _Rpc(self.root.validated_codex_cli_executable(CODEX_LOCKED_VERSION), self.root)
+                    rpc = _Rpc(self.root.validated_codex_cli_executable(), self.root)
                     rpc.request("account/logout", {})
                 except Exception:
                     # Native transport failure must not undo local logout.
@@ -496,6 +502,9 @@ class CodexAccountService:
                     if rpc is not None:
                         rpc.close()
                 auth.unlink(missing_ok=True)
+                from meta_research.execution_engine import invalidate_engine_model_cache
+
+                invalidate_engine_model_cache(self.root)
                 return {"status": "unauthenticated", "account": None, "quota": None,
                         "login": None if self._login is None else dict(self._login), "error_code": None}
             except Exception as failure:
@@ -530,7 +539,7 @@ class CodexAccountService:
                     if directory:
                         _private_directory(Path(directory))
                 rpc = self._login_rpc = _Rpc(
-                    self.root.validated_codex_cli_executable(CODEX_LOCKED_VERSION), self._staging)
+                    self.root.validated_codex_cli_executable(), self._staging)
                 response = rpc.request("account/login/start", {"type": "chatgptDeviceCode"})
                 if not isinstance(response, dict):
                     raise _AccountError("codex_account_invalid_response")
@@ -608,3 +617,6 @@ class CodexAccountService:
                 else:
                     _write_private(path, original)
             raise
+        from meta_research.execution_engine import invalidate_engine_model_cache
+
+        invalidate_engine_model_cache(self.root)

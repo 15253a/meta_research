@@ -138,6 +138,10 @@ from meta_research.recorder_sources import RecorderChannels
 from meta_research.semantic_owner_gateway import create_semantic_owner_gateway
 from meta_research.root_workspace import RootWorkspaces
 from meta_research.external_mcp import ExternalMcpRuntime
+from meta_research.execution_engine import (
+    ExecutionEngineRuntime,
+    execution_engine_for_root,
+)
 from meta_research.search_sources import SearchSourceRegistry
 
 
@@ -313,6 +317,7 @@ class ProductionRuntime:
     goal_work_reconciler: GoalWorkReconciler
     target_run_finalizer: TargetRunFinalizer
     target_root_readiness: dict[str, object]
+    execution_engine: ExecutionEngineRuntime
     runtime_protection: RuntimeProtection
     root_operation_diagnostics: RootOperationDiagnosticStore
     stage_root_observations: StageRootObservationReader
@@ -572,6 +577,7 @@ def build_production_runtime(
     deepfetch_provider: DeepFetchProvider | None = None,
     acquisition_provider: AcquisitionProvider | None = None,
     harness_adapters: tuple[HarnessAdapter, ...] | None = None,
+    execution_engine: ExecutionEngineRuntime | None = None,
     target_root_timeout_seconds: float | None = (
         TARGET_ROOT_DEFAULT_TIMEOUT_SECONDS
     ),
@@ -763,6 +769,7 @@ def build_production_runtime(
         deepfetch_provider,
         unit_kinds=("deepfetch",),
     )
+    resolved_execution_engine = execution_engine or execution_engine_for_root(data_root)
     research_graph = create_research_graph_interface(
         database=database,
         feed=feed,
@@ -778,6 +785,8 @@ def build_production_runtime(
         plan_content_verifier=research_memory_receipts,
         runtime_control_verifier=attempt_receipts,
         reasoning_content_verifier=research_memory_receipts,
+        execution_engine=resolved_execution_engine,
+        workspace=data_root.root,
     )
     research_memory = create_research_memory_interface(
         database=database,
@@ -1251,6 +1260,7 @@ def build_production_runtime(
             "name": "target_root_lifecycle",
             "status": "ready",
         },
+        execution_engine=resolved_execution_engine,
         runtime_protection=runtime_protection,
         root_operation_diagnostics=root_operation_diagnostics,
         root_workspaces=root_workspaces,

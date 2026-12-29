@@ -624,8 +624,6 @@ def test_native_codex_bridge_app_server_30s_reconnect_retry_and_guards(
         "-",
     ]
     launch_doc: dict[str, object] = {"argv": argv}
-    if codex_runtime.CODEX_LOCKED_VERSION != codex_runtime.DEFAULT_CODEX_CLI_VERSION:
-        launch_doc["cli_version"] = codex_runtime.CODEX_LOCKED_VERSION
     write_transport_envelope(argv_path, launch_doc, key)
 
     proc = _run_bridge_with_short_retry(directory, argv_path, "Start task.")
@@ -754,8 +752,6 @@ def test_strict_exec_30s_reconnect_retry_preserves_single_thread_id_and_fifo(
     ]
     argv_path = directory / "native-provider-argv.json"
     launch_doc: dict[str, object] = {"argv": argv}
-    if codex_runtime.CODEX_LOCKED_VERSION != codex_runtime.DEFAULT_CODEX_CLI_VERSION:
-        launch_doc["cli_version"] = codex_runtime.CODEX_LOCKED_VERSION
     write_transport_envelope(argv_path, launch_doc, key)
 
     write_transport_envelope(
@@ -965,8 +961,6 @@ def _setup_strict_exec_fifo(tmp_path: Path, cli: Path, label: str):
     ]
     argv_path = directory / "native-provider-argv.json"
     launch_doc: dict[str, object] = {"argv": argv}
-    if codex_runtime.CODEX_LOCKED_VERSION != codex_runtime.DEFAULT_CODEX_CLI_VERSION:
-        launch_doc["cli_version"] = codex_runtime.CODEX_LOCKED_VERSION
     write_transport_envelope(argv_path, launch_doc, key)
     write_transport_envelope(
         directory / "supervisor-ready.json",
@@ -1192,8 +1186,6 @@ for line in sys.stdin:
         argv = [str(server), "exec", "--model", "test-model", "--cd", str(sub), "--json", "--output-schema", str(schema), "--output-last-message", str(res), "-"]
         argv_path = directory / "native-provider-argv.json"
         doc: dict[str, object] = {"argv": argv}
-        if codex_runtime.CODEX_LOCKED_VERSION != codex_runtime.DEFAULT_CODEX_CLI_VERSION:
-            doc["cli_version"] = codex_runtime.CODEX_LOCKED_VERSION
         write_transport_envelope(argv_path, doc, key)
         proc = _run_bridge_with_short_retry(directory, argv_path, "Start.")
         methods = [json.loads(l).get("method") for l in server.with_suffix(".requests").read_text(encoding="utf-8").splitlines()]
@@ -1280,8 +1272,6 @@ for line in sys.stdin:
     argv = [str(server), "exec", "--model", "test-model", "--cd", str(tmp_path), "--json", "--output-schema", str(schema), "--output-last-message", str(res), "-"]
     argv_path = directory / "native-provider-argv.json"
     doc: dict[str, object] = {"argv": argv}
-    if codex_runtime.CODEX_LOCKED_VERSION != codex_runtime.DEFAULT_CODEX_CLI_VERSION:
-        doc["cli_version"] = codex_runtime.CODEX_LOCKED_VERSION
     write_transport_envelope(argv_path, doc, key)
 
     mailbox = directory / "live-guidance"

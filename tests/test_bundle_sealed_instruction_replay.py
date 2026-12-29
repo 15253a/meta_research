@@ -150,12 +150,13 @@ def test_model_edit_applies_to_next_call_and_preserves_sealed_replay(sealed_disp
     next_call = replace(dispatch, job_ref="bundle-job:changed-model", generation=2)
     provider.schedule_targets(next_call)
     argv = runner.calls[-1][0]
+    from meta_research.codex_runtime import codex_root_reasoning_preset, codex_root_reasoning_preset_config
     assert argv[argv.index("--model") + 1] == selected
-    assert 'model_reasoning_effort="ultra"' in argv
+    assert codex_root_reasoning_preset_config(selected) in argv
     path = directory.parent.parent / canonical_hash({"job_ref": next_call.job_ref}) / "dispatch-2" / "invocation.json"
     payload = json.loads(path.read_text())["payload"]
     assert payload["model_ref"] == payload["root_capability_profile"]["model_ref"] == selected
-    assert payload["root_capability_profile"]["effective_reasoning_effort"] == "max"
+    assert payload["root_capability_profile"]["effective_reasoning_effort"] == codex_root_reasoning_preset(selected)
     from meta_research.root_capabilities import root_capability_profile, validate_root_capability_diagnostics
     diagnostic = root_capability_profile("bundle", selected).public_diagnostics()
     assert validate_root_capability_diagnostics(diagnostic) == diagnostic

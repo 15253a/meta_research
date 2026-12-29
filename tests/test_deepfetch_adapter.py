@@ -3298,10 +3298,10 @@ def test_codex_deepfetch_uses_live_web_in_a_dedicated_full_access_root_session(
         "web-search-live",
     )
     assert (
-        "codex-config:model_reasoning_effort=ultra"
+        "codex-config:model_reasoning_effort=high"
         in adapter.runtime_binding().capability_bindings
     )
-    assert "codex-effective:reasoning.effort=max" in adapter.runtime_binding().capability_bindings
+    assert "codex-effective:reasoning.effort=high" in adapter.runtime_binding().capability_bindings
     assert "root-capability-floor:v3" in (
         adapter.runtime_binding().capability_bindings
     )

@@ -53,11 +53,25 @@ def _normalize_adapter_source_binding(entry: str) -> str:
     return entry
 
 
+def _normalize_harness_adapter_ref(value: object) -> object:
+    if isinstance(value, str) and ";entry=" in value and "artifact_manifest_sha256=" in value:
+        return value.split(";", 1)[0]
+    return value
+
+
 def _normalize_resource_binding(entry: str) -> str:
     if entry.startswith("package:meta_research.skills") and "@sha256:" in entry:
         prefix, digest = entry.rsplit("@sha256:", 1)
         if _is_sha256(digest):
             return prefix + "@sha256:hot-update"
+    if entry.startswith("harness-artifact:") and "@sha256:" in entry:
+        prefix, digest = entry.rsplit("@sha256:", 1)
+        if _is_sha256(digest) and not prefix.startswith("harness-artifact:operation-binding-"):
+            return "harness-artifact:cli-binary@sha256:hot-update"
+    if entry.startswith("codex-config:model_reasoning_effort="):
+        return "codex-config:model_reasoning_effort=adaptive"
+    if entry.startswith("codex-effective:reasoning.effort="):
+        return "codex-effective:reasoning.effort=adaptive"
     return _normalize_adapter_source_binding(entry)
 
 
@@ -70,6 +84,10 @@ def _normalize_capability_binding(entry: str) -> str:
         digest = entry.removeprefix("deepfetch-v4-skill-bundle-sha256:")
         if _is_sha256(digest):
             return "deepfetch-v4-skill-bundle-sha256:hot-update"
+    if entry.startswith("codex-config:model_reasoning_effort="):
+        return "codex-config:model_reasoning_effort=adaptive"
+    if entry.startswith("codex-effective:reasoning.effort="):
+        return "codex-effective:reasoning.effort=adaptive"
     return _normalize_adapter_source_binding(entry)
 
 
@@ -84,12 +102,14 @@ def _normalized_stage_binding(binding) -> dict[str, object] | None:
     value = binding.as_dict()
     value["packaged_skill_bundle_hash"] = "hot-update"
     value["instruction_set_hash"] = "hot-update"
+    value["harness_adapter_ref"] = _normalize_harness_adapter_ref(value.get("harness_adapter_ref"))
     value["capability_bindings"] = [
         _normalize_capability_binding(entry) for entry in binding.capability_bindings
     ]
-    value["resource_bindings"] = [
+    normalized_resources = sorted({
         _normalize_resource_binding(entry) for entry in binding.resource_bindings
-    ]
+    })
+    value["resource_bindings"] = normalized_resources
     return value
 
 
@@ -119,9 +139,11 @@ def stage_bindings_mcp_rebind_compatible(left, right) -> bool:
 
     def stable_resources(values: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(
-            _normalize_resource_binding(value)
-            for value in values
-            if not value.startswith(_OPERATION_BINDING_RESOURCE_PREFIX)
+            sorted({
+                _normalize_resource_binding(value)
+                for value in values
+                if not value.startswith(_OPERATION_BINDING_RESOURCE_PREFIX)
+            })
         )
 
     def operation_resources(values: tuple[str, ...]) -> tuple[str, ...]:
@@ -148,7 +170,8 @@ def stage_bindings_mcp_rebind_compatible(left, right) -> bool:
         and bool(left.instruction_set_hash)
         and bool(right.instruction_set_hash)
         and left.model_ref == right.model_ref
-        and left.harness_adapter_ref == right.harness_adapter_ref
+        and _normalize_harness_adapter_ref(left.harness_adapter_ref)
+        == _normalize_harness_adapter_ref(right.harness_adapter_ref)
         and tuple(_normalize_capability_binding(v) for v in left.capability_bindings)
         == tuple(_normalize_capability_binding(v) for v in right.capability_bindings)
         and stable_resources(left.resource_bindings)
@@ -191,9 +214,11 @@ def deepfetch_bindings_compatible(
         return True
     return (
         left.provider_ref == right.provider_ref
-        and left.provider_version == right.provider_version
+        and bool(left.provider_version)
+        and bool(right.provider_version)
         and left.model_ref == right.model_ref
-        and left.harness_ref == right.harness_ref
+        and _normalize_harness_adapter_ref(left.harness_ref)
+        == _normalize_harness_adapter_ref(right.harness_ref)
         and tuple(_normalize_capability_binding(entry) for entry in left.capability_bindings)
         == tuple(_normalize_capability_binding(entry) for entry in right.capability_bindings)
     )
@@ -219,5 +244,5 @@ def root_capability_profile_compatible(
     return all(
         persisted_profile[key] == expected_profile[key]
         for key in expected_profile
-        if key != "research_system_prompt_hash"
+        if key not in {"research_system_prompt_hash", "cli_reasoning_preset", "effective_reasoning_effort"}
     )

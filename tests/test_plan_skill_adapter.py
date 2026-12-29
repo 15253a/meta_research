@@ -437,9 +437,9 @@ def test_production_adapter_uses_one_native_root_with_advisory_finalization(
     assert result.review_mode == "advisory_unobserved"
     assert result.reviewer_agent_ref is None
     assert binding.model_ref == "test-model"
-    assert "codex-effective:reasoning.effort=max" in binding.resource_bindings
+    assert "codex-effective:reasoning.effort=high" in binding.resource_bindings
     assert (
-        "codex-config:model_reasoning_effort=ultra"
+        "codex-config:model_reasoning_effort=high"
         in binding.capability_bindings
     )
     assert any(
@@ -452,7 +452,7 @@ def test_production_adapter_uses_one_native_root_with_advisory_finalization(
     primary_argv, primary_prompt, primary_schema = runner.calls[0]
     assert primary_argv[:2] == [str(tmp_path / "codex"), "exec"]
     assert "--json" in primary_argv
-    assert 'model_reasoning_effort="ultra"' in primary_argv
+    assert 'model_reasoning_effort="high"' in primary_argv
     from meta_research.research_guidance import shared_reference_resources
     assert all(body not in primary_prompt for body in shared_reference_resources().values())
     assert any("Shared reference root:" in value for value in primary_argv)

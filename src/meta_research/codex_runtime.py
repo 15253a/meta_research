@@ -4,73 +4,93 @@ import json
 import os
 from pathlib import Path
 
-# Visible models returned by Codex CLI 0.169.0's ``model/list`` endpoint on
-# 2026-11-21. Keep the tuple ordered like the CLI so the Web selector and the
-# command-line help expose the same choices.
-SUPPORTED_CODEX_MODEL_REFS = (
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6.1-terra",
-    "gpt-6.1-sol",
-    "gpt-6-astra",
-    "gpt-6-sol",
-    "gpt-6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
+from meta_research.execution_engine import (
+    CodexExecutionEngine,
+    EngineModelCatalog,
+    RESEARCH_STAGES,
+    ReasoningIntent,
+    configured_default_model_env,
+    execution_engine_for_root,
+    is_valid_model_id,
 )
-RESEARCH_STAGES = ("idea", "plan", "bundle", "target", "reasoning")
+
 DEFAULT_STAGE_MODEL = "gpt-6.2-sol"
-_ENV_CODEX_MODEL = os.environ.get("META_RESEARCH_CODEX_MODEL")
-CODEX_MODEL_REF = _ENV_CODEX_MODEL or DEFAULT_STAGE_MODEL
-if CODEX_MODEL_REF not in SUPPORTED_CODEX_MODEL_REFS:
-    raise ValueError(
-        "META_RESEARCH_CODEX_MODEL must be one of " + ", ".join(SUPPORTED_CODEX_MODEL_REFS)
+
+
+def configured_codex_model() -> str:
+    """Resolve the active default model from env overrides without any static whitelist."""
+    return configured_default_model_env(stage_default=False, fallback=DEFAULT_STAGE_MODEL)
+
+
+def configured_default_stage_models() -> dict[str, str]:
+    """Build default per-stage models dynamically without static whitelist enforcement."""
+    non_astra = configured_default_model_env(stage_default=True, fallback=DEFAULT_STAGE_MODEL)
+    explicit_all = bool(
+        os.environ.get("META_RESEARCH_MODEL", "").strip()
+        or os.environ.get("META_RESEARCH_STAGE_MODEL", "").strip()
     )
-_ENV_DEFAULT_STAGE_MODEL = os.environ.get("META_RESEARCH_DEFAULT_STAGE_MODEL")
-_NON_ASTRA_STAGE_MODEL = _ENV_DEFAULT_STAGE_MODEL or CODEX_MODEL_REF
-if _NON_ASTRA_STAGE_MODEL not in SUPPORTED_CODEX_MODEL_REFS:
-    raise ValueError(
-        "META_RESEARCH_DEFAULT_STAGE_MODEL must be one of "
-        + ", ".join(SUPPORTED_CODEX_MODEL_REFS)
-    )
-DEFAULT_STAGE_MODELS: dict[str, str] = {
-    "idea": "gpt-6.2-astra",
-    "plan": _NON_ASTRA_STAGE_MODEL,
-    "bundle": _NON_ASTRA_STAGE_MODEL,
-    "target": _NON_ASTRA_STAGE_MODEL,
-    "reasoning": "gpt-6.2-astra",
-}
-if set(DEFAULT_STAGE_MODELS) != set(RESEARCH_STAGES) or any(
-    model not in SUPPORTED_CODEX_MODEL_REFS for model in DEFAULT_STAGE_MODELS.values()
-):
-    raise ValueError(
-        "DEFAULT_STAGE_MODELS must map every research stage to a supported Codex model"
-    )
-DEFAULT_CODEX_CLI_VERSION = "0.159.0"
-SUPPORTED_CODEX_CLI_VERSIONS = (DEFAULT_CODEX_CLI_VERSION, "0.169.0")
-CODEX_LOCKED_VERSION = os.environ.get("META_RESEARCH_CODEX_CLI_VERSION", DEFAULT_CODEX_CLI_VERSION)
-if CODEX_LOCKED_VERSION not in SUPPORTED_CODEX_CLI_VERSIONS:
-    raise ValueError(
-        "META_RESEARCH_CODEX_CLI_VERSION must be one of " + ", ".join(SUPPORTED_CODEX_CLI_VERSIONS)
-    )
-# Model effort is distinct from the CLI preset, which also enables Ultra.
-CODEX_REASONING_EFFORT = "max"
-CODEX_ROOT_REASONING_PRESET = "ultra"
+    strategic = non_astra if explicit_all else "gpt-6.2-astra"
+    return {
+        "idea": strategic,
+        "plan": non_astra,
+        "bundle": non_astra,
+        "target": non_astra,
+        "reasoning": strategic,
+    }
+
+
+CODEX_MODEL_REF = configured_codex_model()
+DEFAULT_STAGE_MODELS: dict[str, str] = configured_default_stage_models()
+
+# Reasoning presets & intent defaults (adapted dynamically per model capability when known).
+CODEX_REASONING_EFFORT = "high"
+CODEX_ROOT_REASONING_PRESET = "high"
 CODEX_COLLABORATION_MODE = "ultra"
 
-# Luna currently exposes ``max`` as its highest reasoning level. Keep the
-# established Ultra preset for models that advertise it and lower only the
-# per-invocation reasoning preset for Luna models.
-_MODELS_WITHOUT_ULTRA = frozenset({"gpt-6-luna", "gpt-5.6-luna"})
+
+def codex_reasoning_effort(
+    model_ref: str,
+    *,
+    intent: ReasoningIntent = "maximum",
+    workspace: Path | str | None = None,
+    catalog: EngineModelCatalog | None = None,
+) -> str:
+    """Resolve Codex reasoning effort dynamically from discovered capabilities (safe fallback: high)."""
+    engine = (
+        execution_engine_for_root(Path(workspace))
+        if workspace is not None and catalog is None
+        else CodexExecutionEngine(None)
+    )
+    translated = engine.translate_invocation(
+        model_ref,
+        intent=intent,
+        catalog=catalog,
+        workspace=Path(workspace) if workspace is not None else None,
+    )
+    return translated.effective_effort or "high"
 
 
-def codex_root_reasoning_preset(model_ref: str) -> str:
-    return "max" if model_ref in _MODELS_WITHOUT_ULTRA else CODEX_ROOT_REASONING_PRESET
+def codex_root_reasoning_preset(
+    model_ref: str,
+    *,
+    workspace: Path | str | None = None,
+    catalog: EngineModelCatalog | None = None,
+) -> str:
+    return codex_reasoning_effort(
+        model_ref,
+        intent="maximum",
+        workspace=workspace,
+        catalog=catalog,
+    )
 
 
-def codex_root_reasoning_preset_config(model_ref: str) -> str:
-    return f'model_reasoning_effort="{codex_root_reasoning_preset(model_ref)}"'
+def codex_root_reasoning_preset_config(
+    model_ref: str,
+    *,
+    workspace: Path | str | None = None,
+    catalog: EngineModelCatalog | None = None,
+) -> str:
+    return f'model_reasoning_effort="{codex_root_reasoning_preset(model_ref, workspace=workspace, catalog=catalog)}"'
 
 
 CODEX_REASONING_EFFORT_CONFIG = f'model_reasoning_effort="{CODEX_REASONING_EFFORT}"'
@@ -148,3 +168,36 @@ def codex_service_tier_arguments(workspace: Path | str | None = None) -> tuple[s
     if CODEX_SERVICE_TIER == "standard" or not read_codex_fast_mode(workspace):
         return ()
     return ("--config", f'service_tier="{CODEX_SERVICE_TIER}"')
+
+
+__all__ = [
+    "CODEX_ACQUISITION_REASONING_EFFORT",
+    "CODEX_ACQUISITION_REASONING_EFFORT_CONFIG",
+    "CODEX_COLLABORATION_MODE",
+    "CODEX_DEEPFETCH_MCP_TOOL_TIMEOUT_CONFIG",
+    "CODEX_DEEPFETCH_MCP_TOOL_TIMEOUT_SECONDS",
+    "CODEX_DEEPFETCH_REASONING_EFFORT",
+    "CODEX_DEEPFETCH_REASONING_EFFORT_CONFIG",
+    "CODEX_MODEL_REF",
+    "CODEX_REASONING_EFFORT",
+    "CODEX_REASONING_EFFORT_BINDING",
+    "CODEX_REASONING_EFFORT_CONFIG",
+    "CODEX_REASONING_SUMMARY",
+    "CODEX_REASONING_SUMMARY_CONFIG",
+    "CODEX_ROOT_REASONING_PRESET",
+    "CODEX_ROOT_REASONING_PRESET_CONFIG",
+    "CODEX_SERVICE_TIER",
+    "DEFAULT_CODEX_SERVICE_TIER",
+    "DEFAULT_STAGE_MODEL",
+    "DEFAULT_STAGE_MODELS",
+    "RESEARCH_STAGES",
+    "SUPPORTED_CODEX_SERVICE_TIERS",
+    "codex_reasoning_effort",
+    "codex_root_reasoning_preset",
+    "codex_root_reasoning_preset_config",
+    "codex_service_tier_arguments",
+    "configured_codex_model",
+    "configured_default_stage_models",
+    "is_valid_model_id",
+    "read_codex_fast_mode",
+]

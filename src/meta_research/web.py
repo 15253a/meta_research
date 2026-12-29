@@ -36,8 +36,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from meta_research.auth import AuthSession
 from meta_research.asset_download import AssetDownloadResponse
 from meta_research.companion_writing import WritingRequest
-from meta_research.codex_runtime import CODEX_MODEL_REF, SUPPORTED_CODEX_MODEL_REFS
+from meta_research.codex_runtime import CODEX_MODEL_REF
 from meta_research.codex_account import CodexAccountService
+from meta_research.execution_engine import is_valid_model_id
 from meta_research.time_budget import time_budget_seconds
 from meta_research.composition import ProductionRuntime
 from meta_research.execution_ledgers import (
@@ -635,7 +636,7 @@ class StartHarnessConformanceRequest(BaseModel):
     @field_validator("codex_model_ref")
     @classmethod
     def configured_codex_model(cls, value: str) -> str:
-        if value not in SUPPORTED_CODEX_MODEL_REFS:
+        if not is_valid_model_id(value):
             raise ValueError("codex_model_not_allowed")
         return value
 
@@ -1467,6 +1468,13 @@ def create_app(
         if runtime.resources is None:
             raise HTTPException(status_code=503, detail="host_resource_probe_unavailable")
         return runtime.resources.query()
+
+    @app.get("/api/v1/runtime/models")
+    def runtime_models(refresh: bool = False) -> dict[str, object]:
+        return runtime.execution_engine.runtime_models_view(
+            force_refresh=refresh,
+            workspace=runtime.data_root.root,
+        )
 
     web_root = Path(str(files("meta_research") / "web_dist")).resolve()
     expected_host = urlsplit(base_url).netloc
@@ -3253,9 +3261,15 @@ def create_app(
             }
 
     @app.get("/api/v1/quests/{quest_ref}/runtime-conditions")
-    def get_runtime_conditions(quest_ref: str) -> dict[str, object]:
+    def get_runtime_conditions(quest_ref: str, refresh: bool = False) -> dict[str, object]:
         from meta_research.runtime_conditions import read_runtime_conditions
-        return read_runtime_conditions(runtime.data_root.root, quest_ref, database=runtime._database)
+        return read_runtime_conditions(
+            runtime.data_root.root,
+            quest_ref,
+            database=runtime._database,
+            execution_engine=runtime.execution_engine,
+            refresh_models=refresh,
+        )
 
     @app.get("/api/v1/quests/{quest_ref}/research-time")
     def get_research_time(quest_ref: str) -> dict[str, object]:
@@ -3295,6 +3309,7 @@ def create_app(
             runtime.data_root.root,
             quest_ref,
             database=runtime._database,
+            execution_engine=runtime.execution_engine,
             **conditions.model_dump(),
         )
         unpark_workers()

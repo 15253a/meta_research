@@ -1,42 +1,60 @@
-from pathlib import Path
-import json
-import os
-import pytest
-from meta_research.paths import DataRoot, DataRootError
+from __future__ import annotations
 
-def install_at(root: Path, version: str) -> Path:
-    package = root / "node_modules/@openai/codex"
-    package.mkdir(parents=True)
-    (package / "package.json").write_text(json.dumps({"version": version}))
-    executable = root / "node_modules/.bin/codex"
-    executable.parent.mkdir(parents=True)
-    executable.write_text("#!/bin/sh\nexit 0\n")
+import stat
+from pathlib import Path
+import pytest
+
+from meta_research.paths import DataRoot, DataRootError, prepare_data_root
+
+
+def _fake_install(install_root: Path, version: str = "0.210.0") -> Path:
+    executable = install_root / "node_modules/.bin/codex"
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.write_text(f"#!/bin/sh\necho 'codex-cli {version}'\n", encoding="utf-8")
     executable.chmod(0o755)
     return executable
 
-def test_wrong_private_cli_does_not_shadow_requested_shared_release(tmp_path, monkeypatch):
-    data = DataRoot(tmp_path / "data")
-    private = install_at(data.codex_cli_install_root, "0.153.2")
+
+def test_data_root_private_cli_accepts_any_upgraded_version_without_manifest_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     shared = tmp_path / "shared"
-    exact = install_at(shared / "codex-cli/installs/0.156.1", "0.156.1")
     monkeypatch.setenv("META_RESEARCH_PROVIDER_TOOLS", str(shared))
-    assert data.validated_codex_cli_executable("0.156.1") == exact
-    assert private.exists()
+    data = prepare_data_root(tmp_path / "data")
+    private_cli = _fake_install(data.codex_cli_install_root, "0.999.0")
+    _fake_install(shared / "codex-cli/installs/0.159.0", "0.159.0")
 
-def test_missing_requested_cli_never_returns_installed_wrong_version(tmp_path, monkeypatch):
-    data = DataRoot(tmp_path / "data")
-    install_at(data.codex_cli_install_root, "0.153.2")
-    monkeypatch.setenv("META_RESEARCH_PROVIDER_TOOLS", str(tmp_path / "shared"))
-    with pytest.raises(DataRootError, match="requested Codex version"):
-        data.validated_codex_cli_executable("0.156.1")
+    assert data.validated_codex_cli_executable() == private_cli.absolute()
+    assert data.deployment_codex_cli_executable() == private_cli.absolute()
 
-def test_audited_cli_rejects_changed_install_file(tmp_path, monkeypatch):
-    import hashlib
-    data = DataRoot(tmp_path / "data")
-    executable = install_at(data.codex_cli_install_root, "0.156.1")
-    manifest = {"schema":"meta-research/codex-cli-install/v1", "version":"0.156.1",
-                "files":{"node_modules/.bin/codex": hashlib.sha256(executable.read_bytes()).hexdigest()}}
-    (data.codex_cli_install_root / "codex-install-manifest.json").write_text(json.dumps(manifest))
-    executable.write_text("#!/bin/sh\necho changed\n")
-    with pytest.raises(DataRootError, match="manifest mismatch"):
-        data.validated_codex_cli_executable("0.156.1")
+
+def test_shared_versioned_installs_select_newest_semver_automatically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("META_RESEARCH_PROVIDER_TOOLS", str(shared))
+    data = prepare_data_root(tmp_path / "data")
+    _fake_install(shared / "codex-cli/installs/0.159.0", "0.159.0")
+    newest = _fake_install(shared / "codex-cli/installs/0.245.1", "0.245.1")
+
+    assert data.validated_codex_cli_executable() == newest.absolute()
+
+
+def test_explicit_env_override_and_symlink_escape_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = prepare_data_root(tmp_path / "data")
+    outside = tmp_path / "outside-codex"
+    outside.write_text("#!/bin/sh\necho 'codex-cli 0.300.0'\n", encoding="utf-8")
+    outside.chmod(stat.S_IRWXU)
+
+    # Managed symlink escaping install root is still rejected
+    escaped_link = data.codex_cli_executable
+    escaped_link.parent.mkdir(parents=True, exist_ok=True)
+    escaped_link.symlink_to(outside)
+    with pytest.raises(DataRootError, match="escapes its install root"):
+        data.validated_codex_cli_executable()
+
+    # Explicit operator env override works for host-upgraded executables
+    monkeypatch.setenv("META_RESEARCH_CODEX_EXECUTABLE", str(outside))
+    assert data.validated_codex_cli_executable() == outside.absolute()

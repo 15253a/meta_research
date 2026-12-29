@@ -705,13 +705,13 @@ def test_rf008_deepfetch_uses_high_effort_while_acquisition_and_stages_stay_isol
         'model_reasoning_effort="medium"'
     ]
 
-    # Target/Stages stay ultra; shared profile digest unchanged
+    # Target/Stages use adaptive maximum effort (safe offline fallback: high); shared profile digest unchanged
     harness_runner = _RecordedRunner(
         "codex",
         ({"type": "thread.started", "thread_id": "t-target"}, {"type": "turn.completed"}),
     )
     CodexHarnessAdapter(tmp_path / "harness", runner=harness_runner).invoke(_invocation("codex"))
-    assert 'model_reasoning_effort="ultra"' in harness_runner.calls[-1][0]
+    assert codex_runtime.codex_root_reasoning_preset_config(codex_runtime.CODEX_MODEL_REF) in harness_runner.calls[-1][0]
     assert root_capability_profile("deepfetch").digest == root_capability_profile("idea").digest
 
 

@@ -32,6 +32,7 @@ import {
   fetchExternalMcp,
   fetchQuestRuntimeConditions,
   fetchQuestRuntimeDevices,
+  fetchRuntimeModels,
   previewHumanCommand,
   ProductError,
   researchStages,
@@ -49,6 +50,7 @@ import {
   type ResearchControlAction,
   type ResearchControlProjection,
   type ResearchStyle,
+  type RuntimeModelCatalog,
   type StageModels,
 } from "@/api";
 import {
@@ -92,6 +94,15 @@ import { MetaTrace } from "@/design-system/mr";
 import { cn } from "@/design-system/lib/cn";
 import { QuestResearchTimeCard } from "./QuestResearchTimeCard";
 import { SearchSourcesPanel } from "./SearchSourcesPanel";
+import {
+  CUSTOM_MODEL_OPTION,
+  describeCatalogDegradedNotice,
+  describeEngineHeader,
+  isCustomModelValue,
+  isValidModelId,
+  normalizeDiscoveredModels,
+  validateStageModels,
+} from "./stageModelConfig";
 
 const SETTINGS_TABS: ReadonlyArray<{
   id: SettingsTabId;
@@ -829,6 +840,16 @@ function RuntimeConditionsTab({
   const [stageModels, setStageModels] = React.useState<StageModels | undefined>(
     undefined,
   );
+  const [modelCatalog, setModelCatalog] =
+    React.useState<RuntimeModelCatalog | null>(null);
+  const [modelsRefreshing, setModelsRefreshing] = React.useState(false);
+  const [modelsRefreshError, setModelsRefreshError] = React.useState<
+    string | null
+  >(null);
+  const [customModelStages, setCustomModelStages] = React.useState<
+    Partial<Record<keyof StageModels, boolean>>
+  >({});
+  const modelsRefreshAbortRef = React.useRef<AbortController | null>(null);
   const [timeBudgetChange, setTimeBudgetChange] = React.useState<
     { expected_revision: string; total_seconds: number | null } | undefined
   >(undefined);
@@ -878,6 +899,54 @@ function RuntimeConditionsTab({
     parsed.kind === "structured" &&
     typeof dataObj.time_budget === "string" &&
     !validTimeBudget(dataObj.time_budget);
+  const discoveredModels = React.useMemo(
+    () =>
+      normalizeDiscoveredModels(modelCatalog, basis?.available_stage_models),
+    [modelCatalog, basis?.available_stage_models],
+  );
+  const stageModelValidation = React.useMemo(
+    () => validateStageModels(stageModels),
+    [stageModels],
+  );
+  const engineHeader = React.useMemo(
+    () => describeEngineHeader(modelCatalog),
+    [modelCatalog],
+  );
+  const catalogDegradedNotice = React.useMemo(
+    () => describeCatalogDegradedNotice(modelCatalog),
+    [modelCatalog],
+  );
+
+  React.useEffect(() => {
+    return () => {
+      modelsRefreshAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleRefreshModels = async () => {
+    if (modelsRefreshing) return;
+    modelsRefreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    modelsRefreshAbortRef.current = controller;
+    setModelsRefreshing(true);
+    setModelsRefreshError(null);
+    try {
+      const fresh = await fetchRuntimeModels(true, controller.signal);
+      if (controller.signal.aborted) return;
+      setModelCatalog(fresh);
+      onToast("已刷新当前执行引擎的模型列表。", "committed");
+    } catch {
+      if (!controller.signal.aborted) {
+        setModelsRefreshError(
+          "在线刷新模型列表失败，已保留当前已配置模型；可稍后重试或直接输入自定义模型标识。",
+        );
+      }
+    } finally {
+      if (modelsRefreshAbortRef.current === controller) {
+        setModelsRefreshing(false);
+      }
+    }
+  };
 
   React.useEffect(() => {
     if (!questRef) {
@@ -897,6 +966,9 @@ function RuntimeConditionsTab({
         setResearchStyle(value?.research_style ?? "balanced");
         setLibrary(value?.literature_configuration);
         setStageModels(value?.stage_models);
+        setModelCatalog(value?.model_catalog ?? null);
+        setModelsRefreshError(null);
+        setCustomModelStages({});
         setTimeBudgetChange(undefined);
         setConflict(false);
         const doc = parseRuntimeConditions(safeText);
@@ -1020,6 +1092,7 @@ function RuntimeConditionsTab({
       saving ||
       conflict ||
       invalidBudget ||
+      !stageModelValidation.valid ||
       !text.trim() ||
       text.length > MAX_CONDITIONS_LENGTH
     ) {
@@ -1043,6 +1116,19 @@ function RuntimeConditionsTab({
       setResearchStyle(updated.research_style ?? "balanced");
       setLibrary(updated.literature_configuration);
       setStageModels(updated.stage_models);
+      if (updated.model_catalog) {
+        setModelCatalog((prev) => {
+          if (
+            prev?.observed_at != null &&
+            updated.model_catalog?.observed_at != null &&
+            updated.model_catalog.observed_at < prev.observed_at
+          ) {
+            return prev;
+          }
+          return updated.model_catalog ?? prev;
+        });
+      }
+      setCustomModelStages({});
       setTimeBudgetChange(undefined);
       setSaved(true);
       setTimeRefresh((v) => v + 1);
@@ -1217,48 +1303,156 @@ function RuntimeConditionsTab({
         aria-label="研究阶段模型"
         className="rounded-[14px] border border-mr-border bg-white p-4 space-y-3"
       >
-        <div>
-          <div className="font-semibold text-[13px] text-mr-ink">
-            研究阶段模型
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-[13px] text-mr-ink">
+                研究阶段模型
+              </span>
+              <Badge tone="neutral" className="font-mono text-[12px]">
+                {engineHeader}
+              </Badge>
+            </div>
+            <p className="m-0 text-mr-ink-muted">
+              各阶段按当前执行引擎与所选模型能力自动匹配最高可用推理强度；保存后，各阶段从下一次新调用开始生效。
+            </p>
           </div>
-          <p className="m-0 mt-0.5 text-mr-ink-muted">
-            推理强度固定为最高档；保存后，各阶段从下一次新调用开始使用所选模型。
-          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={loading || saving || modelsRefreshing}
+            onClick={() => void handleRefreshModels()}
+            aria-label="刷新模型列表"
+          >
+            <RefreshCw
+              className={cn("h-3.5 w-3.5", modelsRefreshing && "animate-spin")}
+              aria-hidden="true"
+            />
+            <span>{modelsRefreshing ? "正在刷新…" : "刷新模型列表"}</span>
+          </Button>
         </div>
+        {modelsRefreshError || catalogDegradedNotice ? (
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-[10px] border border-mr-caution-border bg-mr-caution-bg px-3 py-2 text-[12px] text-mr-caution-fg"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{modelsRefreshError ?? catalogDegradedNotice}</span>
+          </div>
+        ) : null}
         {stageModels && basis ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {researchStages.map((stage) => (
-              <label key={stage} className="block space-y-1">
-                <span className="font-medium text-mr-ink-secondary">
-                  {MODEL_STAGE_LABELS[stage]}
-                </span>
-                <select
-                  value={stageModels[stage]}
-                  disabled={
-                    loading || saving || !basis.available_stage_models?.length
-                  }
-                  onChange={(e) => {
-                    setStageModels({
-                      ...stageModels,
-                      [stage]: e.currentTarget.value,
-                    });
-                    setSaved(false);
-                  }}
-                  className="h-9 w-full rounded-[9px] border border-mr-border bg-white px-2.5 text-[12px] font-mono text-mr-ink"
+            {researchStages.map((stage) => {
+              const currentValue = stageModels[stage] ?? "";
+              const useCustomInput =
+                Boolean(customModelStages[stage]) ||
+                isCustomModelValue(currentValue, discoveredModels);
+              const stageInvalid = !isValidModelId(currentValue);
+              return (
+                <div
+                  key={stage}
+                  data-testid={`stage-model-field-${stage}`}
+                  className="space-y-1"
                 >
-                  {!basis.available_stage_models?.includes(stageModels[stage]) ? (
-                    <option disabled value={stageModels[stage]}>
-                      {stageModels[stage]}（暂不可选）
-                    </option>
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor={`stage-model-${stage}`}
+                      className="font-medium text-mr-ink-secondary"
+                    >
+                      {MODEL_STAGE_LABELS[stage]}
+                    </label>
+                    {useCustomInput && discoveredModels.length > 0 ? (
+                      <button
+                        type="button"
+                        aria-label={`为${MODEL_STAGE_LABELS[stage]}从列表选择`}
+                        disabled={loading || saving}
+                        onClick={() => {
+                          setCustomModelStages((prev) => ({
+                            ...prev,
+                            [stage]: false,
+                          }));
+                          if (
+                            !discoveredModels.some(
+                              (item) => item.model_id === currentValue,
+                            )
+                          ) {
+                            setStageModels({
+                              ...stageModels,
+                              [stage]: discoveredModels[0].model_id,
+                            });
+                            setSaved(false);
+                          }
+                        }}
+                        className="text-[12px] text-mr-accent-fg-soft hover:underline cursor-pointer disabled:opacity-50"
+                      >
+                        从列表选择
+                      </button>
+                    ) : null}
+                  </div>
+                  {useCustomInput ? (
+                    <Input
+                      id={`stage-model-${stage}`}
+                      type="text"
+                      aria-label={MODEL_STAGE_LABELS[stage]}
+                      value={currentValue}
+                      disabled={loading || saving}
+                      placeholder="输入自定义模型标识"
+                      onChange={(e) => {
+                        setStageModels({
+                          ...stageModels,
+                          [stage]: e.currentTarget.value,
+                        });
+                        setSaved(false);
+                      }}
+                      className="h-9 w-full font-mono text-[12px]"
+                    />
+                  ) : (
+                    <select
+                      id={`stage-model-${stage}`}
+                      aria-label={MODEL_STAGE_LABELS[stage]}
+                      value={currentValue}
+                      disabled={loading || saving}
+                      onChange={(e) => {
+                        const selected = e.currentTarget.value;
+                        if (selected === CUSTOM_MODEL_OPTION) {
+                          setCustomModelStages((prev) => ({
+                            ...prev,
+                            [stage]: true,
+                          }));
+                          return;
+                        }
+                        setStageModels({
+                          ...stageModels,
+                          [stage]: selected,
+                        });
+                        setSaved(false);
+                      }}
+                      className="h-9 w-full rounded-[9px] border border-mr-border bg-white px-2.5 text-[12px] font-mono text-mr-ink"
+                    >
+                      {discoveredModels.map((m) => (
+                        <option key={m.model_id} value={m.model_id}>
+                          {m.display_name && m.display_name !== m.model_id
+                            ? `${m.display_name} (${m.model_id})`
+                            : m.model_id}
+                        </option>
+                      ))}
+                      <option value={CUSTOM_MODEL_OPTION}>
+                        自定义模型标识…
+                      </option>
+                    </select>
+                  )}
+                  {stageInvalid ? (
+                    <span
+                      role="alert"
+                      className="block text-[12px] text-mr-blocker-fg"
+                    >
+                      请输入有效的模型标识（非空且不含空白字符）。
+                    </span>
                   ) : null}
-                  {basis.available_stage_models?.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ))}
+                </div>
+              );
+            })}
           </div>
         ) : !loading ? (
           <p className="m-0 text-mr-ink-muted">
@@ -1528,6 +1722,7 @@ function RuntimeConditionsTab({
             saving ||
             conflict ||
             invalidBudget ||
+            !stageModelValidation.valid ||
             !text.trim() ||
             text.length > MAX_CONDITIONS_LENGTH ||
             !dirty

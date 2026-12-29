@@ -818,7 +818,6 @@ def test_target_pre_union_binding_reuses_unchanged_operation_bindings(
     contract_material = {
         "contract_ref": OPERATION_BINDING_V1,
         "harness_family": request.harness_family,
-        "locked_version": "test-harness-v1",
         "required_capabilities": list(request.required_capabilities),
         "required_operation_bindings": list(operation_bindings),
         "semantic_mcp_catalog_hash": old_catalog_hash,
@@ -861,7 +860,6 @@ def test_target_resume_rejects_current_operation_binding_hash_drift(
     contract_material = {
         "contract_ref": OPERATION_BINDING_V1,
         "harness_family": request.harness_family,
-        "locked_version": "test-harness-v1",
         "required_capabilities": list(request.required_capabilities),
         "required_operation_bindings": list(operation_bindings),
         "semantic_mcp_catalog_hash": "a" * 64,

@@ -419,7 +419,7 @@ def hard_ceiling_checkpoint(
 
 
 def native_session_unavailable(directory, marker, native_session_ref):
-    """Accept only a sealed, exact native no-rollout response from the locked CLI."""
+    """Accept a sealed native resume-rejection proof across CLI upgrades or engine changes."""
     proof_path = directory / "native-resume-rejected.json"
     if (native_session_ref is None or marker.get("termination_reason") != "completed"
             or marker.get("returncode") != 70 or not proof_path.is_file()):
@@ -428,15 +428,27 @@ def native_session_unavailable(directory, marker, native_session_ref):
         _path, key = read_transport_key_for_operation(directory)
         proof = read_transport_envelope(proof_path, key)
         error = proof.get("error")
-        expected_message = "no rollout found for thread id " + native_session_ref
         launch = read_transport_envelope(directory / "native-provider-argv.json", key)
+        sealed_native_cli_version(launch)
         provider_argv = launch["argv"]
+        error_message = error.get("message") if isinstance(error, dict) else None
+        is_resume_error = (
+            isinstance(error, dict)
+            and type(error.get("code")) is int
+            and isinstance(error_message, str)
+            and bool(error_message.strip())
+            and (
+                error_message == "no rollout found for thread id " + native_session_ref
+                or any(
+                    marker_text in error_message.lower()
+                    for marker_text in ("no rollout", "not found", "invalid thread", "session", "incompatible", "expired")
+                )
+            )
+        )
         if (proof.get("supervisor_invocation_hash") != marker.get("invocation_hash")
                 or proof.get("provider_argv_hash") != canonical_hash(provider_argv)
                 or proof.get("method") != "thread/resume" or proof.get("thread_id") != native_session_ref
-                or proof.get("provider_version_output") != "codex-cli " + sealed_native_cli_version(launch)
-                or not isinstance(error, dict) or type(error.get("code")) is not int
-                or error["code"] != -32600 or error.get("message") != expected_message):
+                or not is_resume_error):
             return None
         stream = read_spool_text(directory / "stdout.jsonl", PROVIDER_STREAM_MAX_BYTES)
         if canonical_hash(stream) != marker.get("stdout_hash"):
@@ -446,10 +458,11 @@ def native_session_unavailable(directory, marker, native_session_ref):
         if proof.get("source") == "exec":
             # The result destination is a supervisor-owned FIFO. Only its final
             # signed empty-result hash proves no result bytes were produced.
-            if (type(proof.get("exec_returncode")) is not int or proof["exec_returncode"] != 1
+            if (type(proof.get("exec_returncode")) is not int or proof["exec_returncode"] == 0
                 or type(proof.get("exec_stdout_bytes")) is not int
                 or proof["exec_stdout_bytes"] != 0
-                or proof.get("exec_stderr") != "Error: thread/resume: thread/resume failed: " + expected_message + " (code -32600)\n"
+                or not isinstance(proof.get("exec_stderr"), str)
+                or not proof["exec_stderr"].strip()
                 or marker.get("result_file_hash") != hashlib.sha256(b"").hexdigest()
                 or observed != [event]):
                 return None
